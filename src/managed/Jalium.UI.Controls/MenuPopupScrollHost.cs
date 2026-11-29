@@ -36,6 +36,7 @@ internal sealed class MenuPopupScrollHost : Control
         Items.CollectionChanged += OnItemsChanged;
         AddHandler(PreviewMouseWheelEvent, new MouseWheelEventHandler(OnMouseWheelHandler));
         AddHandler(MouseWheelEvent, new MouseWheelEventHandler(OnMouseWheelHandler), true);
+        AddHandler(GotKeyboardFocusEvent, new KeyboardFocusChangedEventHandler(OnItemGotKeyboardFocus), true);
         SizeChanged += (_, _) => UpdateScrollState();
         LayoutUpdated += (_, _) => UpdateScrollState();
         Loaded += (_, _) => Resume();
@@ -262,6 +263,13 @@ internal sealed class MenuPopupScrollHost : Control
     }
 
     private void OnScrollChanged(object sender, ScrollChangedEventArgs args) => UpdateScrollState();
+
+    private void OnItemGotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs args)
+    {
+        if (!_suspended && args.NewFocus is FrameworkElement item && ReferenceEquals(item.VisualParent, _itemsPanel))
+            _scrollViewer?.ScrollToElement(item);
+    }
+
     private void OnScrollUp(object sender, RoutedEventArgs args) => ScrollBy(-ScrollStepPerClick);
     private void OnScrollDown(object sender, RoutedEventArgs args) => ScrollBy(ScrollStepPerClick);
     private void ScrollBy(double delta)

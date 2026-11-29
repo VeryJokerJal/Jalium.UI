@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Windows.Input;
 
 namespace Jalium.UI.Input;
@@ -23,6 +24,8 @@ public sealed class CommandManager
     private static readonly object _syncLock = new();
     private static readonly Dictionary<Type, List<CommandBinding>> _classCommandBindings = new();
     private static readonly Dictionary<Type, List<InputBinding>> _classInputBindings = new();
+    private static readonly ConditionalWeakTable<Type, CommandBinding[]> s_classCommandSnapshots = new();
+    private static readonly ConditionalWeakTable<Type, InputBinding[]> s_classInputSnapshots = new();
 
     /// <summary>
     /// Occurs when the command manager detects conditions that might change
@@ -86,6 +89,7 @@ public sealed class CommandManager
             if (!_classCommandBindings.TryGetValue(type, out var bindings))
                 _classCommandBindings[type] = bindings = [];
             bindings.Add(commandBinding);
+            s_classCommandSnapshots.Clear();
         }
 
     }
@@ -105,6 +109,7 @@ public sealed class CommandManager
             if (!_classInputBindings.TryGetValue(type, out var bindings))
                 _classInputBindings[type] = bindings = [];
             bindings.Add(inputBinding);
+            s_classInputSnapshots.Clear();
         }
     }
 
@@ -173,11 +178,14 @@ public sealed class CommandManager
     }
 
     private static TBinding[] GetClassBindings<TBinding>(Dictionary<Type, List<TBinding>> registry,
-        Type type, bool newestFirst = false)
+        ConditionalWeakTable<Type, TBinding[]> snapshots, Type type, bool newestFirst = false)
     {
-        List<TBinding>? snapshot = null;
+        if (snapshots.TryGetValue(type, out var cached)) return cached;
+
         lock (_syncLock)
         {
+            if (snapshots.TryGetValue(type, out cached)) return cached;
+            List<TBinding>? snapshot = null;
             for (Type? current = type; current != null; current = current.BaseType)
             {
                 if (!registry.TryGetValue(current, out var bindings)) continue;
@@ -186,8 +194,10 @@ public sealed class CommandManager
                     for (int i = bindings.Count - 1; i >= 0; i--) snapshot.Add(bindings[i]);
                 else snapshot.AddRange(bindings);
             }
+            var result = snapshot?.ToArray() ?? [];
+            snapshots.Add(type, result);
+            return result;
         }
-        return snapshot?.ToArray() ?? [];
     }
 
     internal static void InvokeCommandBindings(UIElement element, object sender, RoutedEventArgs args,
@@ -204,7 +214,7 @@ public sealed class CommandManager
         // Capture registrations before user handlers run, and release the lock
         // before any command or gesture callback can register another binding.
         var local = instanceBindings?.Cast<CommandBinding>().ToArray() ?? [];
-        var inherited = GetClassBindings(_classCommandBindings, element.GetType());
+        var inherited = GetClassBindings(_classCommandBindings, s_classCommandSnapshots, element.GetType());
         foreach (var binding in local.Concat(inherited))
         {
             if (args.Handled || !args.IsCommandInputCurrent) return;
@@ -257,8 +267,8 @@ public sealed class CommandManager
         foreach (var visual in owners)
         {
             if (visual is not UIElement owner) continue;
-            var candidate = FindInputCommand(owner, args, IsCurrent);
-            if (!IsCurrent()) return true;
+            var candidate = FindInputCommand(owner, args, IsCurrent, out var inspectedBindings);
+            if (inspectedBindings && !IsCurrent()) return true;
             if (candidate.Command == null) continue;
             var target = candidate.Command is RoutedCommand ? candidate.Target ?? inputTarget : inputTarget;
             var commandCurrent = CaptureCommandLifetime(target, commandRouteScope, IsCurrent);
@@ -284,12 +294,21 @@ public sealed class CommandManager
 
         // Retain the existing shared application gestures for commands exposed
         // by routed event handlers rather than a CommandBinding collection.
-        var defaultCommandCurrent = CaptureCommandLifetime(inputTarget, commandRouteScope, IsCurrent);
-        if (!defaultCommandCurrent()) return true;
+        // Most wheel events have no application gesture. Capture and validate
+        // a command target only when an eligible gesture is about to run.
+        var defaultCommandCurrent = args is MouseWheelEventArgs
+            ? null
+            : CaptureCommandLifetime(inputTarget, commandRouteScope, IsCurrent);
+        if (defaultCommandCurrent?.Invoke() == false) return true;
         foreach (var command in GetAllRoutedCommands())
         {
-            foreach (InputGesture gesture in command.InputGestures.Cast<InputGesture>().ToArray())
+            foreach (var gesture in command.InputGestures.SnapshotForInput(args))
             {
+                if (defaultCommandCurrent == null)
+                {
+                    defaultCommandCurrent = CaptureCommandLifetime(inputTarget, commandRouteScope, IsCurrent);
+                    if (!defaultCommandCurrent()) return true;
+                }
                 bool matches = gesture.Matches(element, args);
                 if (!defaultCommandCurrent()) return true;
                 if (!matches) continue;
@@ -320,18 +339,26 @@ public sealed class CommandManager
             !Jalium.UI.Styling.CssDisplayProperties.IsExitInert(scope) && IsKeyBindingRouteCurrent(route);
     }
 
-    private static InputCommand FindInputCommand(UIElement owner, InputEventArgs args, Func<bool> isCurrent)
+    private static InputCommand FindInputCommand(UIElement owner, InputEventArgs args, Func<bool> isCurrent,
+        out bool inspectedBindings)
     {
-        var classInputs = GetClassBindings(_classInputBindings, owner.GetType(), newestFirst: true);
-        var localCommands = owner.CommandBindings.Cast<CommandBinding>().ToArray();
-        var classCommands = GetClassBindings(_classCommandBindings, owner.GetType());
-        var binding = owner.InputBindings.FindMatch(owner, args, isCurrent);
-        if (!isCurrent()) return default;
+        var classInputs = GetClassBindings(_classInputBindings, s_classInputSnapshots, owner.GetType(), newestFirst: true);
+        var localCommands = owner.ExistingCommandBindings?.Cast<CommandBinding>().ToArray() ?? [];
+        var classCommands = GetClassBindings(_classCommandBindings, s_classCommandSnapshots, owner.GetType());
+        inspectedBindings = false;
+        InputBinding? binding = null;
+        if (owner.ExistingInputBindings is { Count: > 0 } inputs)
+        {
+            inspectedBindings = true;
+            binding = inputs.FindMatch(owner, args, isCurrent);
+            if (!isCurrent()) return default;
+        }
         if (binding?.Command is not { } command)
         {
             binding = null;
             foreach (var candidate in classInputs)
             {
+                inspectedBindings = true;
                 bool matches = candidate.Gesture?.Matches(owner, args) == true;
                 if (!isCurrent()) return default;
                 if (matches && candidate.Command != null) { binding = candidate; break; }
@@ -343,8 +370,9 @@ public sealed class CommandManager
         foreach (var candidate in localCommands.Concat(classCommands))
         {
             if (candidate.Command is not RoutedCommand routed) continue;
-            foreach (InputGesture gesture in routed.InputGestures.Cast<InputGesture>().ToArray())
+            foreach (var gesture in routed.InputGestures.SnapshotForInput(args))
             {
+                inspectedBindings = true;
                 bool matches = gesture.Matches(owner, args);
                 if (!isCurrent()) return default;
                 if (matches) return new(routed, null, null);

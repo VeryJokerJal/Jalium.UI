@@ -65,6 +65,32 @@ public class HitTestVisibilityTests : IDisposable
     }
 
     [Fact]
+    public void HitTestingRechecksAnAncestorThatBecomesBlockedDuringTheWalk()
+    {
+        var back = new Border { Width = 40, Height = 30 };
+        var front = new Border { Child = new BlockingHitTestBorder { Width = 40, Height = 30 } };
+        var root = new Grid();
+        root.Children.Add(back);
+        root.Children.Add(front);
+        root.Measure(new Size(40, 30));
+        root.Arrange(new Rect(0, 0, 40, 30));
+
+        Assert.NotSame(front.Child, root.HitTest(new Point(10, 10))?.VisualHit);
+        Assert.False(front.IsHitTestVisible);
+        Assert.Same(back, root.HitTest(new Point(10, 10))?.VisualHit);
+    }
+
+    private sealed class BlockingHitTestBorder : Border
+    {
+        protected override HitTestResult? HitTestCore(Point point)
+        {
+            if (VisualParent is UIElement parent)
+                parent.IsHitTestVisible = false;
+            return base.HitTestCore(point);
+        }
+    }
+
+    [Fact]
     public void WindowHitTest_ShouldPassThroughTransparentStackPanel_WhenPointMissesChildren()
     {
         var glass = new Border { Width = 120, Height = 80 };

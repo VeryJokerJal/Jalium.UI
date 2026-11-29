@@ -124,6 +124,12 @@ internal static class CssTransform3D
 {
     private static readonly ConditionalWeakTable<Transform, CssTransform3DInfo> s_transformInfo = new();
     private static readonly object s_initialCssOrigin = new Point(0.5, 0.5);
+    // The default 2D tree has no 3D attached values and no matrix metadata.
+    // Once a 3D feature is used, preserve the normal per-element checks.
+    private static volatile bool s_has3DFeatures;
+    private static bool MayUse3D => s_has3DFeatures ||
+        TransformStyleProperty.HasTypeMetadataOverrides || PerspectiveProperty.HasTypeMetadataOverrides ||
+        BackfaceVisibilityProperty.HasTypeMetadataOverrides || OriginZProperty.HasTypeMetadataOverrides;
     [ThreadStatic] private static Visual? s_suppressChildrenVisual;
     [ThreadStatic] private static Visual? s_activePlaneVisual;
 
@@ -164,6 +170,7 @@ internal static class CssTransform3D
 
     private static void OnPerspectiveOrStyleChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
+        s_has3DFeatures = true;
         if (d is UIElement ui)
         {
             CssPositionedLayout.ContainingBlockChanged(ui);
@@ -175,6 +182,7 @@ internal static class CssTransform3D
 
     private static void OnRender3DPropertyChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
+        s_has3DFeatures = true;
         if (d is UIElement ui)
         {
             UIElement.InvalidateHitTestCache();
@@ -227,6 +235,7 @@ internal static class CssTransform3D
 
     internal static void Attach(Transform transform, Matrix3D matrix, CssTransformPrimitive[] primitives)
     {
+        s_has3DFeatures = true;
         s_transformInfo.Remove(transform);
         s_transformInfo.Add(transform, new CssTransform3DInfo(matrix, primitives));
     }
@@ -389,7 +398,7 @@ internal static class CssTransform3D
     /// </summary>
     internal static bool IsEffectivePreserve3D(UIElement element)
     {
-        if (GetTransformStyle(element) != CssTransformStyle.Preserve3D)
+        if (!MayUse3D || GetTransformStyle(element) != CssTransformStyle.Preserve3D)
             return false;
 
         if (element.Opacity < 1.0 || element.ClipToBounds || element.Clip is not null)
@@ -437,7 +446,7 @@ internal static class CssTransform3D
     }
 
     internal static bool Needs3DRendering(UIElement child)
-        => HasLocal3DTransform(child) || IsEffectivePreserve3D(child) || IsInPreserve3DContext(child);
+        => MayUse3D && (HasLocal3DTransform(child) || IsEffectivePreserve3D(child) || IsInPreserve3DContext(child));
 
     internal static object? CoerceRenderTransformOrigin(DependencyObject owner, object? value)
     {
@@ -616,7 +625,8 @@ internal static class CssTransform3D
 
     internal static bool IsBackfaceCulled(UIElement element)
     {
-        if (!Needs3DRendering(element) && GetBackfaceVisibility(element) == CssBackfaceVisibility.Visible)
+        if (!MayUse3D ||
+            !Needs3DRendering(element) && GetBackfaceVisibility(element) == CssBackfaceVisibility.Visible)
             return false;
 
         _ = GetAccumulated3DContextMatrix(element, out _, out var hidden);

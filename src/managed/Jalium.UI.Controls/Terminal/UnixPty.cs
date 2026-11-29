@@ -4,27 +4,21 @@ using System.Text;
 namespace Jalium.UI.Controls.TerminalEmulator;
 
 /// <summary>
-/// POSIX pseudo-terminal backend for the Terminal control (Linux; also valid on
-/// other Unix-likes with the same libc surface).
-///
-/// The pty pair comes from posix_openpt/grantpt/unlockpt, and the child is
-/// launched with posix_spawn using POSIX_SPAWN_SETSID plus an addopen file
-/// action on the slave path: opening the first tty after setsid makes it the
-/// controlling terminal, so shells get full job control without any fork/exec
-/// in managed code. The master fd is opened O_CLOEXEC so the child never holds
-/// it open.
+/// POSIX pseudo-terminal backend for the Terminal control. Opens the master
+/// close-on-exec and sets the initial size before launching the shell. Linux
+/// acquires its controlling terminal through posix_spawn file actions.
+/// macOS assigns it explicitly in the native launcher.
 /// </summary>
 internal static partial class UnixPty
 {
     private const string Libc = "libc";
 
-    // Darwin and Linux use different open/spawn/ioctl constants. In particular,
-    // Linux SETSID (0x80) is START_SUSPENDED on Darwin.
+    // open and ioctl constants follow the platform ABI.
     private const int O_RDWR = 0x2;
     private static int NoControllingTerminalFlag => OperatingSystem.IsMacOS() ? 0x00020000 : 0x100;
     private static int CloseOnExecFlag => OperatingSystem.IsMacOS() ? 0x01000000 : 0x80000;
 
-    private static short NewSessionFlag => OperatingSystem.IsMacOS() ? (short)0x0400 : (short)0x80;
+    private const short LinuxNewSessionFlag = 0x80;
 
     // ioctl(2)
     private static uint SetWindowSizeRequest => OperatingSystem.IsMacOS() ? 0x80087467u : 0x5414u;
@@ -98,7 +92,7 @@ internal static partial class UnixPty
                     return null;
                 }
 
-                var pid = Spawn(shell, arguments, workingDirectory, extraEnvironment, slavePath);
+                var pid = Spawn(shell, arguments, workingDirectory, extraEnvironment, slavePath, initialSlave);
                 if (pid <= 0)
                 {
                     close(masterFd);
@@ -129,23 +123,18 @@ internal static partial class UnixPty
         string? arguments,
         string workingDirectory,
         IReadOnlyDictionary<string, string>? extraEnvironment,
-        string slavePath)
+        string slavePath,
+        int openedSlave)
     {
-        // Opaque libc structs (posix_spawn_file_actions_t / posix_spawnattr_t):
-        // 336 bytes covers the largest (glibc x86_64 attr); zeroed so *_init
-        // sees clean memory on any libc.
-        var fileActions = Marshal.AllocHGlobal(512);
-        var attr = Marshal.AllocHGlobal(512);
-        var argvHandles = new List<nint>();
-        var envHandles = new List<nint>();
+        var strings = new List<nint>();
         var argvArray = nint.Zero;
         var envArray = nint.Zero;
 
-        static nint MarshalUtf8(string value, List<nint> owner)
+        nint MarshalUtf8(string value)
         {
-            var ptr = Marshal.StringToCoTaskMemUTF8(value);
-            owner.Add(ptr);
-            return ptr;
+            var pointer = Marshal.StringToCoTaskMemUTF8(value);
+            strings.Add(pointer);
+            return pointer;
         }
 
         static nint BuildPointerArray(List<nint> pointers)
@@ -159,10 +148,62 @@ internal static partial class UnixPty
 
         try
         {
+            var shellUtf8 = MarshalUtf8(shell);
+            var argvPointers = new List<nint> { shellUtf8 };
+            if (!string.IsNullOrWhiteSpace(arguments))
+            {
+                foreach (var part in SplitArguments(arguments))
+                    argvPointers.Add(MarshalUtf8(part));
+            }
+            argvArray = BuildPointerArray(argvPointers);
+
+            var environment = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
+            {
+                if (entry.Key is string key && entry.Value is string value)
+                    environment[key] = value;
+            }
+
+            if (extraEnvironment != null)
+            {
+                foreach (var pair in extraEnvironment)
+                    environment[pair.Key] = pair.Value;
+            }
+            environment.TryAdd("TERM", "xterm-256color");
+
+            var envPointers = new List<nint>(environment.Count);
+            foreach (var pair in environment)
+                envPointers.Add(MarshalUtf8($"{pair.Key}={pair.Value}"));
+            envArray = BuildPointerArray(envPointers);
+
+            var directory = string.IsNullOrEmpty(workingDirectory) ? nint.Zero : MarshalUtf8(workingDirectory);
+            return OperatingSystem.IsMacOS()
+                ? SpawnApplePty(openedSlave, directory, argvArray, envArray)
+                : SpawnPosixPty(MarshalUtf8(slavePath), directory, shellUtf8, argvArray, envArray);
+        }
+        finally
+        {
+            foreach (var pointer in strings)
+                Marshal.FreeCoTaskMem(pointer);
+            if (argvArray != nint.Zero)
+                Marshal.FreeHGlobal(argvArray);
+            if (envArray != nint.Zero)
+                Marshal.FreeHGlobal(envArray);
+        }
+    }
+
+    private static int SpawnPosixPty(nint slavePath, nint workingDirectory, nint shell, nint argv, nint envp)
+    {
+        const int storageBytes = 512;
+        var fileActions = Marshal.AllocHGlobal(storageBytes);
+        var attr = Marshal.AllocHGlobal(storageBytes);
+        try
+        {
+            // glibc and musl use opaque structs initialized by their libc APIs.
             unsafe
             {
-                new Span<byte>((void*)fileActions, 512).Clear();
-                new Span<byte>((void*)attr, 512).Clear();
+                new Span<byte>((void*)fileActions, storageBytes).Clear();
+                new Span<byte>((void*)attr, storageBytes).Clear();
             }
 
             if (posix_spawn_file_actions_init(fileActions) != 0)
@@ -175,72 +216,27 @@ internal static partial class UnixPty
 
             try
             {
-                // New session; opening the slave (fd 0) then makes it the
-                // controlling terminal. stdout/stderr dup from fd 0.
-                if (posix_spawnattr_setflags(attr, NewSessionFlag) != 0)
+                // Opening the slave in the new Linux session makes it the
+                // controlling terminal. stdout and stderr share the slave.
+                if (posix_spawnattr_setflags(attr, LinuxNewSessionFlag) != 0
+                    || posix_spawn_file_actions_addopen(fileActions, 0, slavePath, O_RDWR, 0) != 0
+                    || posix_spawn_file_actions_adddup2(fileActions, 0, 1) != 0
+                    || posix_spawn_file_actions_adddup2(fileActions, 0, 2) != 0)
                     return -1;
 
-                var slavePathUtf8 = MarshalUtf8(slavePath, argvHandles);
-                if (posix_spawn_file_actions_addopen(fileActions, 0, slavePathUtf8, O_RDWR, 0) != 0)
-                    return -1;
-                if (posix_spawn_file_actions_adddup2(fileActions, 0, 1) != 0)
-                    return -1;
-                if (posix_spawn_file_actions_adddup2(fileActions, 0, 2) != 0)
-                    return -1;
-
-                if (!string.IsNullOrEmpty(workingDirectory))
+                if (workingDirectory != nint.Zero)
                 {
                     try
                     {
-                        // glibc >= 2.29 and musl both ship the _np variant.
-                        var dirUtf8 = MarshalUtf8(workingDirectory, argvHandles);
-                        _ = posix_spawn_file_actions_addchdir_np(fileActions, dirUtf8);
+                        _ = posix_spawn_file_actions_addchdir_np(fileActions, workingDirectory);
                     }
                     catch (EntryPointNotFoundException)
                     {
-                        // Ancient libc: start in the inherited directory instead.
+                        // Older libc versions keep the inherited directory.
                     }
                 }
 
-                // argv: [shell, args...] — arguments are passed as a single
-                // string and split on spaces only when simple; complex quoting
-                // should be handled by the caller via the shell itself.
-                var argvPointers = new List<nint> { MarshalUtf8(shell, argvHandles) };
-                if (!string.IsNullOrWhiteSpace(arguments))
-                {
-                    foreach (var part in SplitArguments(arguments))
-                        argvPointers.Add(MarshalUtf8(part, argvHandles));
-                }
-
-                argvArray = BuildPointerArray(argvPointers);
-
-                // Environment: inherit, overlay caller-specified variables, and
-                // guarantee a sane TERM for full-screen/color programs.
-                var environment = new Dictionary<string, string>(StringComparer.Ordinal);
-                foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
-                {
-                    if (entry.Key is string key && entry.Value is string value)
-                        environment[key] = value;
-                }
-
-                if (extraEnvironment != null)
-                {
-                    foreach (var pair in extraEnvironment)
-                        environment[pair.Key] = pair.Value;
-                }
-
-                if (!environment.ContainsKey("TERM"))
-                    environment["TERM"] = "xterm-256color";
-
-                var envPointers = new List<nint>(environment.Count);
-                foreach (var pair in environment)
-                    envPointers.Add(MarshalUtf8($"{pair.Key}={pair.Value}", envHandles));
-
-                envArray = BuildPointerArray(envPointers);
-
-                var shellUtf8 = argvPointers[0];
-                var spawnResult = posix_spawn(out var pid, shellUtf8, fileActions, attr, argvArray, envArray);
-                return spawnResult == 0 ? pid : -1;
+                return posix_spawn(out var pid, shell, fileActions, attr, argv, envp) == 0 ? pid : -1;
             }
             finally
             {
@@ -250,14 +246,6 @@ internal static partial class UnixPty
         }
         finally
         {
-            foreach (var handle in argvHandles)
-                Marshal.FreeCoTaskMem(handle);
-            foreach (var handle in envHandles)
-                Marshal.FreeCoTaskMem(handle);
-            if (argvArray != nint.Zero)
-                Marshal.FreeHGlobal(argvArray);
-            if (envArray != nint.Zero)
-                Marshal.FreeHGlobal(envArray);
             Marshal.FreeHGlobal(fileActions);
             Marshal.FreeHGlobal(attr);
         }
@@ -336,6 +324,9 @@ internal static partial class UnixPty
     }
 
     internal static void KillProcess(int pid) => _ = kill(pid, SIGKILL);
+
+    [LibraryImport(JaliumNativeLibraryNames.Platform, EntryPoint = "jalium_apple_pty_spawn")]
+    private static partial int SpawnApplePty(int slaveFd, nint workingDirectory, nint argv, nint envp);
 
     [LibraryImport(Libc, SetLastError = true)]
     private static partial int posix_openpt(int flags);

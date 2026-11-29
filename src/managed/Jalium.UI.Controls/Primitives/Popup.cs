@@ -102,6 +102,24 @@ public partial class Popup : FrameworkElement, Jalium.UI.Input.IInputRouteParent
     private bool _isUsingExternalWindow;
     private DispatcherTimer? _openAnimationTimer;
     private PopupRoot? _pendingContentSizeRoot;
+    private FrameworkElement? _placementBoundary;
+
+    internal FrameworkElement? PlacementBoundary
+    {
+        get => _placementBoundary;
+        set
+        {
+            if (ReferenceEquals(_placementBoundary, value)) return;
+            if (_popupRoot != null && _placementBoundary != null)
+                _placementBoundary.SizeChanged -= OnPlacementBoundarySizeChanged;
+            _placementBoundary = value;
+            if (_popupRoot != null)
+            {
+                if (_placementBoundary != null) _placementBoundary.SizeChanged += OnPlacementBoundarySizeChanged;
+                Dispatcher.BeginInvoke(DispatcherPriority.Loaded, UpdatePosition);
+            }
+        }
+    }
 
     /// <summary>
     /// Gap kept between the cursor hot spot and a popup flipped above it (DIPs).
@@ -119,6 +137,7 @@ public partial class Popup : FrameworkElement, Jalium.UI.Input.IInputRouteParent
     /// Gets whether the hosted popup subtree owns an active pointer capture.
     /// </summary>
     internal bool HasPointerCaptureWithin => _popupRoot?.HasPointerCaptureWithin == true;
+    internal PopupRoot? OpenPopupRoot => _popupRoot;
 
     internal Visual? GetMacOSInputRouteParent(PopupRoot root)
     {
@@ -645,7 +664,7 @@ public partial class Popup : FrameworkElement, Jalium.UI.Input.IInputRouteParent
         var popupSize = MeasurePopupChild(child);
 
         // Calculate position in window-local coordinates
-        var windowLocalPos = CalculateWindowLocalPosition(popupSize);
+        var windowLocalPos = ConstrainToPlacementBoundary(CalculateWindowLocalPosition(popupSize), popupSize);
         var windowSize = new Size(_parentWindow.ActualWidth, _parentWindow.ActualHeight);
 
         bool supportsExternalPopup = Platform.PlatformFactory.IsWindows || Platform.PlatformFactory.IsLinux ||
@@ -668,8 +687,11 @@ public partial class Popup : FrameworkElement, Jalium.UI.Input.IInputRouteParent
             OpenAsOverlay(adjustedPos, popupSize, windowSize);
         }
 
-        // Subscribe to parent window moves for repositioning
+        // macOS tracks owner size together with anchor layout in ObserveMacOSPopupOwner.
         _parentWindow.LocationChanged += OnParentWindowLocationChanged;
+        if (!OperatingSystem.IsMacOS())
+            _parentWindow.SizeChanged += OnParentWindowSizeChanged;
+        if (_placementBoundary != null) _placementBoundary.SizeChanged += OnPlacementBoundarySizeChanged;
 
         if (OperatingSystem.IsMacOS()) ObserveMacOSPopupOwner();
 
@@ -755,6 +777,7 @@ public partial class Popup : FrameworkElement, Jalium.UI.Input.IInputRouteParent
         if (_popupRoot == null) return;
 
         if (OperatingSystem.IsMacOS()) StopObservingMacOSPopupOwner();
+        if (_placementBoundary != null) _placementBoundary.SizeChanged -= OnPlacementBoundarySizeChanged;
 
         StopOpenAnimation(resetVisualState: true);
         _pendingContentSizeRoot = null;
@@ -785,6 +808,8 @@ public partial class Popup : FrameworkElement, Jalium.UI.Input.IInputRouteParent
         if (_parentWindow != null)
         {
             _parentWindow.LocationChanged -= OnParentWindowLocationChanged;
+            if (!OperatingSystem.IsMacOS())
+                _parentWindow.SizeChanged -= OnParentWindowSizeChanged;
             _parentWindow = null;
         }
         _overlayLayer = null;
@@ -966,6 +991,15 @@ public partial class Popup : FrameworkElement, Jalium.UI.Input.IInputRouteParent
         UpdatePosition();
     }
 
+    private void OnPlacementBoundarySizeChanged(object? sender, SizeChangedEventArgs e)
+        => Dispatcher.BeginInvoke(DispatcherPriority.Loaded, UpdatePosition);
+
+    private void OnParentWindowSizeChanged(object? sender, SizeChangedEventArgs e)
+    {
+        if (ShouldConstrainToRootBounds && !ReferenceEquals(sender, _placementBoundary))
+            OnPlacementBoundarySizeChanged(sender, e);
+    }
+
     private long _placementUpdateRevision;
 
     /// <summary>
@@ -988,7 +1022,7 @@ public partial class Popup : FrameworkElement, Jalium.UI.Input.IInputRouteParent
         if (!Current()) return;
         root.Width = popupSize.Width;
         root.Height = popupSize.Height;
-        var windowLocalPos = CalculateWindowLocalPosition(popupSize);
+        var windowLocalPos = ConstrainToPlacementBoundary(CalculateWindowLocalPosition(popupSize), popupSize);
         if (!Current()) return;
         var windowSize = new Size(parent.ActualWidth, parent.ActualHeight);
         var supportsExternalPopup = Platform.PlatformFactory.IsWindows || Platform.PlatformFactory.IsLinux ||
@@ -1146,6 +1180,45 @@ public partial class Popup : FrameworkElement, Jalium.UI.Input.IInputRouteParent
         y += VerticalOffset;
 
         return new Point(x, y);
+    }
+
+    private Rect GetPlacementBoundaryBounds()
+    {
+        if (_placementBoundary is not { ActualWidth: > 0, ActualHeight: > 0 } boundary) return Rect.Empty;
+        if (_parentWindow is not { } parent) return GetElementWindowBounds(boundary);
+
+        var coordinateWindow = OperatingSystem.IsMacOS() ? Window.GetMacOSPhysicalWindow(boundary) ?? parent : parent;
+        if (boundary.TransformToVisual(coordinateWindow) is not { } transform) return GetElementWindowBounds(boundary);
+        var bounds = transform.TransformBounds(new Rect(new Point(), boundary.RenderSize));
+        if (ReferenceEquals(coordinateWindow, parent)) return bounds;
+
+        // A native submenu is presented by the parent popup's surface. The inherited boundary
+        // can belong to the workbench, so translate between the two physical client spaces.
+        var toParent = parent.GetMacOSClientTransformFrom(coordinateWindow);
+        return new Rect(toParent.Transform(new Point(bounds.Left, bounds.Top)),
+            toParent.Transform(new Point(bounds.Right, bounds.Bottom)));
+    }
+
+    private Point ConstrainToPlacementBoundary(Point position, Size popupSize)
+    {
+        var bounds = GetPlacementBoundaryBounds();
+        if (bounds.IsEmpty) return position;
+        var anchor = GetPlacementBounds(PlacementTarget ?? this);
+        var x = position.X;
+        var y = position.Y;
+
+        if (x >= anchor.Right && x + popupSize.Width > bounds.Right && anchor.Left - popupSize.Width >= bounds.Left)
+            x = anchor.Left - popupSize.Width;
+        else if (x + popupSize.Width <= anchor.Left && x < bounds.Left && anchor.Right + popupSize.Width <= bounds.Right)
+            x = anchor.Right;
+
+        if (y >= anchor.Bottom && y + popupSize.Height > bounds.Bottom && anchor.Top - popupSize.Height >= bounds.Top)
+            y = anchor.Top - popupSize.Height;
+        else if (y + popupSize.Height <= anchor.Top && y < bounds.Top && anchor.Bottom + popupSize.Height <= bounds.Bottom)
+            y = anchor.Bottom;
+
+        return new Point(Math.Clamp(x, bounds.Left, Math.Max(bounds.Left, bounds.Right - popupSize.Width)),
+            Math.Clamp(y, bounds.Top, Math.Max(bounds.Top, bounds.Bottom - popupSize.Height)));
     }
 
     private Point ApplyAutoFlip(Point position, Size popupSize, Size windowSize)
@@ -1691,6 +1764,22 @@ public partial class Popup : FrameworkElement, Jalium.UI.Input.IInputRouteParent
         if (!double.IsNaN(popupExplicitHeight))
             height = popupExplicitHeight;
 
+        // An overlay wider than its owner cannot fit by changing position alone.
+        if (ShouldConstrainToRootBounds && _parentWindow is { } owner)
+        {
+            if (owner.ActualWidth > 0)
+                popupMaxWidth = Math.Min(popupMaxWidth, owner.ActualWidth);
+            if (owner.ActualHeight > 0)
+                popupMaxHeight = Math.Min(popupMaxHeight, owner.ActualHeight);
+        }
+
+        var boundary = GetPlacementBoundaryBounds();
+        if (!boundary.IsEmpty)
+        {
+            popupMaxWidth = Math.Min(popupMaxWidth, boundary.Width);
+            popupMaxHeight = Math.Min(popupMaxHeight, boundary.Height);
+        }
+
         if (!double.IsInfinity(popupMaxWidth) && popupMaxWidth > 0)
             minWidth = Math.Min(minWidth, popupMaxWidth);
         if (!double.IsInfinity(popupMaxHeight) && popupMaxHeight > 0)
@@ -1704,7 +1793,12 @@ public partial class Popup : FrameworkElement, Jalium.UI.Input.IInputRouteParent
             ? Math.Max(popupMinHeight, height)
             : Math.Clamp(height, popupMinHeight, popupMaxHeight);
 
-        return new Size(width, height);
+        var size = new Size(width, height);
+        // Repositioning can probe natural size without arranging a new host. Keep
+        // the child's scroll viewport measured at the size that will be displayed.
+        if (width < childSize.Width || height < childSize.Height)
+            child.Measure(size);
+        return size;
     }
 
     private Rect GetElementWindowBounds(UIElement element)

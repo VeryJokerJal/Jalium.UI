@@ -20,6 +20,22 @@ public sealed class CssPositionedStackingAnd3DTests : IDisposable
     public void Dispose() => _context.Dispose();
 
     [Fact]
+    public void Preserve3DCanComeFromDefaultMetadata()
+    {
+        var element = new Preserve3DByDefault();
+
+        Assert.Same(DependencyProperty.UnsetValue, element.ReadLocalValue(CssTransform3D.TransformStyleProperty));
+        Assert.True(CssTransform3D.IsEffectivePreserve3D(element));
+        Assert.True(CssTransform3D.Needs3DRendering(element));
+    }
+
+    private sealed class Preserve3DByDefault : FrameworkElement
+    {
+        static Preserve3DByDefault() => CssTransform3D.TransformStyleProperty.OverrideMetadata(
+            typeof(Preserve3DByDefault), new PropertyMetadata(CssTransformStyle.Preserve3D));
+    }
+
+    [Fact]
     public void CssAuthoringAndStyleQueriesForL4PropertiesWork()
     {
         foreach (var prop in new[]

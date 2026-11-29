@@ -221,14 +221,16 @@ static void TestNativeGPU(uint32_t samples, GPUProfile profile = GPUProfile::Pla
 }
 
 @interface ReadbackMetalLayer : CAMetalLayer
-@property(nonatomic) NSUInteger drawableRequests;
+@property(atomic) NSUInteger drawableRequests;
 @property(nonatomic) BOOL suppressDrawables;
+@property(nonatomic, copy) void (^onDrawableRequest)(void);
 @end
 
 @implementation ReadbackMetalLayer
 - (id<CAMetalDrawable>)nextDrawable
 {
     self.drawableRequests++;
+    if (self.onDrawableRequest) self.onDrawableRequest();
     return self.suppressDrawables ? nil : [super nextDrawable];
 }
 @end
@@ -419,6 +421,51 @@ static void TestWindowAttachment(Surface& surface)
     std::puts("PASS repeated view attachment/detachment preserves presentation selection and BGRA readback");
 }
 
+@interface VisibleReadbackWindow : NSWindow
+@end
+
+@implementation VisibleReadbackWindow
+- (BOOL)isVisible { return YES; }
+@end
+
+static void TestBusyDrawableDoesNotBlockMainThread()
+{
+    Surface surface;
+    NSWindow* window = [[VisibleReadbackWindow alloc] initWithContentRect:NSMakeRect(0, 0, 7, 5)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    window.releasedWhenClosed = NO;
+    window.contentView = surface.view;
+    surface.layer.suppressDrawables = YES;
+    auto started = dispatch_semaphore_create(0);
+    auto release = dispatch_semaphore_create(0);
+    auto finished = dispatch_semaphore_create(0);
+    __block bool wasMainThread = true;
+    surface.layer.onDrawableRequest = ^{
+        wasMainThread = NSThread.isMainThread;
+        dispatch_semaphore_signal(started);
+        dispatch_semaphore_wait(release, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+        dispatch_semaphore_signal(finished);
+    };
+
+    jalium_render_target_set_external_present_pacing(surface.target.get(), 1);
+    CheckResult(jalium_render_target_begin_draw(surface.target.get()), JALIUM_ERROR_INVALID_STATE,
+        "First draw defers acquisition");
+    Check(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
+        "Drawable acquisition starts");
+    Check(!wasMainThread, "Only the background worker waits for the drawable");
+    for (int retry = 0; retry < 8; ++retry) {
+        CheckResult(jalium_render_target_begin_draw(surface.target.get()), JALIUM_ERROR_INVALID_STATE,
+            "Retry while drawable is unavailable");
+    }
+    Check(surface.layer.drawableRequests == 1, "Busy retries share one acquisition");
+    surface.target.reset();
+    dispatch_semaphore_signal(release);
+    Check(dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
+        "Acquisition finishes after target teardown");
+    [window close];
+    std::puts("PASS main-thread draw and teardown stay responsive while drawable acquisition is pending");
+}
+
 int main(int argc, char** argv)
 {
     @autoreleasepool {
@@ -461,6 +508,7 @@ int main(int argc, char** argv)
             TestLifecycle(surface);
             TestConcurrentFetch(surface);
             TestWindowAttachment(surface);
+            TestBusyDrawableDoesNotBlockMainThread();
             return 0;
         } catch (const std::exception& error) {
             std::fprintf(stderr, "FAIL Metal readback: %s\n", error.what());

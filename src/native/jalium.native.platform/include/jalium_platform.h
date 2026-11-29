@@ -606,6 +606,11 @@ JALIUM_PLATFORM_API int32_t jalium_linux_window_get_restore_bounds(
 #endif
 
 #ifdef __APPLE__
+/// Starts the command with the given PTY slave as its controlling terminal.
+/// Returns the child PID after exec, or -1 after a failed launch.
+JALIUM_PLATFORM_API int32_t jalium_apple_pty_spawn(
+    int32_t slave_fd, const char* working_directory, char* const* argv, char* const* envp);
+
 typedef enum JaliumEditingCommand {
     JALIUM_EDIT_COPY = 0,
     JALIUM_EDIT_CUT = 1,

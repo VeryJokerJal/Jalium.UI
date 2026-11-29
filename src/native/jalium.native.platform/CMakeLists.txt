@@ -247,6 +247,7 @@ elseif(UNIX AND NOT APPLE)
 elseif(APPLE)
     set(PLATFORM_SOURCES
         src/platform_apple.mm
+        src/platform_apple_pty.cpp
     )
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Darwin")
         # Keep the shared Apple static ABI linkable on UIKit targets. This

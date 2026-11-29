@@ -1364,26 +1364,29 @@ public sealed class RenderTarget : IDisposable
         NativeMethods.SetShapeType(_handle, type, n);
     }
 
-    /// <summary>
-    /// Sets whether VSync is enabled.
-    /// When disabled, Present returns immediately for faster frame updates during resize.
-    /// </summary>
-    /// <param name="enabled">True to enable VSync, false to disable.</param>
+    internal bool ExternalPresentPacingEnabled { get; private set; }
+
     /// <summary>
     /// Hands present pacing to the caller. While enabled, BeginDraw no longer
     /// waits on the swap-chain frame-latency waitable — the caller must own
     /// that HANDLE (see <see cref="GetFrameLatencyWaitable"/>), consume its
     /// signals (e.g. via a thread-pool registered wait) and only begin a frame
     /// once a signal arrived — and Present uses sync interval 0 so it never
-    /// blocks on the compositor. Restores internal pacing when disabled.
-    /// No-op on backends without a frame-latency waitable.
+    /// blocks on the compositor. On macOS Metal and Linux/Android Vulkan, the
+    /// caller retries when the drawable or swap chain is busy. Restores internal
+    /// pacing when disabled. Other backends may ignore the setting.
     /// </summary>
     public void SetExternalPresentPacing(bool enabled)
     {
         ThrowIfDisposed();
         _native.SetExternalPresentPacing(_handle, enabled);
+        ExternalPresentPacingEnabled = enabled;
     }
 
+    /// <summary>
+    /// Sets whether VSync is enabled.
+    /// </summary>
+    /// <param name="enabled">True to enable VSync, false to disable.</param>
     public void SetVSyncEnabled(bool enabled)
     {
         ThrowIfDisposed();

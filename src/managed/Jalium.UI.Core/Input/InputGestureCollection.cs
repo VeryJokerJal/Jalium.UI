@@ -75,6 +75,14 @@ public sealed class InputGestureCollection : IList<InputGesture>, IList
     /// </summary>
     public int Count => _gestures.Count;
 
+    // A KeyGesture is sealed and immediately rejects non-key events. Avoid
+    // copying key-only collections on mouse input, especially shared commands.
+    // Snapshot any other candidates before calling user-defined Matches methods.
+    internal ReadOnlySpan<InputGesture> SnapshotForInput(InputEventArgs input) =>
+        input is not KeyEventArgs && _gestures.TrueForAll(static gesture => gesture is KeyGesture)
+            ? []
+            : _gestures.ToArray();
+
     /// <summary>
     /// Gets a value indicating whether the collection is read-only.
     /// </summary>

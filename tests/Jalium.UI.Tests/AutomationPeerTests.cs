@@ -135,6 +135,40 @@ public class AutomationPeerTests
     }
 
     [Fact]
+    public void SelectedTabPeerTracksEditsInsideItsExistingPage()
+    {
+        var name = new TextBox { Text = "Build feed" };
+        var page = new StackPanel { Children = { name } };
+        var tabs = new TabControl
+        {
+            Items =
+            {
+                new TabItem { Header = "Sources", Content = page },
+                new TabItem { Header = "Installed", Content = new Button { Content = "Open" } }
+            },
+            SelectedIndex = 0
+        };
+        var tabControlPeer = Assert.IsType<TabControlAutomationPeer>(tabs.GetAutomationPeer());
+        var selectedTab = Assert.IsType<TabItemAutomationPeer>(tabControlPeer.GetChildren()[0]);
+        var original = Assert.Single(selectedTab.GetChildren());
+        Assert.Same(name.GetAutomationPeer(), original);
+
+        var address = new TextBox();
+        AutomationProperties.SetName(address, "Source address");
+        page.Children.Add(address);
+        Assert.Collection(selectedTab.GetChildren(),
+            peer => Assert.Same(original, peer),
+            peer => Assert.Same(address.GetAutomationPeer(), peer));
+
+        page.Children.Remove(name);
+        Assert.Same(address.GetAutomationPeer(), Assert.Single(selectedTab.GetChildren()));
+        tabs.SelectedIndex = 1;
+        Assert.Empty(selectedTab.GetChildren());
+        tabs.SelectedIndex = 0;
+        Assert.Same(address.GetAutomationPeer(), Assert.Single(selectedTab.GetChildren()));
+    }
+
+    [Fact]
     public void AutomationPeer_IsEnabled_ReflectsControlState()
     {
         // Arrange

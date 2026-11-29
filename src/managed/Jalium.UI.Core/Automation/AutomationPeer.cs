@@ -158,13 +158,14 @@ public abstract class AutomationPeer : DispatcherObject
     public List<AutomationPeer> GetChildren()
     {
         if (Styling.CssContainmentProperties.HidesContentsFromUserAgent(Owner)) return [];
-        if (_childrenCache is null)
-        {
-            _childrenCache = Styling.CssReplacedContent.IsActive(Owner) ? [] : GetChildrenCore() ?? [];
-        }
+        if (_childrenCache is not null) return _childrenCache;
 
-        return _childrenCache;
+        List<AutomationPeer> children = Styling.CssReplacedContent.IsActive(Owner) ? [] : GetChildrenCore() ?? [];
+        if (ShouldCacheChildren) _childrenCache = children;
+        return children;
     }
+
+    protected virtual bool ShouldCacheChildren => true;
 
     public AutomationPeer? GetPeerFromPoint(Point point) => GetPeerFromPointCore(point);
 

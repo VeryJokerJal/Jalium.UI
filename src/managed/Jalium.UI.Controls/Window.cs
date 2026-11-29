@@ -3893,13 +3893,14 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         long presentedBefore = Interlocked.Read(ref _successfulPresentCount);
         try
         {
-            ForceRenderFrame();
+            RequestFullInvalidation();
+            RenderFrame();
         }
         catch (RenderPipelineException ex)
         {
             // Some hidden native surfaces reject Present. Show() falls back to
             // a known background and retries after the surface becomes visible.
-            Debug.WriteLine($"[Show] initial ForceRenderFrame failed: {ex.Message}");
+            Debug.WriteLine($"[Show] initial frame failed: {ex.Message}");
             return false;
         }
 
@@ -6101,6 +6102,14 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                 UpdateRefreshRateForCurrentMonitor(force: true);
                 break;
 
+            case PlatformEventType.MouseEnter when OperatingSystem.IsMacOS():
+                _inputDispatcher.HandleMacOSMouseEnter();
+                break;
+
+            case PlatformEventType.MouseLeave when OperatingSystem.IsMacOS():
+                _inputDispatcher.HandleMacOSMouseLeave();
+                break;
+
             case PlatformEventType.MouseLeave:
                 _inputDispatcher.HandleMouseLeave();
                 break;
@@ -7354,6 +7363,11 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
     private void EnableD3D12WarpFallback()
     {
+        if (RuntimeInformation.OSArchitecture == Architecture.Arm64)
+        {
+            return;
+        }
+
         _renderBackendOverride = RenderBackend.D3D12;
         Environment.SetEnvironmentVariable(D3D12ForceWarpEnvironmentVariable, "1");
     }
@@ -7533,7 +7547,10 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         if (_platformWindow != null)
         {
             var surface = _platformWindow.GetSurface();
-            return context.CreateRenderTarget(surface, width, height);
+            var target = context.CreateRenderTarget(surface, width, height);
+            if (target.Backend is RenderBackend.Metal or RenderBackend.Vulkan)
+                target.SetExternalPresentPacing(true);
+            return target;
         }
 
         if (PlatformFactory.IsWindows && context.Backend == RenderBackend.D3D12)
@@ -10584,6 +10601,14 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         // also resets pacing state, making a double return harmless.)
         ReturnSwapCreditAfterFailedPresent();
 
+        if (endResult == JaliumResult.Busy)
+        {
+            // No swap-chain image was acquired. The frame's damage remains
+            // pending, so retry at the display cadence without rebuilding WSI.
+            ScheduleDeferredRender(CompositionTarget.FrameIntervalMs);
+            return false;
+        }
+
         if (endResult == JaliumResult.PresentFailed)
         {
             // Transient Present failure (mode change, resize race) on a HEALTHY
@@ -12226,7 +12251,8 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         try
         {
             var rt = RenderTarget;
-            if (rt != null && rt.IsValid) rt.SetExternalPresentPacing(false);
+            if (_platformWindow == null && rt != null && rt.IsValid)
+                rt.SetExternalPresentPacing(false);
         }
         catch { /* RT mid-teardown */ }
     }
@@ -14352,8 +14378,21 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     /// </summary>
     public void ForceRenderFrame()
     {
-        RequestFullInvalidation();
-        RenderFrame();
+        // Explicit captures retain their synchronous draw path. Normal
+        // window frames, including the first frame on Show, can defer.
+        var pacedTarget = _platformWindow != null && RenderTarget is
+            { IsValid: true, ExternalPresentPacingEnabled: true } target ? target : null;
+        pacedTarget?.SetExternalPresentPacing(false);
+        try
+        {
+            RequestFullInvalidation();
+            RenderFrame();
+        }
+        finally
+        {
+            if (pacedTarget is { IsValid: true } && ReferenceEquals(pacedTarget, RenderTarget))
+                pacedTarget.SetExternalPresentPacing(true);
+        }
     }
 
     /// <summary>

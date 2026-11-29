@@ -249,6 +249,24 @@ NSString* FindMetallib(NSString* name)
 
 } // namespace
 
+#if TARGET_OS_OSX
+// The worker can still be in nextDrawable when the window is resized or
+// destroyed. It owns only this state and the layer, never the render target.
+struct MetalDrawableRequest {
+    std::mutex mutex;
+    id<CAMetalDrawable> ready = nil;
+    uint64_t generation = 0;
+    bool pending = false;
+
+    void Invalidate()
+    {
+        std::scoped_lock lock(mutex);
+        ++generation;
+        ready = nil;
+    }
+};
+#endif
+
 struct MetalRenderTarget::Impl {
     MetalBackend* backend = nullptr;
     id<MTLDevice> device = nil;
@@ -258,6 +276,35 @@ struct MetalRenderTarget::Impl {
     bool composition = false;
     bool drawing = false;
     bool externalPacing = false;
+#if TARGET_OS_OSX
+    std::shared_ptr<MetalDrawableRequest> drawableRequest;
+    id<CAMetalDrawable> frameDrawable = nil;
+
+    id<CAMetalDrawable> TryAcquireDrawable()
+    {
+        const auto request = drawableRequest;
+        std::scoped_lock lock(request->mutex);
+        id<CAMetalDrawable> drawable = request->ready;
+        request->ready = nil;
+        if (drawable && drawable.texture.width == pixelWidth &&
+            drawable.texture.height == pixelHeight)
+            return drawable;
+        if (request->pending) return nil;
+
+        request->pending = true;
+        const auto generation = request->generation;
+        CAMetalLayer* presentationLayer = layer;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            @autoreleasepool {
+                id<CAMetalDrawable> acquired = [presentationLayer nextDrawable];
+                std::scoped_lock lock(request->mutex);
+                if (request->generation == generation) request->ready = acquired;
+                request->pending = false;
+            }
+        });
+        return nil;
+    }
+#endif
     bool fullInvalidation = true;
     bool simulatedDeviceLost = false;
     uint32_t frameIndex = 0;
@@ -1992,6 +2039,9 @@ MetalRenderTarget::MetalRenderTarget(MetalBackend* backend, int32_t width,
 MetalRenderTarget::~MetalRenderTarget()
 {
     if (!impl_) return;
+#if TARGET_OS_OSX
+    if (impl_->drawableRequest) impl_->drawableRequest->Invalidate();
+#endif
     impl_->EndEncoder();
     if (impl_->commandBuffer) {
         [impl_->commandBuffer commit];
@@ -2109,6 +2159,9 @@ JaliumResult MetalRenderTarget::Resize(int32_t width, int32_t height)
     // coordinates in DeviceTransform, never the swap-chain dimensions.
     impl_->pixelWidth = static_cast<uint32_t>(width);
     impl_->pixelHeight = static_cast<uint32_t>(height);
+#if TARGET_OS_OSX
+    if (impl_->drawableRequest) impl_->drawableRequest->Invalidate();
+#endif
     impl_->layer.drawableSize = CGSizeMake(impl_->pixelWidth, impl_->pixelHeight);
 #if !TARGET_OS_OSX
     impl_->layer.frame = ((UIView*)impl_->hostView).bounds;
@@ -2145,6 +2198,22 @@ JaliumResult MetalRenderTarget::BeginDraw()
     // A skipped acquisition consumes no credit and changes no frame state.
     if (dispatch_semaphore_wait(impl_->inFlight, DISPATCH_TIME_NOW) != 0)
         return JALIUM_ERROR_INVALID_STATE;
+#if TARGET_OS_OSX
+    if (impl_->externalPacing) {
+        NSWindow* window = ((NSView*)impl_->hostView).window;
+        if (window.visible && !window.miniaturized) {
+            impl_->frameDrawable = impl_->TryAcquireDrawable();
+            if (!impl_->frameDrawable) {
+                dispatch_semaphore_signal(impl_->inFlight);
+                return JALIUM_ERROR_INVALID_STATE;
+            }
+        } else {
+            // Hidden, minimized and detached views can still render the
+            // scene for readback without using a compositor buffer.
+            impl_->drawableRequest->Invalidate();
+        }
+    }
+#endif
     impl_->frame = &impl_->frames[impl_->frameIndex++ % kFrameCount];
     impl_->frame->offset = 0;
     [impl_->frame->retiredBuffers removeAllObjects];
@@ -2158,6 +2227,9 @@ JaliumResult MetalRenderTarget::BeginDraw()
         impl_->commandBuffer = [impl_->queue commandBuffer];
     }
     if (!impl_->commandBuffer) {
+#if TARGET_OS_OSX
+        impl_->frameDrawable = nil;
+#endif
         dispatch_semaphore_signal(impl_->inFlight);
         return JALIUM_ERROR_DEVICE_LOST;
     }
@@ -2206,13 +2278,16 @@ JaliumResult MetalRenderTarget::EndDraw()
 
     id<CAMetalDrawable> drawable = nil;
 #if TARGET_OS_OSX
-    // Offscreen/readback targets can use a view which has no window. Such a
-    // layer has no display destination; keep scene rendering and GPU retirement
-    // independent of WindowServer drawable acquisition. Recheck each frame so
-    // attaching or detaching the same view changes presentation immediately.
-    if (((NSView*)impl_->hostView).window != nil)
-#endif
+    const bool drawableReserved = impl_->frameDrawable != nil;
+    if (drawableReserved || impl_->externalPacing) {
+        drawable = impl_->frameDrawable;
+        impl_->frameDrawable = nil;
+    } else if (((NSView*)impl_->hostView).window != nil) {
         drawable = [impl_->layer nextDrawable];
+    }
+#else
+    drawable = [impl_->layer nextDrawable];
+#endif
     if (drawable) {
         MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = drawable.texture;
@@ -2225,14 +2300,14 @@ JaliumResult MetalRenderTarget::EndDraw()
         p[0] = static_cast<float>(impl_->pixelWidth);
         p[1] = static_cast<float>(impl_->pixelHeight);
         p[17] = 1.0f;
-        std::vector<MetalVertex> quad = {{0,0,0,0},
+        const MetalVertex quad[] = {{0,0,0,0},
             {static_cast<float>(impl_->pixelWidth),0,1,0},
             {static_cast<float>(impl_->pixelWidth),static_cast<float>(impl_->pixelHeight),1,1},
             {0,0,0,0},
             {static_cast<float>(impl_->pixelWidth),static_cast<float>(impl_->pixelHeight),1,1},
             {0,static_cast<float>(impl_->pixelHeight),0,1}};
         NSUInteger offset = 0;
-        if (impl_->UploadVertices(quad.data(), quad.size(), offset)) {
+        if (impl_->UploadVertices(quad, std::size(quad), offset)) {
             [present setRenderPipelineState:impl_->presentPipeline];
             [present setVertexBuffer:impl_->frame->vertices offset:offset atIndex:0];
             [present setVertexBytes:p.data() length:2 * sizeof(float) atIndex:1];
@@ -2771,7 +2846,15 @@ void MetalRenderTarget::SetVSyncEnabled(bool enabled)
 #endif
 }
 void MetalRenderTarget::SetExternalPresentPacing(bool enabled)
-{ impl_->externalPacing=enabled; }
+{
+#if TARGET_OS_OSX
+    if (enabled && !impl_->drawableRequest)
+        impl_->drawableRequest = std::make_shared<MetalDrawableRequest>();
+    if (!enabled && impl_->drawableRequest)
+        impl_->drawableRequest->Invalidate();
+    impl_->externalPacing = enabled;
+#endif
+}
 void MetalRenderTarget::SetPathMsaaSampleCount(uint32_t count)
 { if(count==1||count==2||count==4||count==8)impl_->pendingPathMsaa=count; }
 void MetalRenderTarget::SetDpi(float x,float y)

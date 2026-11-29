@@ -104,6 +104,31 @@ public sealed class MacOSPopupPlacementLayoutTests
     }
 
     [Fact]
+    public void ConstrainedPopupCapsOversizedContentAndRestoresItsWidthWhenSpaceReturns()
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+        using var h = new Host();
+        var root = h.Root;
+        h.Card.Width = 940;
+        h.Pump();
+        Assert.Equal(h.Window.ActualWidth, root.Width, 6);
+        Assert.Equal(0, Canvas.GetLeft(root), 6);
+
+        h.Resize(320, 420);
+        Assert.Same(root, h.Root);
+        Assert.Equal(h.Window.ActualWidth, root.Width, 6);
+        Assert.Equal(0, Canvas.GetLeft(root), 6);
+
+        h.Resize(1120, 620);
+        Assert.True(h.Popup.IsOpen);
+        Assert.Equal(940, root.Width, 6);
+        Assert.Equal(126, Canvas.GetLeft(root), 6);
+        Assert.Same(h.Editor, Keyboard.FocusedElement);
+        Assert.Equal(2, h.Editor.SelectionStart);
+        Assert.Equal(3, h.Editor.SelectionLength);
+    }
+
+    [Fact]
     public void PlacementRectangleUsesTheAnchorsScaledCoordinates()
     {
         if (!OperatingSystem.IsMacOS()) return;
@@ -113,6 +138,47 @@ public sealed class MacOSPopupPlacementLayoutTests
         h.Pump();
         Assert.Equal(82, Canvas.GetLeft(h.Root), 6);
         Assert.Equal(70, Canvas.GetTop(h.Root), 6);
+    }
+
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(1.5, 2)]
+    public void InheritedBoundaryUsesThePresentingPopupsClientCoordinates(double ownerScale, double popupScale)
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+        var boundary = new Border { Width = 520, Height = 410 };
+        var canvas = new Canvas();
+        canvas.Children.Add(boundary);
+        Canvas.SetLeft(boundary, 20);
+        Canvas.SetTop(boundary, 12);
+        var owner = new DisplayedTestWindow
+        {
+            Left = 40, Top = 64, Width = 590, Height = 490, TitleBarStyle = WindowTitleBarStyle.Native, Content = canvas,
+        };
+        var parent = new DisplayedTestWindow { Left = 420, Top = 190, Width = 162, Height = 300 };
+        try
+        {
+            Host.RenderLayout(owner);
+            Host.RenderLayout(parent);
+            const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+            var dpi = typeof(Window).GetField("_dpiScale", hidden)!;
+            dpi.SetValue(owner, ownerScale);
+            dpi.SetValue(parent, popupScale);
+            var popup = new Popup { PlacementBoundary = boundary };
+            typeof(Popup).GetField("_parentWindow", hidden)!.SetValue(popup, parent);
+
+            var projected = Assert.IsType<Rect>(typeof(Popup).GetMethod("GetPlacementBoundaryBounds", hidden)!.Invoke(popup, null));
+            var ratio = ownerScale / popupScale;
+            Assert.Equal((owner.Left + 20) * ratio - parent.Left, projected.X, 6);
+            Assert.Equal((owner.Top + 12) * ratio - parent.Top, projected.Y, 6);
+            Assert.Equal(boundary.ActualWidth * ratio, projected.Width, 6);
+            Assert.Equal(boundary.ActualHeight * ratio, projected.Height, 6);
+        }
+        finally
+        {
+            parent.Close();
+            owner.Close();
+        }
     }
 
     [Fact]

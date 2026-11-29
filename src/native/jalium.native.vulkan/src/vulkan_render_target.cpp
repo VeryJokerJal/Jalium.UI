@@ -1701,10 +1701,15 @@ public:
     // acquire timeout remains a recoverable skipped-present event.
     uint64_t accumulatingWaitNs = 0;
     uint64_t lastFrameWaitNs = 0;
-    // Set only when a bounded WSI acquire times out without acquiring an
-    // image. EndDraw reports PRESENT_FAILED so managed retains damage and
-    // retries, without poisoning the swapchain or device generation.
+    // Set when WSI has no image for this frame. This is normal backpressure
+    // for dispatcher-paced windows and must not invalidate the swapchain.
     bool transientAcquireTimeout = false;
+    std::atomic<bool> externalPresentPacing{false};
+    uint64_t AcquireTimeoutNs() const
+    {
+        return externalPresentPacing.load(std::memory_order_relaxed)
+            ? 0 : kVulkanAcquireTimeoutNanoseconds;
+    }
 
     // ── Present→ready wall clock ────────────────────────────────────────
     // Mirrors D3D12DirectRenderer::lastFramePresentToReadyNs (see
@@ -1979,6 +1984,7 @@ public:
     void InvalidateReadback(bool destroyBufferToo);
 
     void BeginFrame();
+    JaliumResult TryAcquireFrameSlot();
     void CommitCurrentFrame();
     void EndFrame();
     void DestroyPerFrameResources();
@@ -3193,6 +3199,11 @@ JaliumResult VulkanRenderTarget::BeginDraw()
             : JALIUM_ERROR_INVALID_STATE;
     }
 
+    if (impl_ && impl_->externalPresentPacing.load(std::memory_order_relaxed)) {
+        const auto slot = impl_->TryAcquireFrameSlot();
+        if (slot != JALIUM_OK) return slot;
+    }
+
     const int32_t engineRequest =
         pendingEngineRequest_.exchange(-1, std::memory_order_acq_rel);
     if (engineRequest >= 0) {
@@ -3607,7 +3618,8 @@ JaliumResult VulkanRenderTarget::EndDraw()
     if (ok) {
         if (impl_ && impl_->transientAcquireTimeout) {
             impl_->transientAcquireTimeout = false;
-            return JALIUM_ERROR_PRESENT_FAILED;
+            return impl_->externalPresentPacing.load(std::memory_order_relaxed)
+                ? JALIUM_ERROR_BUSY : JALIUM_ERROR_PRESENT_FAILED;
         }
         // A partial-damage frame with no valid retained baseline was skipped
         // (nothing rendered/presented): PRESENT_FAILED makes the host mark
@@ -9700,6 +9712,29 @@ void VulkanRenderTarget::Impl::BeginFrame()
     fencePending = s.fencePending;
 }
 
+JaliumResult VulkanRenderTarget::Impl::TryAcquireFrameSlot()
+{
+    const auto& slot = perFrameStates_[currentFrame_];
+    if (!slot.fencePending) return JALIUM_OK;
+
+    // This slot is private to the current draw session. Once signalled, its
+    // fence stays ready until EndDraw resets it for the next submission.
+    const VkResult result = NoteVk(waitForFences(device, 1, &slot.inFlight, VK_TRUE, 0),
+                                   "BeginDraw.tryFrameSlot");
+    if (result == VK_SUCCESS) return JALIUM_OK;
+    if (result == VK_TIMEOUT && lastSubmitMonotonicNs != 0 &&
+        MonotonicDiffNs(lastSubmitMonotonicNs, MonotonicNowNs()) < kVulkanFrameFenceTimeoutNanoseconds)
+        return JALIUM_ERROR_INVALID_STATE;
+
+    // Preserve device recovery for a genuinely stalled generation across
+    // retries, without spending the timeout inside a dispatcher operation.
+    if (result != VK_ERROR_DEVICE_LOST && deviceGeneration) {
+        std::lock_guard<std::mutex> queueLock(deviceGeneration->queueMutex);
+        if (!deviceGeneration->IsLost()) deviceGeneration->MarkAbandoned();
+    }
+    return DeviceUsable() ? JALIUM_ERROR_INVALID_STATE : JALIUM_ERROR_DEVICE_LOST;
+}
+
 void VulkanRenderTarget::Impl::CommitCurrentFrame()
 {
     auto& s = perFrameStates_[currentFrame_];
@@ -10332,11 +10367,11 @@ bool VulkanRenderTarget::Impl::DrawFrame(const uint8_t* pixels, uint32_t width, 
         // DEVICE_LOST instead of a transient failure. OUT_OF_DATE stays the
         // resize signal it always was.
         const VkResult acquireResult = NoteVk(acquireNextImage(
-            device, swapchain, kVulkanAcquireTimeoutNanoseconds,
+            device, swapchain, AcquireTimeoutNs(),
             imageAvailable, VK_NULL_HANDLE, &imageIndex),
                                               "DrawFrame.acquireNextImage");
         accumulatingWaitNs += MonotonicDiffNs(acqStart, MonotonicNowNs());
-        if (acquireResult == VK_TIMEOUT) {
+        if (acquireResult == VK_TIMEOUT || acquireResult == VK_NOT_READY) {
             transientAcquireTimeout = true;
             lastFrameWaitNs = accumulatingWaitNs;
             accumulatingWaitNs = 0;
@@ -14613,11 +14648,11 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
         uint64_t acqStart = MonotonicNowNs();
         // See DrawFrame — DEVICE_LOST/SURFACE_LOST latch, OUT_OF_DATE = resize.
         const VkResult acquireResult = NoteVk(acquireNextImage(
-            device, swapchain, kVulkanAcquireTimeoutNanoseconds,
+            device, swapchain, AcquireTimeoutNs(),
             imageAvailable, VK_NULL_HANDLE, &imageIndex),
                                               "DrawReplayFrame.acquireNextImage");
         accumulatingWaitNs += MonotonicDiffNs(acqStart, MonotonicNowNs());
-        if (acquireResult == VK_TIMEOUT) {
+        if (acquireResult == VK_TIMEOUT || acquireResult == VK_NOT_READY) {
             transientAcquireTimeout = true;
             lastFrameWaitNs = accumulatingWaitNs;
             accumulatingWaitNs = 0;
@@ -25237,6 +25272,13 @@ bool VulkanRenderTarget::ApplyPendingPathMsaaRequest()
     if (impellerEngine_) impellerEngine_->SetPathAnalyticOnly(pathAnalyticOnly_);
     if (velloEngine_) velloEngine_->SetPathAnalyticOnly(pathAnalyticOnly_);
     return true;
+}
+
+void VulkanRenderTarget::SetExternalPresentPacing(bool enabled)
+{
+#if defined(__linux__) || defined(__ANDROID__)
+    if (impl_) impl_->externalPresentPacing.store(enabled, std::memory_order_relaxed);
+#endif
 }
 
 void VulkanRenderTarget::SetVSyncEnabled(bool enabled)

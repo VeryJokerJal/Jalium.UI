@@ -447,10 +447,9 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
 
     private void InvokeHandlers(object sender, RoutedEventArgs e)
     {
-        if (!e.IsCommandInputCurrent) return;
         var routedEvent = e.RoutedEvent!;
 
-        // Invoke class handlers first
+        // Validate immediately before each callback, including the first.
         foreach (var classHandler in EventManager.GetClassHandlers(routedEvent, GetType()))
         {
             if (!e.Handled || classHandler.HandledEventsToo)
@@ -704,15 +703,11 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     [DevToolsPropertyCategory(DevToolsPropertyCategory.State)]
     public bool IsEnabled
     {
-        get
-        {
-            var localValue = (bool)GetValue(IsEnabledProperty)!;
-            if (!localValue || !IsEnabledCore) return false;
-            // Check parent chain
-            return VisualParent is not UIElement parent || parent.IsEnabled;
-        }
+        get => IsEnabledLocally && (VisualParent is not UIElement parent || parent.IsEnabled);
         set => SetValue(IsEnabledProperty, value);
     }
+
+    internal bool IsEnabledLocally => (bool)GetValue(IsEnabledProperty)! && IsEnabledCore;
 
     /// <summary>
     /// Gets or sets whether this element can participate in hit testing.
@@ -722,14 +717,12 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     [DevToolsPropertyCategory(DevToolsPropertyCategory.Input)]
     public bool IsHitTestVisible
     {
-        get
-        {
-            var localValue = (bool)GetValue(IsHitTestVisibleProperty)!;
-            if (!localValue || Styling.CssContainmentProperties.SuppressedBySkippedAncestor(this)) return false;
-            return VisualParent is not UIElement parent || parent.IsHitTestVisible;
-        }
+        get => IsHitTestVisibleLocally && (VisualParent is not UIElement parent || parent.IsHitTestVisible);
         set => SetValue(IsHitTestVisibleProperty, value);
     }
+
+    internal bool IsHitTestVisibleLocally => (bool)GetValue(IsHitTestVisibleProperty)! &&
+        !Styling.CssContainmentProperties.SuppressedBySkippedAncestor(this);
 
     /// <summary>
     /// Gets or sets the opacity of this element.
@@ -5665,6 +5658,8 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
 
     private Input.CommandBindingCollection? _commandBindings;
     private Input.InputBindingCollection? _inputBindings;
+    internal Input.CommandBindingCollection? ExistingCommandBindings => _commandBindings;
+    internal Input.InputBindingCollection? ExistingInputBindings => _inputBindings;
 
     /// <summary>
     /// Gets the collection of command bindings associated with this element.

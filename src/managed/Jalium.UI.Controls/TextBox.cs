@@ -718,13 +718,14 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
 
     protected override double GetHorizontalScrollExtentWidth()
     {
-        double width = GetHorizontalScrollViewportWidth();
-        if (TextWrapping != TextWrapping.NoWrap) return width;
+        double viewportWidth = GetHorizontalScrollViewportWidth();
+        if (TextWrapping != TextWrapping.NoWrap) return viewportWidth;
         if (!OperatingSystem.IsMacOS() || RenderContext.Current is not { IsValid: true, Backend: RenderBackend.Metal or RenderBackend.Software }) return base.GetHorizontalScrollExtentWidth();
         EnsureLinesValid();
+        double width = 0;
         for (int i = 0; i < _lines.Count; ++i)
-            width = Math.Max(width, GetMacOSAlignedLayout(GetLineTextInternal(i), GetCurrentTextContentWidth())?.ExtentWidth ?? 0);
-        return width + 2;
+            width = Math.Max(width, GetMacOSAlignedLayout(GetLineTextInternal(i), viewportWidth)?.ExtentWidth ?? 0);
+        return width > viewportWidth + 0.001 ? width + 2 : viewportWidth;
     }
 
     protected override double GetHorizontalScrollViewportWidth() => GetCurrentTextContentWidth();
@@ -929,7 +930,10 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
             if (caretX < _horizontalOffset) _horizontalOffset = caretX;
             else if (caretX > _horizontalOffset + contentWidth - 2)
                 _horizontalOffset = caretX - contentWidth + 2;
-            double maximum = Math.Max(0, Math.Ceiling(Math.Max(caretX, GetMacOSAlignedLayout(lineText, contentWidth)?.ExtentWidth ?? MeasureTextWidth(lineText))) - contentWidth + 2);
+            double extent = GetMacOSAlignedLayout(lineText, contentWidth)?.ExtentWidth ?? MeasureTextWidth(lineText);
+            double maximum = extent > contentWidth + 0.001 || caretX > contentWidth - 2
+                ? Math.Max(0, Math.Ceiling(Math.Max(caretX, extent)) - contentWidth + 2)
+                : 0;
             _horizontalOffset = Math.Round(Math.Clamp(_horizontalOffset, 0, maximum));
         }
         else _horizontalOffset = 0;
@@ -1742,6 +1746,38 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
             CssBorderAdornment.Draw(this, drawingContext, ref _cssBorderPainter);
     }
 
+    protected override void OnSizeChanged(SizeChangedInfo sizeInfo)
+    {
+        base.OnSizeChanged(sizeInfo);
+        if (!HasContentHost && sizeInfo.WidthChanged)
+            UpdateScrollAfterWidthChange();
+    }
+
+    internal override void ArrangeTextContent(Size finalSize)
+    {
+        bool widthChanged = finalSize.Width != _textContentSize.Width;
+        base.ArrangeTextContent(finalSize);
+        if (widthChanged)
+            UpdateScrollAfterWidthChange();
+    }
+
+    private void UpdateScrollAfterWidthChange()
+    {
+        double viewportWidth = GetHorizontalScrollViewportWidth();
+        if (viewportWidth <= 0)
+            return;
+
+        if (IsKeyboardFocused)
+        {
+            EnsureCaretVisible();
+        }
+        else if (_horizontalOffset > 0)
+        {
+            double maxOffset = Math.Max(0, GetHorizontalScrollExtentWidth() - viewportWidth);
+            HorizontalOffsetCore = Math.Min(_horizontalOffset, maxOffset);
+        }
+    }
+
     /// <inheritdoc />
     internal override void RenderTextContent(DrawingContext drawingContext)
     {
@@ -1964,10 +2000,13 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
                 {
                     Foreground = textBrush,
                     MaxTextWidth = aligned.Width,
-                    MaxTextHeight = lineBlockHeight,
+                    // The viewport already clips paint. Rounded editor row heights can otherwise
+                    // cut a naturally taller wrapped row out of the native paragraph entirely.
+                    MaxTextHeight = aligned.NoWrap ? lineBlockHeight : double.MaxValue,
                     Trimming = trimming,
                     NativeTextAlignment = aligned.Alignment,
                     NativeNoWrap = aligned.NoWrap,
+                    PreserveFontWeight = true,
                     FontWeight = fontWeight,
                     FontStyle = fontStyle,
                 };
@@ -1998,6 +2037,11 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
                 MacOSWritingToolsPresentation.ApplyGlyphRanges(this, formattedText, line.StartIndex);
                 var emphasis = InputEmphasis;
                 Action<DrawingContext, FormattedText, Point>? draw = aligned is { HasSpacing: true } ? aligned.Draw : null;
+                if (GetLineForegroundSpans(line.StartIndex, line.Length) is { Count: > 0 } foregroundSpans)
+                {
+                    var drawLine = draw ?? DrawPlainText;
+                    draw = (context, text, point) => DrawLineForegrounds(context, text, point, foregroundSpans, drawLine, aligned, lineWidth, lineBlockHeight);
+                }
                 if (!emphasis.Draw(dc, formattedText, new Point(x, y),
                     aligned is null ? null : aligned.Row, aligned is null ? null : aligned.Range, drawText: draw))
                 {
@@ -2428,6 +2472,7 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
             Foreground = s_compositionTextBrush,
             FontWeight = FontWeight.ToOpenTypeWeight(),
             FontStyle = FontStyle.ToOpenTypeStyle(),
+            PreserveFontWeight = true,
             MaxTextWidth = width
         };
         using var tracking = CssInputTextSpacing.For(this).Active
@@ -2818,6 +2863,7 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
                 Trimming = trimming,
                 FontWeight = fontWeight,
                 FontStyle = fontStyle,
+                PreserveFontWeight = true,
             };
             if ((uint)slot < MaxLines)
             {

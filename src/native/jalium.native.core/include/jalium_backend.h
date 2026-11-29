@@ -581,8 +581,9 @@ public:
     /// waitable (the caller consumes its signals — e.g. via a thread-pool wait
     /// callback — and only schedules a frame once a present credit is
     /// available), and Present must not block on vsync (sync interval 0); the
-    /// waitable alone provides the frame cadence. Backends without a
-    /// frame-latency waitable ignore this and keep their internal pacing.
+    /// waitable alone provides the frame cadence. On macOS Metal and Linux/
+    /// Android Vulkan, the caller retries a frame when presentation resources
+    /// are busy. Other backends may ignore the setting.
     virtual void SetExternalPresentPacing(bool /*enabled*/) {}
 
     /// Sets the path stencil-then-cover MSAA sample count (1/2/4/8). Applied at

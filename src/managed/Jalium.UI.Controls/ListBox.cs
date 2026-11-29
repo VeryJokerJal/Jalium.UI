@@ -51,6 +51,7 @@ public partial class ListBox : Selector
     private bool _isApplyingSelectedItems;
     private IInputElement? _pendingFocusOrigin;
     private bool _focusRequestQueued;
+    private bool _focusedItemRevealQueued;
 
     #endregion
 
@@ -120,6 +121,31 @@ public partial class ListBox : Selector
         // Register input event handlers
         AddHandler(MouseDownEvent, new MouseButtonEventHandler(OnMouseDownHandler));
         AddHandler(KeyDownEvent, new KeyEventHandler(OnKeyDownHandler));
+    }
+
+    /// <inheritdoc />
+    protected override void OnSizeChanged(SizeChangedInfo sizeInfo)
+    {
+        base.OnSizeChanged(sizeInfo);
+        if (!IsKeyboardFocusWithin || _focusedItemRevealQueued ||
+            (ItemsHost is VirtualizingStackPanel panel && panel.ShouldVirtualize()) ||
+            (sizeInfo.NewSize.Width >= sizeInfo.PreviousSize.Width &&
+             sizeInfo.NewSize.Height >= sizeInfo.PreviousSize.Height))
+        {
+            return;
+        }
+
+        // The items host and scroll viewport must use the new layout before revealing the row.
+        _focusedItemRevealQueued = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        {
+            _focusedItemRevealQueued = false;
+            if (IsVisible && IsKeyboardFocusWithin && Keyboard.FocusedElement is DependencyObject focused &&
+                ContainerFromElement(focused) is ListBoxItem row)
+            {
+                row.BringIntoView();
+            }
+        });
     }
 
     /// <summary>

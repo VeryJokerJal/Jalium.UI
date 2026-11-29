@@ -57,6 +57,7 @@ internal sealed partial class WindowInputDispatcher
     private readonly Dictionary<uint, List<UIElement>> _touchOverChains = [];
     private readonly Dictionary<uint, long> _pointerSessionTokens = [];
     private readonly Dictionary<uint, (long Token, UIElement Target)> _pendingStylusTargets = [];
+    private readonly HashSet<uint> _lightDismissedPointers = [];
     private readonly List<InertialManipulationRegistration> _inertialManipulations = [];
     private long _nextPointerSessionToken;
     private uint? _primaryTouchPointerId;
@@ -309,7 +310,7 @@ internal sealed partial class WindowInputDispatcher
 
     /// <summary>Handles mouse button down.</summary>
     private bool HandleMouseDownCore(MouseButton button, Point position, MouseButtonStates buttons,
-        ModifierKeys modifiers, int clickCount, int timestamp)
+        ModifierKeys modifiers, int clickCount, int timestamp, bool checkPopupDismissal)
     {
         long packet = unchecked(++_mouseInputGeneration);
         long press = Mouse.PressEpoch;
@@ -328,33 +329,8 @@ internal sealed partial class WindowInputDispatcher
             ? HitTopLevelMenuItemBehindOverlay(position)
             : null;
 
-        // 按下点落在覆盖层的哪个弹窗里（没有则 null）。下面两段 light dismiss 都要用它：
-        // 落在弹窗里的按下不是「点到外面」，既不关它的祖先、也不吞掉点击。
-        var hitOverlayRoot = _host.OverlayLayer.FindPopupRootAt(position) ?? _host.HostedPopupRoot;
-
-        // Check light dismiss via OverlayLayer — clicks outside popups close them
-        bool dismissed = topLevelMenuItemBehindOverlay == null
-            && _host.OverlayLayer.TryHandleLightDismiss(position);
-
-        // Light dismiss for external popup windows (rendered outside the parent window).
-        // 与覆盖层那一段同一次按下里一起判：点在所有弹窗之外时两种宿主形态一起关（和非客户区按下、
-        // 窗口失活走的 CloseAllLightDismissPopups 一致），不再是先关覆盖层、外飞的留到下一次点击。
-        if (_host.MouseDismissPopups.Count > 0)
-        {
-            // 链感知：按下落在覆盖层的某个弹窗里时（典型是外飞菜单里级联出来、又落回主窗口覆盖层的
-            // 子菜单/下拉），它的祖先外飞弹窗不算「被点到外面」——保持打开，点击照常派发给弹窗内容；
-            // 只有与按下点无关的外飞弹窗才关。否则父菜单被关、点击被吞、子菜单却留着还能继续点。
-            var popupsToClose = _host.MouseDismissPopups
-                .Where(p => !p.StaysOpen
-                            && !p.HasPointerCaptureWithin
-                            && (hitOverlayRoot == null || !ReferenceEquals(p, hitOverlayRoot.OwnerPopup) &&
-                                !p.IsAncestorOfPopupRoot(hitOverlayRoot)))
-                .ToList();
-            foreach (var popup in popupsToClose)
-                popup.IsOpen = false;
-            if (popupsToClose.Count > 0 && hitOverlayRoot == null)
-                dismissed = true;
-        }
+        bool dismissed = checkPopupDismissal &&
+            TryDismissPopupsOnPress(position, packetLifetime, dismissOverlay: topLevelMenuItemBehindOverlay == null);
 
         if (packetLifetime?.Invoke() == false) return false;
         if (dismissed)
@@ -477,6 +453,32 @@ internal sealed partial class WindowInputDispatcher
             }
         }
         return pressLifetime?.Invoke() != false;
+    }
+
+    private bool TryDismissPopupsOnPress(Point position, Func<bool>? isCurrent = null, bool dismissOverlay = true)
+    {
+        var overlay = _host.OverlayLayer;
+        var otherPopups = _host.MouseDismissPopups;
+        if (otherPopups.Count == 0)
+            return dismissOverlay && overlay.TryHandleLightDismiss(position, isCurrent);
+
+        var hitRoot = overlay.FindPopupRootAt(position) ?? _host.HostedPopupRoot;
+        // Snapshot before closing the overlay: Closed handlers can open another
+        // popup. A press belongs only to the open popups it originally hit.
+        var popupsToClose = otherPopups
+            .Where(p => p.IsOpen && !p.StaysOpen && !p.HasPointerCaptureWithin &&
+                (hitRoot == null || !ReferenceEquals(p, hitRoot.OwnerPopup) && !p.IsAncestorOfPopupRoot(hitRoot)))
+            .Select(p => (Popup: p, Root: p.OpenPopupRoot))
+            .ToArray();
+        bool dismissed = dismissOverlay && overlay.TryHandleLightDismiss(position, isCurrent);
+        foreach (var (popup, root) in popupsToClose)
+        {
+            if (isCurrent?.Invoke() == false) break;
+            if (!popup.IsOpen || popup.StaysOpen || !ReferenceEquals(root, popup.OpenPopupRoot)) continue;
+            popup.SetCurrentValue(Primitives.Popup.IsOpenProperty, false);
+            dismissed |= hitRoot == null;
+        }
+        return dismissed;
     }
 
     /// <summary>Handles mouse button up.</summary>
@@ -711,6 +713,25 @@ internal sealed partial class WindowInputDispatcher
         Mouse.UpdateState(Mouse.Position, null, default);
         HandleNativeCaptureChanged(nint.Zero, nint.Zero);
         HandleMouseLeave();
+    }
+
+    internal void HandleMacOSMouseEnter()
+    {
+        unchecked { _mouseInputGeneration++; }
+        _wheelGestureRouting.ResumeAfterWindowEntry();
+    }
+
+    internal void HandleMacOSMouseLeave()
+    {
+        long packet = _mouseInputGeneration;
+        if (_wheelGestureRouting.DetachDirectContactOnWindowExit(_host.Self) is { } target)
+        {
+            // Close the scroll route before notifying hover handlers that can reenter input.
+            packet = unchecked(++_mouseInputGeneration);
+            MouseWheelGestureRouting.RaiseCancellation(target, () => packet == _mouseInputGeneration);
+        }
+        if (packet == _mouseInputGeneration)
+            HandleMouseLeave();
     }
 
     /// <summary>Handles mouse leaving the window.</summary>
@@ -2145,6 +2166,22 @@ internal sealed partial class WindowInputDispatcher
             return;
         }
 
+        uint pointerId = pointerData.PointerId;
+        if (isDown)
+        {
+            _lightDismissedPointers.Remove(pointerId);
+            if (!pointerData.IsCanceled && TryDismissPopupsOnPress(pointerData.Position))
+            {
+                _lightDismissedPointers.Add(pointerId);
+                return;
+            }
+        }
+        else if (_lightDismissedPointers.Contains(pointerId))
+        {
+            if (isUp || pointerData.IsCanceled) _lightDismissedPointers.Remove(pointerId);
+            return;
+        }
+
         bool isTouch = pointerData.Kind == PointerInputKind.Touch;
 
         // Track primary touch pointer for mouse synthesis
@@ -3440,6 +3477,7 @@ internal sealed partial class WindowInputDispatcher
 
     internal void CleanupPointerSession(uint pointerId)
     {
+        _lightDismissedPointers.Remove(pointerId);
         if (pointerId == MousePointerId) _mousePointerPressEpoch = null;
         _activePointerTargets.Remove(pointerId);
         _lastPointerPoints.Remove(pointerId);
@@ -3476,7 +3514,8 @@ internal sealed partial class WindowInputDispatcher
         try
         {
             if (isDown)
-                HandleMouseDown(MouseButton.Left, position, buttons, modifiers, clickCount: 1, timestamp);
+                DispatchMouseDown(MouseButton.Left, position, buttons, modifiers, clickCount: 1, timestamp,
+                    checkPopupDismissal: false);
             else if (isUp)
                 HandleMouseUp(MouseButton.Left, position, buttons, modifiers, timestamp);
             else

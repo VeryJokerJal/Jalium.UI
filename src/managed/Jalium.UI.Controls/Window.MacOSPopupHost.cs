@@ -107,7 +107,7 @@ public partial class Window
         Matrix transform = target.GetRenderMatrix();
         var physical = GetMacOSPhysicalWindow(target);
         if (physical == null || ReferenceEquals(physical, this)) return transform;
-        Matrix windows = GetMacOSWindowInputTransform(physical);
+        Matrix windows = GetMacOSClientTransformFrom(physical);
         return new Matrix(transform.M11 * windows.M11, transform.M12 * windows.M22,
             transform.M21 * windows.M11, transform.M22 * windows.M22,
             transform.OffsetX * windows.M11 + windows.OffsetX,
@@ -153,7 +153,7 @@ public partial class Window
             (double.IsFinite(Top) ? Top : 0) * DpiScale);
     }
 
-    private Matrix GetMacOSWindowInputTransform(Window source)
+    internal Matrix GetMacOSClientTransformFrom(Window source)
     {
         // Client origins share physical screen pixels; each window's local
         // coordinates use its own DIP scale, including the text transform.
@@ -163,12 +163,15 @@ public partial class Window
     }
 
     private Point GetMacOSOwnerInputPoint(Point position) =>
-        MacOSInputOwner.GetMacOSWindowInputTransform(this).Transform(position);
+        MacOSInputOwner.GetMacOSClientTransformFrom(this).Transform(position);
 
     private IReadOnlyList<Popup> GetMacOSMousePopupGroup()
     {
         var owner = MacOSInputOwner;
+        if (owner._macOSPopupHosts.Count == 0) return [];
+        // The input dispatcher handles its own overlay directly.
         return owner._macOSPopupHosts.Append(owner)
+            .Where(w => !ReferenceEquals(w, this))
             .SelectMany(w => w.OverlayLayer.Children.OfType<PopupRoot>().Select(r => r.OwnerPopup))
             .Concat(owner.MacOSExternalPopupGroup).Where(p => p.IsOpen).Distinct().ToArray();
     }

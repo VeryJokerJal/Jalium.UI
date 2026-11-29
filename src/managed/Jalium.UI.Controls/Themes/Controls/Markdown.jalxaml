@@ -187,6 +187,7 @@
                         ClipToBounds="True">
                     <MarkdownCodeTextPresenter
                         Name="PART_CodeText"
+                        HighlighterFactory="{TemplateBinding HighlighterFactory}"
                         Code="{TemplateBinding Code}"
                         CodeLanguage="{TemplateBinding CodeLanguage}"
                         ShowLineNumbers="{TemplateBinding ShowLineNumbers}"

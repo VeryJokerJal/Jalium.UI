@@ -68,8 +68,7 @@ internal sealed class MouseCommandInput
         return true;
     }
 
-    internal bool IsCurrent() => IsHostCurrent() && Target.IsEnabled && Target.IsVisible &&
-        !Jalium.UI.Styling.CssDisplayProperties.IsExitInert(Target) &&
+    internal bool IsCurrent() => IsHostCurrent() && Target.IsVisible &&
         InputRoute.IsCurrent(_route) && InputRoute.IsWithin(Target, _bindingScope);
 
     internal static void Raise(UIElement target, MouseEventArgs args, MouseCommandInput? input)

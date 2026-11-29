@@ -86,6 +86,91 @@ public sealed class MacOSTextBoxAlignmentTests : MacOSGeometryTestBase
         Assert.Equal(0, box.GetCharacterIndexFromPoint(new Point(expectedX, caret.Y + 2), true));
     }
 
+    [Fact]
+    public void SmallSemiboldSelectionCoversThePaintedTail()
+    {
+        const int width = 640, height = 64;
+        const string prefix = "https://feeds.example.test/one/build-tools/catalog/plugin-index.";
+        const string suffix = "json";
+        var box = new TextBox
+        {
+            Template = null,
+            Width = width,
+            Height = height,
+            Text = prefix,
+            FontFamily = new FontFamily("Helvetica Neue"),
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            Background = Brushes.Black,
+            Foreground = Brushes.White,
+            SelectionBrush = Brushes.Blue,
+            IsInactiveSelectionHighlightEnabled = true,
+            Padding = new Thickness(8),
+            BorderThickness = new Thickness(0),
+        };
+        using var context = RenderContext.GetOrCreateCurrent(RenderBackend.Software, forceReplace: true);
+        using var surface = context.CreateOffscreenRenderTarget(width, height);
+
+        byte[] prefixPixels = Paint();
+        box.Text += suffix;
+        byte[] fullPixels = Paint();
+        box.Select(prefix.Length, suffix.Length);
+        byte[] selectionPixels = Paint();
+
+        var ink = new SortedSet<int>();
+        var fill = new SortedSet<int>();
+        for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+        {
+            int offset = (y * width + x) * 4;
+            if (White(fullPixels, offset) && !White(prefixPixels, offset))
+                ink.Add(x);
+            if (selectionPixels[offset] > 150 && selectionPixels[offset + 1] < 80 && selectionPixels[offset + 2] < 80)
+                fill.Add(x);
+        }
+
+        Assert.NotEmpty(ink);
+        Assert.NotEmpty(fill);
+        Assert.InRange(ink.Min, fill.Min - 1, fill.Max);
+        Assert.InRange(ink.Max, fill.Min, fill.Max + 1);
+
+        byte[] Paint()
+        {
+            box.Measure(new Size(width, height));
+            box.Arrange(new Rect(0, 0, width, height));
+            surface.SetFullInvalidation();
+            surface.RequestReadback();
+            surface.BeginDraw();
+            surface.Clear(0, 0, 0, 1);
+            using (var draw = new RenderTargetDrawingContext(surface, context))
+            {
+                box.Render(draw);
+                draw.Close();
+            }
+            surface.EndDraw();
+            byte[] bytes = new byte[width * height * 4];
+            Assert.Equal(JaliumResult.Ok, surface.FetchReadback(bytes, width * 4, out var actualWidth, out var actualHeight));
+            Assert.Equal(width, actualWidth);
+            Assert.Equal(height, actualHeight);
+            return bytes;
+        }
+
+        static bool White(byte[] bytes, int i) => bytes[i] > 145 && bytes[i + 1] > 145 && bytes[i + 2] > 145;
+    }
+
+    [Fact]
+    public void FittingLeftAlignedLineClearsOffsetWhenCaretIsRevealed()
+    {
+        var box = Box(Sample, 420);
+        Arrange(box, 420);
+        box.ScrollToHorizontalOffset(60);
+        Assert.Equal(60, box.HorizontalOffset);
+
+        box.CaretIndex = 4;
+
+        Assert.Equal(0, box.HorizontalOffset);
+    }
+
     [Theory]
     [InlineData(1)] [InlineData(2)]
     public void OverflowKeepsCaretVisibleAndHitTestingUsesHorizontalScroll(int alignment)

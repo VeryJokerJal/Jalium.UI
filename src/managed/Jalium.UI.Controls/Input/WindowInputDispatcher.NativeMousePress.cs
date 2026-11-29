@@ -6,6 +6,10 @@ internal sealed partial class WindowInputDispatcher
 {
     public void HandleMouseDown(MouseButton button, Point position, MouseButtonStates buttons,
         ModifierKeys modifiers, int clickCount, int timestamp)
+        => DispatchMouseDown(button, position, buttons, modifiers, clickCount, timestamp, checkPopupDismissal: true);
+
+    private void DispatchMouseDown(MouseButton button, Point position, MouseButtonStates buttons,
+        ModifierKeys modifiers, int clickCount, int timestamp, bool checkPopupDismissal)
     {
         Mouse.NotifyPress();
         long press = unchecked(++_mousePressEpoch), globalPress = Mouse.PressEpoch;
@@ -14,7 +18,7 @@ internal sealed partial class WindowInputDispatcher
         // A nested Up may arrive before this packet ever reaches PointerDown.
         if (nativeMouse) SuppressMousePointerRelease(button);
         bool completed = false; Exception? failure = null;
-        try { completed = HandleMouseDownCore(button, position, buttons, modifiers, clickCount, timestamp); }
+        try { completed = HandleMouseDownCore(button, position, buttons, modifiers, clickCount, timestamp, checkPopupDismissal); }
         catch (Exception error) { failure = error; }
         if (nativeMouse && !completed && _mousePressEpoch == press)
         {

@@ -624,6 +624,9 @@ public:
         float innerBottomRight, float innerBottomLeft,
         bool stroke)
     {
+        if (width <= 0 || height <= 0 || width > INT32_MAX / kSamples)
+            return nullptr;
+
         for (auto& mask : masks_) {
             if (Matches(mask, width, height, originX, originY,
                     shapeWidth, shapeHeight,
@@ -719,78 +722,133 @@ private:
             NearlyEqual(mask.innerBottomLeft, innerBottomLeft);
     }
 
-    static bool InsideRoundedRect(
-        float x, float y, float width, float height,
-        float topLeft, float topRight, float bottomRight, float bottomLeft)
+    static constexpr int32_t kSamples = 4;
+    static constexpr float kSampleStep = 1.0f / kSamples;
+
+    struct RoundedRect {
+        float width, height;
+        float topLeft, topRight, bottomRight, bottomLeft;
+        float offset;
+    };
+
+    struct SampleSpan {
+        int32_t begin, end;
+    };
+
+    template <class Before>
+    static int32_t FirstSample(int32_t end, Before before)
     {
-        if (x < 0.0f || x > width || y < 0.0f || y > height) return false;
-        if (topLeft > 0.0f && x < topLeft && y < topLeft) {
-            const float dx = (x - topLeft) / topLeft;
-            const float dy = (y - topLeft) / topLeft;
-            return dx * dx + dy * dy <= 1.0f;
+        int32_t begin = 0;
+        while (begin < end) {
+            const int32_t middle = begin + (end - begin) / 2;
+            if (before(middle)) begin = middle + 1;
+            else end = middle;
         }
-        if (topRight > 0.0f && x > width - topRight && y < topRight) {
-            const float dx = (x - (width - topRight)) / topRight;
-            const float dy = (y - topRight) / topRight;
-            return dx * dx + dy * dy <= 1.0f;
-        }
-        if (bottomRight > 0.0f && x > width - bottomRight && y > height - bottomRight) {
-            const float dx = (x - (width - bottomRight)) / bottomRight;
-            const float dy = (y - (height - bottomRight)) / bottomRight;
-            return dx * dx + dy * dy <= 1.0f;
-        }
-        if (bottomLeft > 0.0f && x < bottomLeft && y > height - bottomLeft) {
-            const float dx = (x - bottomLeft) / bottomLeft;
-            const float dy = (y - (height - bottomLeft)) / bottomLeft;
-            return dx * dx + dy * dy <= 1.0f;
-        }
-        return true;
+        return begin;
+    }
+
+    static SampleSpan SamplesOnRow(
+        const RoundedRect& rect, float y, float originX, int32_t sampleCount)
+    {
+        y -= rect.offset;
+        if (y < 0.0f || y > rect.height) return {0, 0};
+
+        auto corner = [&](float top, float bottom) -> std::pair<float, float> {
+            if (top > 0.0f && y < top) return {top, (y - top) / top};
+            const float bottomCenter = rect.height - bottom;
+            if (bottom > 0.0f && y > bottomCenter)
+                return {bottom, (y - bottomCenter) / bottom};
+            return {0.0f, 0.0f};
+        };
+        const auto [leftRadius, leftY] = corner(rect.topLeft, rect.bottomLeft);
+        const auto [rightRadius, rightY] = corner(rect.topRight, rect.bottomRight);
+        const float rightCenter = rect.width - rightRadius;
+        auto sampleX = [&](int32_t i) {
+            return static_cast<float>(i / kSamples) +
+                (i % kSamples + 0.5f) * kSampleStep - originX - rect.offset;
+        };
+        // Each side has a single crossing on a subpixel row. Test the
+        // original circle inequality at the sample centers to keep edge coverage.
+        const int32_t begin = FirstSample(sampleCount, [&](int32_t i) {
+            const float x = sampleX(i);
+            if (x < 0.0f) return true;
+            if (x >= leftRadius || leftRadius <= 0.0f) return false;
+            const float dx = (x - leftRadius) / leftRadius;
+            return dx * dx + leftY * leftY > 1.0f;
+        });
+        const int32_t end = FirstSample(sampleCount, [&](int32_t i) {
+            const float x = sampleX(i);
+            if (x > rect.width) return false;
+            if (x <= rightCenter || rightRadius <= 0.0f) return true;
+            const float dx = (x - rightCenter) / rightRadius;
+            return dx * dx + rightY * rightY <= 1.0f;
+        });
+        return {begin, end};
     }
 
     static void Build(Mask& mask)
     {
-        constexpr int kSub = 4;
-        constexpr float kStep = 1.0f / static_cast<float>(kSub);
+        const RoundedRect outer{mask.shapeWidth, mask.shapeHeight,
+            mask.topLeft, mask.topRight, mask.bottomRight, mask.bottomLeft, 0.0f};
+        const RoundedRect inner{mask.innerWidth, mask.innerHeight,
+            mask.innerTopLeft, mask.innerTopRight, mask.innerBottomRight,
+            mask.innerBottomLeft, mask.innerOffset};
+        const bool hasInner = mask.stroke && inner.width > 0.0f && inner.height > 0.0f;
+        const int32_t sampleCount = mask.width * kSamples;
+        struct CoverageDelta {
+            int32_t pixel;
+            int hits;
+        };
+
         mask.spans.reserve(static_cast<size_t>(mask.height) * 8u);
         for (int32_t py = 0; py < mask.height; ++py) {
-            int32_t runStart = 0;
-            int runHits = -1;
-            auto flushRun = [&](int32_t runEnd) {
-                if (runHits <= 0 || runEnd <= runStart) return;
-                mask.spans.push_back({
-                    py, runStart, runEnd - runStart,
-                    static_cast<uint8_t>(runHits)
-                });
+            // Two intervals per sub-row and two boundaries per interval.
+            // A fractional boundary can change coverage in two pixels.
+            std::array<CoverageDelta, kSamples * 8> deltas;
+            size_t count = 0;
+            auto addBoundary = [&](int32_t sample, int sign) {
+                const int32_t pixel = sample / kSamples;
+                const int remainder = sample % kSamples;
+                deltas[count++] = {pixel, sign * (kSamples - remainder)};
+                if (remainder != 0)
+                    deltas[count++] = {pixel + 1, sign * remainder};
             };
-            for (int32_t px = 0; px < mask.width; ++px) {
-                int hits = 0;
-                for (int sy = 0; sy < kSub; ++sy) {
-                    const float y = static_cast<float>(py) +
-                        (sy + 0.5f) * kStep - mask.originY;
-                    for (int sx = 0; sx < kSub; ++sx) {
-                        const float x = static_cast<float>(px) +
-                            (sx + 0.5f) * kStep - mask.originX;
-                        if (!InsideRoundedRect(
-                                x, y, mask.shapeWidth, mask.shapeHeight,
-                                mask.topLeft, mask.topRight,
-                                mask.bottomRight, mask.bottomLeft)) continue;
-                        const bool insideInner = mask.stroke &&
-                            mask.innerWidth > 0.0f && mask.innerHeight > 0.0f &&
-                            InsideRoundedRect(
-                                x - mask.innerOffset, y - mask.innerOffset,
-                                mask.innerWidth, mask.innerHeight,
-                                mask.innerTopLeft, mask.innerTopRight,
-                                mask.innerBottomRight, mask.innerBottomLeft);
-                        if (!insideInner) ++hits;
+
+            for (int sy = 0; sy < kSamples; ++sy) {
+                const float y = static_cast<float>(py) +
+                    (sy + 0.5f) * kSampleStep - mask.originY;
+                const auto visible = SamplesOnRow(outer, y, mask.originX, sampleCount);
+                if (visible.begin >= visible.end) continue;
+                addBoundary(visible.begin, 1);
+                addBoundary(visible.end, -1);
+
+                if (hasInner) {
+                    const auto hole = SamplesOnRow(inner, y, mask.originX, sampleCount);
+                    const auto begin = std::max(hole.begin, visible.begin);
+                    const auto end = std::min(hole.end, visible.end);
+                    if (begin < end) {
+                        addBoundary(begin, -1);
+                        addBoundary(end, 1);
                     }
                 }
-                if (hits != runHits) {
-                    flushRun(px);
-                    runStart = px;
-                    runHits = hits;
-                }
             }
-            flushRun(mask.width);
+            std::sort(deltas.begin(), deltas.begin() + count,
+                [](const auto& left, const auto& right) { return left.pixel < right.pixel; });
+
+            int hits = 0;
+            int32_t start = 0;
+            for (size_t i = 0; i < count;) {
+                const auto pixel = deltas[i].pixel;
+                int change = 0;
+                while (i < count && deltas[i].pixel == pixel) {
+                    change += deltas[i++].hits;
+                }
+                if (change == 0) continue;
+                if (hits > 0 && pixel > start)
+                    mask.spans.push_back({py, start, pixel - start, static_cast<uint8_t>(hits)});
+                start = pixel;
+                hits += change;
+            }
         }
     }
 

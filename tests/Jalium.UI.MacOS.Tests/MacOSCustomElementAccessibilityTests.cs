@@ -193,6 +193,55 @@ public sealed unsafe class MacOSCustomElementAccessibilityTests
     }
 
     [Fact]
+    public void SelectedTabContentSupportsHitTestingBelowTheHeader()
+    {
+        using var fixture = new Fixture();
+        var template = new ControlTemplate(typeof(TabControl));
+        template.SetVisualTree(() =>
+        {
+            var layout = new Grid
+            {
+                RowDefinitions =
+                {
+                    new RowDefinition { Height = new GridLength(36) },
+                    new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }
+                },
+                Children = { new ItemsPresenter() }
+            };
+            var content = new ContentPresenter { Name = "PART_SelectedContentHost", ContentSource = "SelectedContent" };
+            Grid.SetRow(content, 1);
+            layout.Children.Add(content);
+            return layout;
+        });
+
+        var field = new TextBox { Height = 30, VerticalAlignment = VerticalAlignment.Top };
+        AutomationProperties.SetName(field, "Source address");
+        var tabs = new TabControl
+        {
+            Template = template,
+            Items =
+            {
+                new TabItem { Header = "Sources", Content = field },
+                new TabItem { Header = "Installed", Content = new Button { Content = "Open" } }
+            },
+            SelectedIndex = 0
+        };
+        fixture.SetContent(tabs);
+        ulong tabsId = Assert.Single(fixture.Children(1));
+        ulong selected = fixture.Children(tabsId)[0];
+        ulong fieldId = Assert.Single(fixture.Children(selected));
+        var header = fixture.Request(selected, MacOSAXOperation.Info);
+        var bounds = fixture.Request(fieldId, MacOSAXOperation.Info);
+        Assert.True(bounds.Y >= header.Y + header.Height);
+        Assert.Equal(fieldId, fixture.Request(1, MacOSAXOperation.HitTest, x: bounds.X + 5, y: bounds.Y + 5).ResultId);
+
+        tabs.SelectedIndex = 1;
+        fixture.Layout();
+        Assert.Empty(fixture.Children(selected));
+        Assert.NotEqual(fieldId, fixture.Request(1, MacOSAXOperation.HitTest, x: bounds.X + 5, y: bounds.Y + 5).ResultId);
+    }
+
+    [Fact]
     public void AnonymousLayoutDoesNotAddAccessibilityStopsOrDecorations()
     {
         using var fixture = new Fixture();

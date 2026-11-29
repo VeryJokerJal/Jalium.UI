@@ -295,22 +295,30 @@ public class MenuFlyoutItem : Control
     }
 
     /// <summary>
-    /// Closes the entire ancestor popup chain (e.g. a submenu popup plus its parent menu popup).
-    /// Items hosted inside a submenu should close the whole menu tree on invocation,
-    /// mirroring WinUI's MenuFlyout behavior.
+    /// Closes the menu and any menus that opened it as submenus.
     /// </summary>
     private void CloseMenuChain()
     {
         var popupRoot = FindAncestorPopupRoot();
         if (popupRoot == null)
             FindAncestorPresenter()?.CloseMenu();
+        var restoreFocus = IsKeyboardFocused;
+        UIElement? anchor = null;
         while (popupRoot != null)
         {
             var popup = popupRoot.OwnerPopup;
-            var placementTarget = popup.PlacementTarget;
+            anchor = popup.PlacementTarget;
             popup.IsOpen = false;
-            popupRoot = FindAncestorPopupRootFrom(placementTarget);
+            // An ordinary button can itself be inside a popup, such as a tool or a dialog.
+            // Only a submenu item represents another level of the same menu.
+            popupRoot = anchor is MenuFlyoutSubItem ? FindAncestorPopupRootFrom(anchor) : null;
         }
+
+        if (restoreFocus && anchor is { } target)
+            Dispatcher.BeginInvokeCritical(() =>
+            {
+                if (Keyboard.FocusedElement is not UIElement { IsVisible: true }) target.Focus();
+            });
     }
 
     private static PopupRoot? FindAncestorPopupRootFrom(UIElement? element)

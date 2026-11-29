@@ -32,6 +32,22 @@ public sealed class WindowCommandBarTemplateTests
     }
 
     [Fact]
+    public void CommandsOfDifferentHeightsShareTheCaptionContentCenter()
+    {
+        var left = new TextBox { Width = 120, Height = 32 };
+        var right = new Button { Width = 28, Height = 28 };
+        var bar = Create();
+        bar.LeftCommands = left;
+        bar.RightCommands = right;
+        Layout(bar);
+
+        // The native caption centers its buttons above the bottom divider.
+        var center = (bar.ActualHeight - bar.BorderThickness.Bottom) / 2;
+        Assert.Equal(center, left.TransformToAncestor(bar).Y + left.ActualHeight / 2);
+        Assert.Equal(center, right.TransformToAncestor(bar).Y + right.ActualHeight / 2);
+    }
+
+    [Fact]
     public void TitleAndAvailabilityStatesFollowDependencyProperties()
     {
         var bar = Create(); bar.Title = "Window title"; Layout(bar);
@@ -86,9 +102,10 @@ public sealed class WindowCommandBarTemplateTests
         // An explicit native inset has higher precedence than CSS padding.
         bar.ClearValue(Control.PaddingProperty);
         Css.SetStyle(bar, "border:3px solid lime;padding:12px"); Layout(bar);
-        Assert.Equal(new Point(15, 15), left.TransformToAncestor(bar));
         var frame = Assert.IsType<Border>(bar.FindName("PART_Border"));
-        Assert.Equal(370, Assert.IsType<Grid>(frame.Child).RenderSize.Width);
+        var content = Assert.IsType<Grid>(frame.Child);
+        Assert.Equal(new Point(15, 15), content.TransformToAncestor(bar));
+        Assert.Equal(370, content.RenderSize.Width);
     }
 
     [Fact]

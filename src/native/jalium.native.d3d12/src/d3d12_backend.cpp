@@ -17,6 +17,22 @@
 namespace jalium {
 
 namespace {
+bool IsWindowsOnArm64()
+{
+#if defined(_M_ARM64) || defined(_M_ARM64EC)
+    return true;
+#else
+    using QueryMachine = BOOL (WINAPI*)(HANDLE, USHORT*, USHORT*);
+    const auto queryMachine = reinterpret_cast<QueryMachine>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "IsWow64Process2"));
+    USHORT processMachine = IMAGE_FILE_MACHINE_UNKNOWN;
+    USHORT nativeMachine = IMAGE_FILE_MACHINE_UNKNOWN;
+    return queryMachine &&
+        queryMachine(GetCurrentProcess(), &processMachine, &nativeMachine) &&
+        nativeMachine == IMAGE_FILE_MACHINE_ARM64;
+#endif
+}
+
 bool IsWarpForced()
 {
     wchar_t* value = nullptr;
@@ -112,6 +128,29 @@ bool IsSoftwareAdapter(const DXGI_ADAPTER_DESC1& desc)
 {
     return (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 ||
         (desc.VendorId == 0x1414 && desc.DedicatedVideoMemory == 0);
+}
+
+bool HasHardwareD3D12Adapter()
+{
+    ComPtr<IDXGIFactory4> factory;
+    if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) {
+        return false;
+    }
+
+    for (UINT index = 0; ; ++index) {
+        ComPtr<IDXGIAdapter1> adapter;
+        if (FAILED(factory->EnumAdapters1(index, &adapter))) {
+            return false;
+        }
+
+        DXGI_ADAPTER_DESC1 description = {};
+        if (SUCCEEDED(adapter->GetDesc1(&description)) &&
+            !IsSoftwareAdapter(description) &&
+            SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0,
+                __uuidof(ID3D12Device), nullptr))) {
+            return true;
+        }
+    }
 }
 
 bool IsGpuSelectionTraceEnabled()
@@ -465,8 +504,12 @@ bool D3D12Backend::CreateD3D12Device(void* preferredWindow) {
         break;
     }
 
+    // WARP can fault inside the system driver on Windows on Arm. Let the
+    // window fallback ladder select the packaged software renderer there.
+    const bool allowWarp = !IsWindowsOnArm64();
+
     // Strategy 0: Explicit WARP fallback (software D3D12 device).
-    if (IsWarpForced() && tryCreateWarpDevice()) {
+    if (allowWarp && IsWarpForced() && tryCreateWarpDevice()) {
         selectedStrategy = L"forced-warp";
         OutputDebugStringA("[D3D12Backend] Using forced WARP adapter.\n");
     }
@@ -583,7 +626,7 @@ bool D3D12Backend::CreateD3D12Device(void* preferredWindow) {
     }
 
     // Strategy 4: Final WARP fallback when no hardware adapter can be created.
-    if (!device_ && tryCreateWarpDevice()) {
+    if (!device_ && allowWarp && tryCreateWarpDevice()) {
         selectedStrategy = L"warp-fallback";
         OutputDebugStringA("[D3D12Backend] Falling back to WARP adapter.\n");
     }
@@ -810,6 +853,10 @@ Bitmap* D3D12Backend::CreateBitmapFromPixels(const uint8_t* pixels, uint32_t wid
 }
 
 IRenderBackend* CreateD3D12Backend() {
+    // Let context creation fall back before text and image resources request a device.
+    if (IsWindowsOnArm64() && !HasHardwareD3D12Adapter()) {
+        return nullptr;
+    }
     return new D3D12Backend();
 }
 

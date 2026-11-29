@@ -18,6 +18,8 @@ public sealed partial class FormattedText
     // callers which already position their own glyph origins.
     internal TextAlignment? NativeTextAlignment { get; init; }
     internal bool NativeNoWrap { get; init; }
+    // Text editors position the caret and selection using this font weight.
+    internal bool PreserveFontWeight { get; init; }
     // Immutable platform layout used by flow content. Keeping it on the draw
     // command preserves shaping through effect captures and display lists.
     private object? _platformTextLine;

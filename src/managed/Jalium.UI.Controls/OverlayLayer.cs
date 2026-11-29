@@ -121,10 +121,10 @@ internal sealed class OverlayLayer : Canvas
     }
 
     /// <summary>
-    /// Handles light dismiss logic. Called by Window on mouse down.
-    /// Returns true if the click was consumed by light dismiss (i.e., clicked outside all popups).
+    /// Handles light dismiss on a pointer press.
+    /// Returns true if light dismiss consumed a press outside the popups.
     /// </summary>
-    public bool TryHandleLightDismiss(Point windowPosition)
+    public bool TryHandleLightDismiss(Point windowPosition, Func<bool>? isCurrent = null)
     {
         if (_lightDismissRoots.Count == 0) return false;
 
@@ -143,7 +143,7 @@ internal sealed class OverlayLayer : Canvas
         }
 
         // Click is outside all light-dismiss popups — close them
-        return CloseLightDismissPopups() > 0;
+        return CloseLightDismissPopups(isCurrent) > 0;
     }
 
     /// <summary>
@@ -214,7 +214,7 @@ internal sealed class OverlayLayer : Canvas
         {
             if (isCurrent?.Invoke() == false) break;
             if (!_lightDismissRoots.Contains(item.Root)) continue;
-            item.Popup.IsOpen = false;
+            item.Popup.SetCurrentValue(Popup.IsOpenProperty, false);
             closed++;
         }
 

@@ -21,3 +21,15 @@ public interface ISyntaxHighlighter
     /// </summary>
     object? GetInitialState();
 }
+
+/// <summary>
+/// A highlighter that can use later lines to classify earlier ones.
+/// </summary>
+public interface ISnapshotSyntaxHighlighter : ISyntaxHighlighter
+{
+    /// <summary>
+    /// Creates a highlighter for the displayed source. Pass the same lines, in order,
+    /// with 1-based line numbers when highlighting this snapshot.
+    /// </summary>
+    ISyntaxHighlighter WithSource(IReadOnlyList<string> lines);
+}

@@ -82,6 +82,7 @@ public:
     void PopOpacity() override;
     void SetShapeType(int type, float n) override;
     void SetVSyncEnabled(bool enabled) override;
+    void SetExternalPresentPacing(bool enabled) override;
     // Vulkan has no stencil-then-cover MSAA path renderer (paths tessellate to
     // the triangle-fill pipeline); the base contract lets such backends map
     // this knob differently. We treat it as a path-quality control: a higher

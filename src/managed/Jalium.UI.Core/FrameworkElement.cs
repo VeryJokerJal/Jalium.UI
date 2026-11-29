@@ -1761,6 +1761,9 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
 
     #region Hit Testing
 
+    [ThreadStatic]
+    private static (FrameworkElement? Parent, long Epoch) s_hitTestVisibility;
+
     /// <summary>VisualTreeHelper supplies local coordinates; the native point
     /// overload below receives coordinates in the element's parent.</summary>
     protected override HitTestResult? HitTestCore(PointHitTestParameters hitTestParameters)
@@ -1773,8 +1776,11 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
     /// <inheritdoc />
     protected override HitTestResult? HitTestCore(Point point)
     {
+        var epoch = HitTestEpoch;
+        bool parentWasChecked = s_hitTestVisibility.Parent is { } parent &&
+            ReferenceEquals(parent, VisualParent) && s_hitTestVisibility.Epoch == epoch;
         // 整个子树的"接收输入"开关：Visibility 不可见或显式拒收 → 子和自己都不会被命中。
-        if (Visibility != Visibility.Visible || !IsHitTestVisible ||
+        if (Visibility != Visibility.Visible || !(parentWasChecked ? IsHitTestVisibleLocally : IsHitTestVisible) ||
             Styling.CssDisplayProperties.IsCollapsedFlexItem(this) ||
             Styling.CssDisplayProperties.IsExitInert(this))
         {
@@ -1864,7 +1870,7 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
                         parentPoint = new Point(childLocal.X + fe._visualBounds.X, childLocal.Y + fe._visualBounds.Y);
                     }
 
-                    var childResult = fe.HitTestCore(parentPoint);
+                    var childResult = HitTestChild(fe, parentPoint, epoch);
                     if (childResult != null)
                     {
                         return childResult;
@@ -1905,6 +1911,16 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
             return null;
 
         return HitTestResult.GetReusable(this);
+    }
+
+    private HitTestResult? HitTestChild(FrameworkElement child, Point point, long epoch)
+    {
+        // Normal descendants can reuse the parent's inherited hit-test gate.
+        // An unrelated parent or an invalidation falls back to the full check.
+        var previous = s_hitTestVisibility;
+        s_hitTestVisibility = (this, epoch);
+        try { return child.HitTestCore(point); }
+        finally { s_hitTestVisibility = previous; }
     }
 
     /// <summary>

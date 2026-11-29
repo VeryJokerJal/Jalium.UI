@@ -187,6 +187,28 @@ public sealed class MacOSMenuPopupScrollHostTemplateTests
         Assert.Equal(0, host.VerticalOffset);
     }
 
+    [Fact]
+    public void KeyboardFocusRevealsTheLastAndFirstItemsInsideTheScrollViewport()
+    {
+        var host = Create();
+        var viewer = Viewer(host);
+        Assert.True(host.IsOverflowing);
+
+        RevealAndCheck(Assert.IsAssignableFrom<FrameworkElement>(host.Items[^1]));
+        Assert.InRange(Math.Abs(viewer.ScrollableHeight - viewer.VerticalOffset), 0, .5);
+        RevealAndCheck(Assert.IsAssignableFrom<FrameworkElement>(host.Items[0]));
+        Assert.InRange(viewer.VerticalOffset, 0, .5);
+
+        void RevealAndCheck(FrameworkElement item)
+        {
+            item.RaiseEvent(new KeyboardFocusChangedEventArgs(UIElement.GotKeyboardFocusEvent, null, item));
+            Layout(host);
+            var y = item.TranslatePoint(new Point(), viewer).Y;
+            Assert.True(y >= -.5 && y + item.ActualHeight <= viewer.ViewportHeight + .5,
+                $"Focused item spans {y:F1}–{y + item.ActualHeight:F1} in a {viewer.ViewportHeight:F1}-point viewport.");
+        }
+    }
+
     private static readonly Lazy<ResourceDictionary> Defaults = new(() =>
     {
         ThemeLoader.Initialize();

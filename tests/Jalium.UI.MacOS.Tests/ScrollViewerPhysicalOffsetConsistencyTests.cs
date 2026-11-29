@@ -59,6 +59,52 @@ public sealed class ScrollViewerPhysicalOffsetConsistencyTests : IDisposable
         Assert.Equal(300, viewer.VerticalOffset, 1);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LiveThumbOffsetCommitRequestsAnotherFrameAfterTheThumbWasPainted(bool horizontal)
+    {
+        var content = new Grid { MinWidth = 600, MinHeight = 800 };
+        var viewer = new ScrollViewer
+        {
+            Content = content,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            IsOverlayScrollBarEnabled = false,
+            IsScrollBarAutoHideEnabled = false,
+        };
+        var host = new RecordingWindowHost { Child = viewer };
+        Layout(viewer, content, 300, 200);
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        var barField = typeof(ScrollViewer).GetField(horizontal ? "_horizontalScrollBar" : "_verticalScrollBar", flags);
+        var bar = Assert.IsType<ScrollBar>(barField!.GetValue(viewer));
+        var track = Assert.IsType<Track>(bar.FindName("PART_Track"));
+        var thumb = Assert.IsType<Thumb>(track.Thumb);
+
+        thumb.RaiseEvent(new DragStartedEventArgs(0, 0) { RoutedEvent = Thumb.DragStartedEvent });
+        try
+        {
+            thumb.RaiseEvent(new DragDeltaEventArgs(horizontal ? 30 : 0, horizontal ? 0 : 30)
+                { RoutedEvent = Thumb.DragDeltaEvent });
+            Assert.True(bar.Value > 0);
+            Assert.Equal(0, horizontal ? viewer.HorizontalOffset : viewer.VerticalOffset);
+
+            // The thumb's frame was already painted. No further mouse event
+            // or layout invalidation will schedule the delayed content repaint.
+            host.ResetRequests();
+            typeof(ScrollViewer).GetMethod("OnDragScrollCoalesceTick", flags)!.Invoke(viewer, [null, EventArgs.Empty]);
+
+            Assert.Equal(bar.Value, horizontal ? viewer.HorizontalOffset : viewer.VerticalOffset);
+            Assert.True(content.IsArrangeValid);
+            Assert.True(host.FrameRequested);
+        }
+        finally
+        {
+            thumb.RaiseEvent(new DragCompletedEventArgs(0, 0, canceled: false)
+                { RoutedEvent = Thumb.DragCompletedEvent });
+        }
+    }
+
     private static void Layout(ScrollViewer viewer, Grid content, double width, double height)
     {
         // Detached control trees have no Window LayoutManager for ancestor invalidation.
@@ -68,5 +114,16 @@ public sealed class ScrollViewerPhysicalOffsetConsistencyTests : IDisposable
             viewer.Measure(new Size(width, height));
             viewer.Arrange(new Rect(0, 0, width, height));
         }
+    }
+
+    private sealed class RecordingWindowHost : Decorator, IWindowHost
+    {
+        public bool FrameRequested { get; private set; }
+        public void ResetRequests() => FrameRequested = false;
+        public void InvalidateWindow() => FrameRequested = true;
+        public void AddDirtyElement(UIElement element) { }
+        public void RequestFullInvalidation() { }
+        public void SetNativeCapture() { }
+        public void ReleaseNativeCapture() { }
     }
 }

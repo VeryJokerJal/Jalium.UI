@@ -3,6 +3,7 @@ using Jalium.UI.Controls.Primitives;
 using Jalium.UI.Input;
 using Jalium.UI.Media;
 using Jalium.UI.Media.Animation;
+using Jalium.UI.Threading;
 
 namespace Jalium.UI.Controls;
 
@@ -27,6 +28,8 @@ public class ComboBox : Selector
     }
 
     private Popup? _popup;
+    private PopupRoot? _dropDownRoot;
+    private bool _selectionRevealPending;
     private ToggleButton? _toggleButton;
     private TextBox? _editableTextBox;
     private ContentPresenter? _selectionPresenter;
@@ -419,8 +422,10 @@ public class ComboBox : Selector
 
         if (_popup != null)
         {
+            _popup.Opened -= OnPopupOpened;
             _popup.Closed -= OnPopupClosed;
         }
+        ObserveDropDownRoot(null);
 
         if (_editableTextBox != null)
         {
@@ -447,6 +452,7 @@ public class ComboBox : Selector
         // Wire up popup
         if (_popup != null)
         {
+            _popup.Opened += OnPopupOpened;
             _popup.Closed += OnPopupClosed;
         }
 
@@ -457,6 +463,7 @@ public class ComboBox : Selector
 
         UpdatePopupPlacement();
         SyncPopupOpenState();
+        ObserveDropDownRoot(_popup?.OpenPopupRoot);
 
         // Find the arrow Path inside ToggleButton's template for the open/close indicator.
         _arrowPath = FindDescendant<Shapes.Path>(_toggleButton);
@@ -499,9 +506,11 @@ public class ComboBox : Selector
             // template opens a second, live popup. Unsubscribe first so this mechanical
             // teardown does not feed a false close back into IsDropDownOpen; the new
             // PART_Popup will inherit and continue the same logical open state.
+            _popup.Opened -= OnPopupOpened;
             _popup.Closed -= OnPopupClosed;
             _popup.IsOpen = false;
         }
+        ObserveDropDownRoot(null);
         if (_editableTextBox != null)
         {
             _editableTextBox.TextChanged -= OnEditableTextBoxTextChanged;
@@ -530,8 +539,12 @@ public class ComboBox : Selector
         IsDropDownOpen = false;
     }
 
+    private void OnPopupOpened(object? sender, EventArgs e)
+        => ObserveDropDownRoot(_popup?.OpenPopupRoot);
+
     private void OnPopupClosed(object? sender, EventArgs e)
     {
+        ObserveDropDownRoot(null);
         if (_isCloseAnimating) return;
 
         _isDropDownOpen = false;
@@ -750,6 +763,37 @@ public class ComboBox : Selector
     {
         UpdateSelectionBoxItem();
         SyncItemContainerSelection();
+        QueueSelectionReveal();
+    }
+
+    private void ObserveDropDownRoot(PopupRoot? root)
+    {
+        if (ReferenceEquals(root, _dropDownRoot)) return;
+        if (_dropDownRoot != null) _dropDownRoot.SizeChanged -= OnDropDownSizeChanged;
+        _dropDownRoot = root;
+        if (root == null) return;
+        root.SizeChanged += OnDropDownSizeChanged;
+        QueueSelectionReveal();
+    }
+
+    private void OnDropDownSizeChanged(object? sender, SizeChangedEventArgs e)
+        => QueueSelectionReveal();
+
+    private void QueueSelectionReveal()
+    {
+        if (_selectionRevealPending || !IsDropDownOpen || _dropDownRoot == null || SelectedIndex < 0) return;
+
+        _selectionRevealPending = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        {
+            _selectionRevealPending = false;
+            if (!IsDropDownOpen || _dropDownRoot == null || SelectedIndex < 0) return;
+
+            if (ItemContainerGenerator.ContainerFromIndex(SelectedIndex) is FrameworkElement container)
+                container.BringIntoView();
+            else if (ItemsHost is VirtualizingPanel panel)
+                panel.BringIndexIntoView(SelectedIndex);
+        });
     }
 
     private WeakReference<ComboBoxItem>? _selectedItemContainer;

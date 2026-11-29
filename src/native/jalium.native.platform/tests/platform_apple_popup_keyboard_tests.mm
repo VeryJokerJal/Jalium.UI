@@ -6,6 +6,15 @@
 #include <thread>
 #include <utility>
 
+@interface PopupInputTestApplication : NSApplication
+@property(nonatomic, strong) NSWindow* testKeyWindow;
+@end
+
+@implementation PopupInputTestApplication
+- (BOOL)isActive { return self.testKeyWindow != nil || [super isActive]; }
+- (NSWindow*)keyWindow { return self.testKeyWindow ?: [super keyWindow]; }
+@end
+
 static int checks;
 static void Check(bool value, const char* message)
 {
@@ -16,6 +25,7 @@ static void Check(bool value, const char* message)
 struct Popup {
     JaliumPlatformWindow* window = nullptr;
     NSWindow* native = nil;
+    NSView* view = nil;
     bool supported = true;
     uint64_t eligible = 1;
     int queries = 0;
@@ -47,7 +57,8 @@ struct Popup {
         params.x = 100; params.y = 120; params.width = 240; params.height = 100; params.style = style;
         window = jalium_window_create(&params);
         Check(window != nullptr, "create popup");
-        native = ((__bridge NSView*)reinterpret_cast<void*>(jalium_window_get_native_handle(window))).window;
+        view = (__bridge NSView*)reinterpret_cast<void*>(jalium_window_get_native_handle(window));
+        native = view.window;
         jalium_apple_window_set_accessibility(window, Query, this);
         jalium_apple_window_show(window, 0);
     }
@@ -58,6 +69,7 @@ struct Popup {
 int main()
 {
     @autoreleasepool {
+        auto* app = (PopupInputTestApplication*)[PopupInputTestApplication sharedApplication];
         if (jalium_platform_init() != JALIUM_OK) return 2;
         [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
         [NSApp finishLaunching];
@@ -128,6 +140,25 @@ int main()
                     "pointer-enabled popup retains legacy keyboard eligibility");
                 jalium_window_set_enabled(pointer.window, 0);
                 Check(!pointer.native.canBecomeKeyWindow, "disabled popup cannot become key");
+            }
+            {
+                Popup owner(JALIUM_WINDOW_STYLE_BORDERLESS);
+                Popup pointer(JALIUM_WINDOW_STYLE_BORDERLESS | JALIUM_WINDOW_STYLE_POPUP);
+                Popup unrelated(JALIUM_WINDOW_STYLE_BORDERLESS);
+                Check(jalium_window_set_owner(pointer.window, jalium_window_get_native_handle(owner.window)) == JALIUM_OK,
+                    "attach popup to its visible owner");
+                app.testKeyWindow = owner.native;
+                Check([pointer.view acceptsFirstMouse:nil],
+                    "an interactive popup accepts the owner's first click");
+                Check(![unrelated.view acceptsFirstMouse:nil],
+                    "unrelated windows retain AppKit first-click behavior");
+                app.testKeyWindow = pointer.native;
+                Check([owner.view acceptsFirstMouse:nil],
+                    "the owner receives the first outside click from its key popup");
+                jalium_window_set_enabled(owner.window, 0);
+                Check(![owner.view acceptsFirstMouse:nil],
+                    "disabled owner rejects the first click");
+                app.testKeyWindow = nil;
             }
         } catch (const std::exception& error) {
             std::fprintf(stderr, "FAIL popup keyboard: %s\n", error.what()); result = 1;

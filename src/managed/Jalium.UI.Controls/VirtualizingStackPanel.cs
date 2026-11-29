@@ -1,6 +1,7 @@
 using System.Collections.Specialized;
 using Jalium.UI.Controls.Primitives;
 using Jalium.UI.Controls.Virtualization;
+using Jalium.UI.Input;
 using Jalium.UI.Styling;
 
 using Jalium.UI.Media;
@@ -506,7 +507,9 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
         var itemCount = GetItemCount();
         EnsureHeightIndex(itemCount);
 
-        SetViewport(CoerceViewport(availableSize));
+        var viewport = CoerceViewport(availableSize);
+        var keepFocusedIndex = FocusedIndexForViewportShrink(viewport);
+        SetViewport(viewport);
         var viewportAxisSize = GetAxisSize(_viewport);
         _measuredViewportAxis = viewportAxisSize;
         if (IsUsableViewportAxis(_viewportRecoveryArrangeAxis) &&
@@ -537,7 +540,7 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
         // A distant item's estimated offset can move while this pass learns row
         // sizes. Measure the requested item first and keep it in the realization
         // window until its final position is known.
-        var bringIntoViewIndex = _bringIntoViewIndex;
+        var bringIntoViewIndex = _bringIntoViewIndex >= 0 ? _bringIntoViewIndex : keepFocusedIndex;
         _bringIntoViewIndex = -1;
         if (bringIntoViewIndex >= 0 && bringIntoViewIndex < itemCount)
         {
@@ -639,8 +642,14 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
             return ArrangeNonVirtualized(finalSize);
         }
 
-        SetViewport(CoerceViewport(finalSize));
+        var viewport = CoerceViewport(finalSize);
+        var keepFocusedIndex = FocusedIndexForViewportShrink(viewport);
+        SetViewport(viewport);
         SetComputedOffset(CoerceOffset(_computedOffset));
+        if (keepFocusedIndex >= 0)
+        {
+            BringIndexIntoView(keepFocusedIndex);
+        }
 
         // SortedList iterates in key order — no allocation needed
         for (int i = 0; i < _realizedContainers.Count; i++)
@@ -737,6 +746,36 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
     #endregion
 
     #region Virtualization Support
+
+    private int FocusedIndexForViewportShrink(Size viewport)
+    {
+        var previousSize = GetViewportAxisSize();
+        var nextSize = GetAxisSize(viewport);
+        var crossAxisShrank = GetCrossAxisSize(viewport) < GetCrossAxisSize(_viewport) - 0.5;
+        if (_bringIntoViewIndex >= 0 || !IsUsableViewportAxis(previousSize) || !IsUsableViewportAxis(nextSize) ||
+            (nextSize >= previousSize - 0.5 && !crossAxisShrank) || !IsKeyboardFocusWithin || Generator == null)
+        {
+            return -1;
+        }
+
+        var container = Keyboard.FocusedElement as Visual;
+        while (container is not null && !ReferenceEquals(container.VisualParent, this))
+        {
+            container = container.VisualParent;
+        }
+
+        var index = container is null ? -1 : Generator.IndexFromContainer(container);
+        if (index < 0)
+        {
+            return -1;
+        }
+
+        var start = GetSpacedOffset(index);
+        var end = start + _heightIndex.GetHeightAt(index);
+        // Preserve the row that was visible before resizing. Deliberate scrolling away from it wins.
+        return start >= _computedOffset - 0.5 && end <= _computedOffset + previousSize + 0.5 &&
+            (crossAxisShrank || end > _computedOffset + nextSize + 0.5) ? index : -1;
+    }
 
     /// <inheritdoc />
     protected internal override void BringIndexIntoView(int index)
@@ -1097,7 +1136,7 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
 
     #region Internal Helpers
 
-    private bool ShouldVirtualize()
+    internal bool ShouldVirtualize()
     {
         return GetIsVirtualizing(GetOwner()) && Generator != null;
     }

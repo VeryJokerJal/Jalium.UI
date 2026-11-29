@@ -126,6 +126,44 @@ public sealed class MacOSWindowWheelButtonTests
         AssertGlobalMask(12);
     }
 
+    [Fact]
+    public void NativeWindowLeaveCancelsDirectWheelUntilMotionResumesInside()
+    {
+        using var fixture = new WheelFixture();
+        var phases = new List<(MouseWheelPhase Direct, MouseWheelPhase Momentum)>();
+        fixture.Target.PreviewMouseWheel += (_, e) => phases.Add((e.Phase, e.MomentumPhase));
+
+        fixture.Send(0, true, phase: MouseWheelPhase.Began);
+        fixture.SendBoundary(PlatformEventType.MouseLeave);
+        Assert.Equal([(MouseWheelPhase.Began, MouseWheelPhase.None),
+            (MouseWheelPhase.Cancelled, MouseWheelPhase.None)], phases);
+
+        fixture.Send(0, true, x: 400);
+        fixture.SendBoundary(PlatformEventType.MouseEnter);
+        fixture.Send(0, true, phase: MouseWheelPhase.None, momentum: MouseWheelPhase.Changed);
+        Assert.Equal(2, phases.Count);
+
+        // A Magic Mouse can continue the same physical contact after reentry.
+        fixture.Send(0, true);
+        Assert.Equal((MouseWheelPhase.Changed, MouseWheelPhase.None), phases[2]);
+    }
+
+    [Fact]
+    public void NativeWindowLeaveKeepsMomentumAfterTheDirectGestureHasEnded()
+    {
+        using var fixture = new WheelFixture();
+        var phases = new List<(MouseWheelPhase Direct, MouseWheelPhase Momentum)>();
+        fixture.Target.PreviewMouseWheel += (_, e) => phases.Add((e.Phase, e.MomentumPhase));
+
+        fixture.Send(0, true, phase: MouseWheelPhase.Began);
+        fixture.Send(0, true, phase: MouseWheelPhase.Ended);
+        fixture.SendBoundary(PlatformEventType.MouseLeave);
+        fixture.Send(0, true, x: 400, phase: MouseWheelPhase.None, momentum: MouseWheelPhase.Began);
+
+        Assert.Equal([(MouseWheelPhase.Began, MouseWheelPhase.None),
+            (MouseWheelPhase.Ended, MouseWheelPhase.None), (MouseWheelPhase.None, MouseWheelPhase.Began)], phases);
+    }
+
     private static void AssertMask(uint mask, MouseEventArgs e)
     {
         Assert.Equal(State(mask, 1), e.LeftButton);
@@ -161,15 +199,20 @@ public sealed class MacOSWindowWheelButtonTests
             Window.Measure(new Size(240, 180));
             Window.Arrange(new Rect(0, 0, 240, 180));
         }
-        internal void Send(uint mask, bool available, float x = 50) => typeof(Window)
+        internal void Send(uint mask, bool available, float x = 50, MouseWheelPhase phase = MouseWheelPhase.Changed,
+            MouseWheelPhase momentum = MouseWheelPhase.None) => Dispatch(new PlatformEvent
+        {
+            Type = PlatformEventType.MouseWheel, MouseX = x, MouseY = 50,
+            MouseButtons = mask, HasMouseButtonStates = available,
+            WheelDeltaX = .125f, WheelDeltaY = -.25f, WheelHasPreciseScrollingDeltas = true,
+            WheelPhase = phase, WheelMomentumPhase = momentum,
+        });
+
+        internal void SendBoundary(PlatformEventType type) => Dispatch(new PlatformEvent { Type = type });
+
+        private void Dispatch(PlatformEvent packet) => typeof(Window)
             .GetMethod("OnPlatformEvent", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .Invoke(Window, [new PlatformEvent
-            {
-                Type = PlatformEventType.MouseWheel, MouseX = x, MouseY = 50,
-                MouseButtons = mask, HasMouseButtonStates = available,
-                WheelDeltaX = .125f, WheelDeltaY = -.25f, WheelHasPreciseScrollingDeltas = true,
-                WheelPhase = MouseWheelPhase.Changed,
-            }]);
+            .Invoke(Window, [packet]);
         public void Dispose()
         {
             Mouse.Capture(null);

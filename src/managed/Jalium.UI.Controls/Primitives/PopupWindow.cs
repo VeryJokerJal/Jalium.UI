@@ -488,6 +488,8 @@ internal sealed partial class PopupWindow : Decorator, IWindowHost, ILayoutManag
                 _platformWindow.GetSurface(), Math.Max(1, _width), Math.Max(1, _height))
             : context.CreateRenderTargetForComposition(
                 _hwnd, Math.Max(1, _width), Math.Max(1, _height));
+        if (_platformWindow != null && context.Backend == RenderBackend.Vulkan)
+            _renderTarget.SetExternalPresentPacing(true);
 
         // Match D2D DPI to the parent monitor scale.
         var dpi = (float)(_parentWindow.DpiScale * 96.0);
@@ -580,7 +582,8 @@ internal sealed partial class PopupWindow : Decorator, IWindowHost, ILayoutManag
             if (!renderTarget.TryBeginDraw())
             {
                 Jalium.UI.Diagnostics.HoverTrace.Bump(Jalium.UI.Diagnostics.HoverTrace.POP_BEGINFAIL);
-                ScheduleRenderAfterRecovery();
+                if (renderTarget.ExternalPresentPacingEnabled) RetryOnNextFrame();
+                else ScheduleRenderAfterRecovery();
                 return;
             }
             bool drawSessionActive = true;
@@ -630,6 +633,10 @@ internal sealed partial class PopupWindow : Decorator, IWindowHost, ILayoutManag
             }
 
             _drawingContext?.TrimCacheIfNeeded();
+        }
+        catch (RenderPipelineException ex) when (ex.Stage == "End" && ex.Result == JaliumResult.Busy)
+        {
+            RetryOnNextFrame();
         }
         catch (RenderPipelineException ex)
         {
@@ -889,6 +896,12 @@ internal sealed partial class PopupWindow : Decorator, IWindowHost, ILayoutManag
 
         ClearRenderFlag(RenderFlag_DirtyBetween);
         ScheduleProcessRender();
+    }
+
+    private void RetryOnNextFrame()
+    {
+        SetRenderFlag(RenderFlag_DirtyBetween);
+        Jalium.UI.Media.CompositionTarget.RequestFrame();
     }
 
     private void StopRenderRecoveryRetry()

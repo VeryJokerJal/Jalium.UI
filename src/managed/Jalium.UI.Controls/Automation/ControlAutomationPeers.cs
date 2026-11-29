@@ -831,6 +831,9 @@ public class TabItemAutomationPeer : SelectorItemAutomationPeer, Jalium.UI.Autom
     protected override AutomationPeer? GetParentCore() => IsRetired ? null
         : ItemsControlAutomationPeer ?? ItemOwner?.TabControl?.GetAutomationPeer();
 
+    // The shared presenter hosts the selected page outside the tab item's visual subtree.
+    protected override bool ShouldCacheChildren => false;
+
     protected override List<AutomationPeer> GetChildrenCore()
     {
         if (IsRetired || !IsSelected) return [];

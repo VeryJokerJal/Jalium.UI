@@ -45,6 +45,8 @@ public sealed class FlyoutShowOptions
     /// Gets or sets the point relative to the placement target at which to show the flyout.
     /// </summary>
     public Point? Position { get; set; }
+    /// <summary>Bounds the flyout and its submenus to a visible element in the same window.</summary>
+    public FrameworkElement? PlacementBoundary { get; set; }
     /// <summary>
     /// Gets or sets the show mode for the flyout.
     /// </summary>
@@ -135,6 +137,7 @@ public abstract class FlyoutBase : DependencyObject
         if (_popup == null)
             return;
         _popup.PlacementTarget = placementTarget;
+        _popup.PlacementBoundary = options.PlacementBoundary;
         _popup.DataContext = placementTarget.DataContext;
         if (_frame != null)
         {
@@ -151,12 +154,15 @@ public abstract class FlyoutBase : DependencyObject
             // 这种场景就该精确贴鼠标，而不是再叠到 Bottom/Top 锚点上）。用 Relative 让 Popup 把偏移
             // 从 target 左上角起算；忽略 Placement，由调用方通过 Position 完全决定位置。
             _popup.Placement = PlacementMode.Relative;
+            _popup.CustomPopupPlacementCallback = null;
             _popup.HorizontalOffset = options.Position.Value.X;
             _popup.VerticalOffset = options.Position.Value.Y;
         }
         else
         {
-            _popup.Placement = MapPlacement(options.Placement != FlyoutPlacementMode.Auto ? options.Placement : Placement);
+            var placement = options.Placement != FlyoutPlacementMode.Auto ? options.Placement : Placement;
+            _popup.CustomPopupPlacementCallback = EdgePlacement(placement);
+            _popup.Placement = _popup.CustomPopupPlacementCallback != null ? PlacementMode.Custom : MapPlacement(placement);
             _popup.HorizontalOffset = 0;
             _popup.VerticalOffset = 0;
         }
@@ -301,4 +307,17 @@ public abstract class FlyoutBase : DependencyObject
             _ => PlacementMode.Bottom
         };
     }
+
+    private static CustomPopupPlacementCallback? EdgePlacement(FlyoutPlacementMode placement) => placement switch
+    {
+        FlyoutPlacementMode.TopEdgeAlignedLeft => (popup, _, _) => [new(new Point(0, -popup.Height), PopupPrimaryAxis.Vertical)],
+        FlyoutPlacementMode.TopEdgeAlignedRight => (popup, target, _) => [new(new Point(target.Width - popup.Width, -popup.Height), PopupPrimaryAxis.Vertical)],
+        FlyoutPlacementMode.BottomEdgeAlignedLeft => (popup, target, _) => [new(new Point(0, target.Height), PopupPrimaryAxis.Vertical)],
+        FlyoutPlacementMode.BottomEdgeAlignedRight => (popup, target, _) => [new(new Point(target.Width - popup.Width, target.Height), PopupPrimaryAxis.Vertical)],
+        FlyoutPlacementMode.LeftEdgeAlignedTop => (popup, _, _) => [new(new Point(-popup.Width, 0), PopupPrimaryAxis.Horizontal)],
+        FlyoutPlacementMode.LeftEdgeAlignedBottom => (popup, target, _) => [new(new Point(-popup.Width, target.Height - popup.Height), PopupPrimaryAxis.Horizontal)],
+        FlyoutPlacementMode.RightEdgeAlignedTop => (_, target, _) => [new(new Point(target.Width, 0), PopupPrimaryAxis.Horizontal)],
+        FlyoutPlacementMode.RightEdgeAlignedBottom => (popup, target, _) => [new(new Point(target.Width, target.Height - popup.Height), PopupPrimaryAxis.Horizontal)],
+        _ => null,
+    };
 }

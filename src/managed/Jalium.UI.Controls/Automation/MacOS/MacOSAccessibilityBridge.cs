@@ -605,6 +605,7 @@ internal sealed unsafe partial class MacOSAccessibilityTree
             && expand.ExpandCollapseState != ExpandCollapseState.LeafNode)
         {
             flags |= MacOSAXFlags.Expandable;
+            if (SupportsPressToExpand(peer)) flags |= MacOSAXFlags.Pressable;
             if (expand.ExpandCollapseState is ExpandCollapseState.Expanded or ExpandCollapseState.PartiallyExpanded)
                 flags |= MacOSAXFlags.Expanded;
         }
@@ -775,6 +776,9 @@ internal sealed unsafe partial class MacOSAccessibilityTree
         return true;
     }
 
+    private static bool SupportsPressToExpand(AutomationPeer peer) =>
+        peer.Owner is Expander or ComboBox { IsEditable: false };
+
     private bool PerformAction(AutomationPeer peer, MacOSAXAction action)
     {
         var activationLifetime = action == MacOSAXAction.SetFocus ? _window.CaptureMacOSAccessibilityActivationLifetime() : null;
@@ -811,6 +815,14 @@ internal sealed unsafe partial class MacOSAccessibilityTree
                 }
                 if (peer.GetPattern(PatternInterface.SelectionItem) is ISelectionItemProvider select) { if (!lifetime()) return false; select.Select(); return true; }
                 if (peer.GetPattern(PatternInterface.Toggle) is IToggleProvider toggle) { if (!lifetime()) return false; toggle.Toggle(); return true; }
+                if (SupportsPressToExpand(peer) && peer.GetPattern(PatternInterface.ExpandCollapse) is IExpandCollapseProvider disclosure)
+                {
+                    var state = disclosure.ExpandCollapseState;
+                    if (state == ExpandCollapseState.LeafNode || !lifetime()) return false;
+                    if (state == ExpandCollapseState.Collapsed) disclosure.Expand();
+                    else disclosure.Collapse();
+                    return true;
+                }
                 return false;
             case MacOSAXAction.Deselect:
                 if (peer.GetPattern(PatternInterface.SelectionItem) is not ISelectionItemProvider selection) return false;
@@ -844,12 +856,24 @@ internal sealed unsafe partial class MacOSAccessibilityTree
 
     private AutomationPeer? HitTest(AutomationPeer peer, Point point, HashSet<AutomationPeer> seen)
     {
-        if (!seen.Add(peer) || !peer.GetBoundingRectangle().Contains(point)) return null;
-        if (peer.Owner is UIElement element && (!element.GetRenderMatrix().TryInvert(out Matrix inverse)
-            || !new AutomationVisibility(element).Contains(inverse.Transform(point)))) return null;
+        if (!seen.Add(peer)) return null;
+
+        bool hitsPeer = peer.GetBoundingRectangle().Contains(point) &&
+            (peer.Owner is not UIElement element || ContainsPoint(element, point));
+        // The selected page is rendered by a presenter beside the tab header.
+        if (!hitsPeer && (peer is not TabItemAutomationPeer { IsSelected: true } ||
+            peer.GetParent()?.Owner is not TabControl { SelectedContentAutomationRoot: { } content } ||
+            !ContainsPoint(content, point))) return null;
+
         var children = Children(peer);
         for (int index = children.Count - 1; index >= 0; index--)
             if (HitTest(children[index], point, seen) is { } found) return found;
-        return peer;
+        return hitsPeer ? peer : null;
+    }
+
+    private static bool ContainsPoint(UIElement element, Point point)
+    {
+        if (!element.GetRenderMatrix().TryInvert(out Matrix inverse)) return false;
+        return new AutomationVisibility(element).Contains(inverse.Transform(point));
     }
 }

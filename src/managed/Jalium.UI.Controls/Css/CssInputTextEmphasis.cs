@@ -111,7 +111,7 @@ internal readonly struct CssInputTextEmphasis
         return true;
     }
 
-    private static uint[] VisibleRanges(FormattedText text, uint start, uint length)
+    internal static uint[] VisibleRanges(FormattedText text, uint start, uint length)
     {
         uint end = start + length;
         if (text.GlyphVisibility == 0 || text.GlyphRanges is not { } ranges) return [start, length];

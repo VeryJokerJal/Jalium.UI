@@ -100,6 +100,7 @@ public sealed class DependencyProperty
     // override is applied; readers then fall back to the synchronized cache
     // path until that override either commits or rolls back.
     private int _hasTypeMetadata;
+    internal bool HasTypeMetadataOverrides => Volatile.Read(ref _hasTypeMetadata) != 0;
 
     // Lazily-synthesized boxed default(T) for a non-nullable value-type property whose registered
     // metadata default is null (see GetEffectiveDefaultValue). A synthesized value-type default is never
@@ -602,7 +603,7 @@ public sealed class DependencyProperty
     {
         ArgumentNullException.ThrowIfNull(forType);
 
-        if (Volatile.Read(ref _hasTypeMetadata) == 0)
+        if (!HasTypeMetadataOverrides)
             return DefaultMetadata;
 
         // Keep the type and metadata in one immutable entry: two independent

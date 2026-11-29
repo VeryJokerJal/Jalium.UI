@@ -419,13 +419,13 @@ public class DependencyObject : DispatcherObject
     public virtual object? GetValue(DependencyProperty dp)
     {
         ArgumentNullException.ThrowIfNull(dp);
+        var metadata = dp.MayCoerce ? dp.GetMetadata(GetType()) : null;
         object? value;
-        if (!dp.MayCoerce)
+        if (metadata?.CoerceValueCallback is null)
         {
-            // Layout only needs the effective value. Avoid constructing the
-            // diagnostic ValueState and probing binding/expression flags on
-            // every Width, Margin and font read. Coercion retains its complete
-            // existing path, including the re-entrancy guard and base value.
+            // A metadata override can add coercion for a subset of owners,
+            // such as IsEnabled on ButtonBase. Other owners can still read
+            // the effective value without constructing the diagnostic state.
             if (_optionalState is { } optional && TryGetAnimatedEffectiveValue(optional, dp, out var animated))
                 value = animated;
             else if (_valueStore?.TryGetEffective(dp, out var stored, out var source) == true &&
@@ -434,11 +434,11 @@ public class DependencyObject : DispatcherObject
             else
                 value = dp.MayInherit
                     ? GetUncoercedBaseValueInternal(dp).value
-                    : dp.GetEffectiveDefaultValue(GetType());
+                    : metadata?.DefaultValue ?? dp.GetEffectiveDefaultValue(GetType());
         }
         else
         {
-            value = GetValueState(dp).Value;
+            value = GetValueState(dp, metadata: metadata).Value;
         }
 
         // Keep the ubiquitous non-brush GetValue path allocation-free and free of reflection-
@@ -1646,7 +1646,7 @@ public class DependencyObject : DispatcherObject
             allowAutoTransition: allowAutoTransition);
     }
 
-    private ValueState GetValueState(DependencyProperty dp, bool forceCoerce = false)
+    private ValueState GetValueState(DependencyProperty dp, bool forceCoerce = false, PropertyMetadata? metadata = null)
     {
         var (baseValue, source) = GetUncoercedBaseValueInternal(dp);
         bool isAnimated = false;
@@ -1667,7 +1667,7 @@ public class DependencyObject : DispatcherObject
         }
 
         bool isCoerced = false;
-        var metadata = dp.GetMetadata(GetType());
+        metadata ??= dp.GetMetadata(GetType());
         if (metadata.CoerceValueCallback != null)
         {
             var activeCoercions = t_activeCoercions ??= new HashSet<(DependencyObject owner, DependencyProperty property)>(CoercionKeyComparer.Instance);

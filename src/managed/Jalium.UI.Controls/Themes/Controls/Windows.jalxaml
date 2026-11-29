@@ -16,6 +16,7 @@
         <Setter Property="Foreground" Value="{ThemeResource TitleBarText}" />
         <Setter Property="BorderBrush" Value="{ThemeResource ControlBorder}" />
         <Setter Property="BorderThickness" Value="0,0,0,1" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
         <Setter Property="ClipToBounds" Value="True" />
         <Setter Property="Template">
             <Setter.Value>

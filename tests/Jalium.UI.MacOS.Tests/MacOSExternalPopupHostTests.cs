@@ -417,6 +417,25 @@ public sealed class MacOSExternalPopupHostTests
     }
 
     [Theory] [InlineData(false)] [InlineData(true)]
+    public void OutsideClickLeavesAPopupReopenedByItsClosedHandlerOpen(bool constrain)
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+        using var h = new Host(constrain: constrain, staysOpen: false);
+        int closes = 0;
+        h.Popup.Closed += (_, _) =>
+        {
+            if (++closes == 1) h.Popup.IsOpen = true;
+        };
+
+        Send(h.Window, new PlatformEvent { Type = PlatformEventType.MouseDown,
+            MouseX = 700, MouseY = 460, Button = 0, ClickCount = 1,
+            HasMouseButtonStates = true, MouseButtons = 1 });
+
+        Assert.True(h.Popup.IsOpen);
+        Assert.Equal(1, closes);
+    }
+
+    [Theory] [InlineData(false)] [InlineData(true)]
     public void LivePolicy_RootCallbackCanReopenThePopup(bool constrain)
     {
         if (!OperatingSystem.IsMacOS()) return;

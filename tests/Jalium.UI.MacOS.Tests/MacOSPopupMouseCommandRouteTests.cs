@@ -31,6 +31,70 @@ public sealed class MacOSPopupMouseCommandRouteTests
         Assert.Equal(1, count.Executions);
     }
 
+    [Fact]
+    public void DeepInputRoutesCheckEachEnabledAncestorOnce()
+    {
+        var elements = Enumerable.Range(0, 32).Select(_ => new EnabledProbe()).ToArray();
+        for (int i = 1; i < elements.Length; i++)
+            elements[i - 1].Child = elements[i];
+        foreach (var element in elements)
+            element.EnabledChecks = 0;
+
+        Assert.True(InputRoute.IsWithin(elements[^1], elements[1]));
+        Assert.All(elements, element => Assert.Equal(1, element.EnabledChecks));
+
+        // Enabled state still inherits from beyond the command's scope.
+        elements[0].IsEnabled = false;
+        Assert.False(InputRoute.IsWithin(elements[^1], elements[1]));
+    }
+
+    [Fact]
+    public void WheelCommandMatchingSnapshotsMixedGesturesBeforeUserCallbacks()
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+        using var h = new Host();
+        var command = Command();
+        var wheel = new MouseGesture(MouseAction.WheelClick, ModifierKeys.Control);
+        int executions = 0;
+        h.Anchor.CommandBindings.Add(new CommandBinding(command, (_, _) => executions++, (_, e) => e.CanExecute = true));
+        command.InputGestures.Add(new KeyGesture(Key.A));
+        h.Mouse(wheel: true);
+        Assert.Equal(0, executions);
+
+        command.InputGestures.Add(new CallbackGesture(() => command.InputGestures.Remove(wheel)));
+        command.InputGestures.Add(wheel);
+        h.Mouse(wheel: true);
+        Assert.Equal(1, executions);
+
+        h.Mouse(wheel: true);
+        Assert.Equal(1, executions);
+    }
+
+    [Fact]
+    public void SharedApplicationWheelGestureCanInvokeRoutedHandlers()
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+        using var h = new Host();
+        var command = ApplicationCommands.Help;
+        var gesture = new MouseGesture(MouseAction.WheelClick, ModifierKeys.Control);
+        int executions = 0;
+        h.Target.AddHandler(CommandManager.CanExecuteEvent, new CanExecuteRoutedEventHandler((_, e) =>
+        {
+            if (ReferenceEquals(e.Command, command)) e.CanExecute = true;
+        }));
+        h.Target.AddHandler(CommandManager.ExecutedEvent, new ExecutedRoutedEventHandler((_, e) =>
+        {
+            if (ReferenceEquals(e.Command, command)) executions++;
+        }));
+        command.InputGestures.Add(gesture);
+        try
+        {
+            h.Mouse(wheel: true);
+            Assert.Equal(1, executions);
+        }
+        finally { command.InputGestures.Remove(gesture); }
+    }
+
     [Theory] [InlineData(false)] [InlineData(true)]
     public void AModalPopupCannotInvokeBackgroundWindowMouseBindings(bool wheel)
     {
@@ -276,6 +340,27 @@ public sealed class MacOSPopupMouseCommandRouteTests
     private static MouseBinding Bind(ICommand command, bool wheel = false, UIElement? target = null) =>
         new(command, new MouseGesture(wheel ? MouseAction.WheelClick : MouseAction.LeftClick, ModifierKeys.Control))
         { CommandTarget = target, CommandParameter = 42 };
+    private sealed class EnabledProbe : Border
+    {
+        internal int EnabledChecks;
+
+        protected override bool IsEnabledCore
+        {
+            get
+            {
+                EnabledChecks++;
+                return base.IsEnabledCore;
+            }
+        }
+    }
+    private sealed class CallbackGesture(Action callback) : InputGesture
+    {
+        public override bool Matches(object targetElement, InputEventArgs inputEventArgs)
+        {
+            callback();
+            return false;
+        }
+    }
     private sealed class Counter : ICommand
     {
         internal int Queries, Executions; internal Func<bool>? Query;

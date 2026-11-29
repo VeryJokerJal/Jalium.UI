@@ -1,3 +1,4 @@
+using System.Reflection;
 using Jalium.UI;
 using Jalium.UI.Controls;
 using Jalium.UI.Controls.Primitives;
@@ -37,6 +38,39 @@ public class TextBoxContentHostLayoutConvergenceTests
         host.InvalidateMeasure();
         host.Measure(new Size(double.PositiveInfinity, 100));
         Assert.Equal(shortWidth, host.DesiredSize.Width);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WideningTextViewportShowsTheStartOfTheLineAndKeepsSelection(bool useContentHost)
+    {
+        const string text = "https://feeds.example.test/catalogue/build-tools/plug-ins/index.json";
+        var textBox = new TextBox { Text = text, Template = null };
+        textBox.Measure(new Size(160, 80));
+        textBox.Arrange(new Rect(0, 0, 160, 80));
+        if (useContentHost)
+        {
+            typeof(TextBoxBase)
+                .GetField("_textBoxContentHost", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(textBox, new TextBoxContentHost(textBox));
+            textBox.ArrangeTextContent(new Size(160, 80));
+        }
+
+        textBox.Select(text.Length - 4, 4);
+        textBox.ScrollToHorizontalOffset(120);
+        Assert.Equal(120, textBox.HorizontalOffset);
+
+        textBox.Measure(new Size(1200, 80));
+        textBox.Arrange(new Rect(0, 0, 1200, 80));
+        if (useContentHost)
+            textBox.ArrangeTextContent(new Size(1200, 80));
+
+        Assert.Equal(0, textBox.HorizontalOffset);
+        Assert.Equal(text, textBox.Text);
+        Assert.Equal(text.Length - 4, textBox.SelectionStart);
+        Assert.Equal(4, textBox.SelectionLength);
+        Assert.Equal("json", textBox.SelectedText);
     }
 
     [Fact]

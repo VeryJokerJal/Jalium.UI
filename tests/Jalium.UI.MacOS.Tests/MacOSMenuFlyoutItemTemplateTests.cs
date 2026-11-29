@@ -46,6 +46,7 @@ public sealed class MacOSMenuFlyoutItemTemplateTests
         Assert.Equal("Open", Assert.IsType<TextBlock>(item.FindName("PART_Text")).Text);
         var accelerator = Assert.IsType<TextBlock>(item.FindName("PART_Accelerator"));
         Assert.Equal("Ctrl+O", accelerator.Text);
+        Assert.Equal(1.0, accelerator.Opacity);
         Assert.Equal(Visibility.Visible, accelerator.Visibility);
         Assert.IsType<MenuIconPresenter>(item.FindName("PART_Icon"));
         Assert.False(item.HasSubmenu);
@@ -106,9 +107,10 @@ public sealed class MacOSMenuFlyoutItemTemplateTests
     [Fact]
     public void SubmenuArrowAndHighlightFollowOpenStateWithoutManualDrawing()
     {
-        var item = Create(new MenuFlyoutSubItem { Text = "Nested" });
+        var item = Create(new MenuFlyoutSubItem { Text = "Nested", KeyboardAcceleratorTextOverride = "Ctrl+O" });
         item.Items.Add(new MenuFlyoutItem { Text = "Action" });
         Assert.True(item.HasSubmenu);
+        Assert.Equal(1.0, Assert.IsType<TextBlock>(item.FindName("PART_Accelerator")).Opacity);
         Assert.Equal(Visibility.Visible, Assert.IsType<Jalium.UI.Shapes.Path>(item.FindName("PART_Arrow")).Visibility);
         item.ShowSubMenu();
         Assert.True(item.IsItemHighlighted);
@@ -116,6 +118,49 @@ public sealed class MacOSMenuFlyoutItemTemplateTests
         Assert.Equal("SubmenuOpen", VisualStateManager.GetCurrentStateName(item, "CommonStates"));
         item.HideSubMenu();
         Assert.False(item.IsItemHighlighted);
+    }
+
+    [Theory]
+    [InlineData("MenuBarItemBackgroundHover", "MenuBarBackground")]
+    [InlineData("MenuBarItemBackgroundPressed", "MenuBarBackground")]
+    [InlineData("MenuFlyoutItemBackgroundHover", "MenuFlyoutPresenterBackground")]
+    [InlineData("MenuFlyoutItemBackgroundPressed", "MenuFlyoutPresenterBackground")]
+    public void HighContrastMenuStateKeepsTextAndHighlightDistinct(string stateKey, string surfaceKey)
+    {
+        var previous = ResourceDictionary.CurrentThemeKey;
+        try
+        {
+            ResourceDictionary.CurrentThemeKey = "HighContrast";
+            var theme = MenuFlyoutTemplateTestHelper.Themes.Value;
+            var foreground = Assert.IsType<SolidColorBrush>(theme["TextPrimary"]).Color;
+            var state = Assert.IsType<SolidColorBrush>(theme[stateKey]).Color;
+            var surface = Assert.IsType<SolidColorBrush>(theme[surfaceKey]).Color;
+
+            var textContrast = Contrast(foreground, state);
+            var stateContrast = Contrast(state, surface);
+            Assert.True(textContrast >= 4.5, $"{stateKey} text contrast was {textContrast:F2}:1.");
+            Assert.True(stateContrast >= 3, $"{stateKey} highlight contrast was {stateContrast:F2}:1.");
+        }
+        finally
+        {
+            ResourceDictionary.CurrentThemeKey = previous;
+        }
+
+        static double Contrast(Color first, Color second)
+        {
+            static double Linear(byte channel)
+            {
+                var value = channel / 255d;
+                return value <= 0.04045 ? value / 12.92 : Math.Pow((value + 0.055) / 1.055, 2.4);
+            }
+
+            static double Luminance(Color color) =>
+                0.2126 * Linear(color.R) + 0.7152 * Linear(color.G) + 0.0722 * Linear(color.B);
+
+            var a = Luminance(first);
+            var b = Luminance(second);
+            return (Math.Max(a, b) + 0.05) / (Math.Min(a, b) + 0.05);
+        }
     }
 
     [Fact]

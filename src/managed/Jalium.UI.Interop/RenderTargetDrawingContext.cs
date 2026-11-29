@@ -2121,7 +2121,7 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
         // start merging on a 1:1 pixel grid. Below that, fall back to Medium/Regular
         // so small CJK labels stay readable instead of turning into dark blobs.
         var effectiveWeight = formattedText.FontWeight;
-        if (effectiveFontSize < 13.0 && effectiveWeight >= 500)
+        if (!formattedText.PreserveFontWeight && effectiveFontSize < 13.0 && effectiveWeight >= 500)
         {
             effectiveWeight = 400;
         }

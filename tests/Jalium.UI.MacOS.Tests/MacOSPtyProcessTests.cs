@@ -53,6 +53,34 @@ public sealed class MacOSPtyProcessTests
     }
 
     [Fact]
+    public async Task CtrlCInterruptsTheForegroundProcessThroughItsControllingTerminal()
+    {
+        using var session = Create("-c \"test -t 0 && stty size </dev/tty && printf '__pty_interrupt_ready__\\n'; exec /bin/sleep 30\"");
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var output = ReadToEnd(session, text =>
+        {
+            if (text.Contains("__pty_interrupt_ready__", StringComparison.Ordinal))
+                ready.TrySetResult();
+        });
+        await ready.Task.WaitAsync(TimeSpan.FromSeconds(4));
+
+        session.Write([0x03]);
+        await WaitForExit(session);
+
+        Assert.Equal(130, session.GetExitCode());
+        Assert.Contains("24 80", await output.WaitAsync(TimeSpan.FromSeconds(4)));
+    }
+
+    [Fact]
+    public void NonexistentShellFailsBeforeReturningASession()
+    {
+        var missing = Path.Combine(Path.GetTempPath(), $"missing-shell-{Guid.NewGuid():N}");
+        using var session = UnixPty.Create(missing, null, Path.GetTempPath(), null, 80, 24);
+
+        Assert.Null(session);
+    }
+
+    [Fact]
     public void DisposingALiveShellReapsItAndIsIdempotent()
     {
         using var session = Create();
@@ -83,10 +111,15 @@ public sealed class MacOSPtyProcessTests
         Assert.IsType<UnixPtySession>(UnixPty.Create("/bin/sh", arguments, workingDirectory ?? Path.GetTempPath(),
             new Dictionary<string, string> { ["LANG"] = "en_US.UTF-8", ["LC_ALL"] = "en_US.UTF-8" }, columns, rows));
 
-    private static Task<string> ReadToEnd(UnixPtySession session) => Task.Factory.StartNew(() =>
+    private static Task<string> ReadToEnd(UnixPtySession session, Action<string>? onOutput = null) => Task.Factory.StartNew(() =>
     {
         using var bytes = new MemoryStream();
-        while (session.Read() is { } chunk) bytes.Write(chunk);
+        while (session.Read() is { } chunk)
+        {
+            bytes.Write(chunk);
+            if (onOutput != null)
+                onOutput(Encoding.UTF8.GetString(bytes.GetBuffer(), 0, (int)bytes.Length));
+        }
         return Encoding.UTF8.GetString(bytes.ToArray());
     }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 

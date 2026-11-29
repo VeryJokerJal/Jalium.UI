@@ -160,6 +160,59 @@ public sealed class WindowInputDispatcherThumbCaptureTests
     }
 
     [Fact]
+    public void OutsideTouchDismissesAndConsumesTheEntireContact()
+    {
+        using var host = new CountingInputHost();
+        var outside = new Border();
+        host.HitTarget = outside;
+        int touches = 0, releases = 0;
+        outside.AddHandler(UIElement.TouchDownEvent, new RoutedEventHandler((_, e) =>
+        {
+            touches++;
+            e.Handled = true;
+        }));
+        outside.AddHandler(UIElement.PointerUpEvent, new RoutedEventHandler((_, _) => releases++));
+
+        var popup = new Popup { IsOpen = true, StaysOpen = false };
+        var root = new PopupRoot(popup, new Border(), isLightDismiss: true) { Width = 100, Height = 100 };
+        Canvas.SetLeft(root, 0);
+        Canvas.SetTop(root, 0);
+        host.OverlayLayer.AddPopupRoot(root);
+        var dispatcher = new WindowInputDispatcher(host);
+        var position = new Point(200, 200);
+        void Send(bool down, bool up, int timestamp)
+        {
+            var point = new PointerPoint(27, position, PointerDeviceType.Touch, !up,
+                new PointerPointProperties { IsPrimary = true }, (ulong)timestamp);
+            dispatcher.HandlePointerInput(new PointerInputData(27, PointerInputKind.Touch, point, position,
+                ModifierKeys.None, IsInRange: true, IsCanceled: false, new StylusPointCollection()),
+                down, up, timestamp);
+        }
+
+        try
+        {
+            Send(down: true, up: false, timestamp: 1);
+            Assert.False(popup.IsOpen);
+            // The test root was registered directly, so it has no Popup host
+            // to remove it when IsOpen changes.
+            host.OverlayLayer.RemovePopupRoot(root);
+            Send(down: false, up: false, timestamp: 2);
+            Send(down: false, up: true, timestamp: 3);
+            Assert.Equal((0, 0), (touches, releases));
+
+            Send(down: true, up: false, timestamp: 4);
+            Send(down: false, up: true, timestamp: 5);
+            Assert.Equal((1, 1), (touches, releases));
+        }
+        finally
+        {
+            host.OverlayLayer.RemovePopupRoot(root);
+            root.Detach();
+            dispatcher.CleanupPointerSession(27);
+        }
+    }
+
+    [Fact]
     public void CapturedPopupContent_SuspendsExternalLightDismissUntilCaptureEnds()
     {
         UIElement.ForceReleaseMouseCapture();

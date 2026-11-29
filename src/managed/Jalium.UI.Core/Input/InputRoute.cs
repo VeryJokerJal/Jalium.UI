@@ -49,13 +49,23 @@ internal static class InputRoute
         {
             if (current is UIElement ui)
             {
-                if (!ui.IsEnabled || ui.Visibility != Visibility.Visible ||
+                if (!ui.IsEnabledLocally || ui.Visibility != Visibility.Visible ||
                     checkExit && Styling.CssDisplayProperties.IsExitInert(ui)) return false;
                 checkExit = false;
             }
-            if (ReferenceEquals(current, boundary)) return true;
-            var parent = GetParent(current);
-            if (!ReferenceEquals(parent, current.VisualParent)) checkExit = true;
+            bool atBoundary = ReferenceEquals(current, boundary);
+            var parent = atBoundary ? null : GetParent(current);
+            var visualParent = current.VisualParent;
+            if (atBoundary || !ReferenceEquals(parent, visualParent))
+            {
+                // The normal walk checks each ancestor once. At a popup bridge
+                // or the scope boundary, include the skipped visual ancestors
+                // because their enabled state still applies to this segment.
+                if (current is UIElement && visualParent is UIElement uiParent && !uiParent.IsEnabled)
+                    return false;
+                if (atBoundary) return true;
+                checkExit = true;
+            }
             current = parent;
         }
         return false;

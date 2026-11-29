@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
+using Jalium.UI.Automation.Peers;
 using Jalium.UI.Controls.Editor;
 using Jalium.UI.Documents;
 using Jalium.UI.Interop;
@@ -20,6 +21,16 @@ public sealed class MarkdownCodeTextPresenter : FrameworkElement, IMarkdownSelec
 {
     private const double GutterInnerPadding = 6;
     private const double GutterGap = 8;
+
+    /// <inheritdoc />
+    protected override AutomationPeer OnCreateAutomationPeer() => new CodeTextAutomationPeer(this);
+
+    private sealed class CodeTextAutomationPeer(MarkdownCodeTextPresenter owner) : FrameworkElementAutomationPeer(owner)
+    {
+        protected override AutomationControlType GetAutomationControlTypeCore() => AutomationControlType.Text;
+        protected override string GetClassNameCore() => nameof(MarkdownCodeTextPresenter);
+        protected override string GetNameCore() => owner.Code;
+    }
 
     private static readonly SolidColorBrush s_fallbackForeground = new(Color.White);
     private static readonly SolidColorBrush s_fallbackLineNumberForeground = new(Color.FromRgb(128, 128, 128));
@@ -53,6 +64,11 @@ public sealed class MarkdownCodeTextPresenter : FrameworkElement, IMarkdownSelec
     public static readonly DependencyProperty CodeLanguageProperty =
         DependencyProperty.Register(nameof(CodeLanguage), typeof(string), typeof(MarkdownCodeTextPresenter),
             new PropertyMetadata(null, OnCodeChanged));
+
+    /// <summary>Optional factory for a language-specific highlighter. Returning null uses the built-in highlighter.</summary>
+    public static readonly DependencyProperty HighlighterFactoryProperty =
+        DependencyProperty.Register(nameof(HighlighterFactory), typeof(Func<string?, ISyntaxHighlighter?>),
+            typeof(MarkdownCodeTextPresenter), new PropertyMetadata(null, OnCodeChanged));
 
     /// <summary>
     /// Identifies the <see cref="MonospaceFontFamily"/> dependency property.
@@ -234,6 +250,13 @@ public sealed class MarkdownCodeTextPresenter : FrameworkElement, IMarkdownSelec
 
     #endregion
 
+    /// <summary>Creates a highlighter for one code block and its line state.</summary>
+    public Func<string?, ISyntaxHighlighter?>? HighlighterFactory
+    {
+        get => (Func<string?, ISyntaxHighlighter?>?)GetValue(HighlighterFactoryProperty);
+        set => SetValue(HighlighterFactoryProperty, value);
+    }
+
     internal IReadOnlyList<MarkdownHighlightedCodeLine> DebugLines => _lines;
     internal double DebugGutterWidth => _gutterWidth;
 
@@ -381,19 +404,17 @@ public sealed class MarkdownCodeTextPresenter : FrameworkElement, IMarkdownSelec
     private void RebuildHighlighting()
     {
         var source = Code.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
-        var rawLines = source.Split('\n');
-        if (rawLines.Length == 0)
-        {
-            rawLines = new[] { string.Empty };
-        }
+        var rawLines = source.Replace("\t", "    ", StringComparison.Ordinal).Split('\n');
 
-        var highlighter = MarkdownCodeHighlighterFactory.Create(CodeLanguage);
+        var highlighter = HighlighterFactory?.Invoke(CodeLanguage) ?? MarkdownCodeHighlighterFactory.Create(CodeLanguage);
+        if (highlighter is ISnapshotSyntaxHighlighter contextual)
+            highlighter = contextual.WithSource(rawLines);
         var lines = new List<MarkdownHighlightedCodeLine>(rawLines.Length);
         object? state = highlighter.GetInitialState();
 
         for (var index = 0; index < rawLines.Length; index++)
         {
-            var lineText = rawLines[index].Replace("\t", "    ", StringComparison.Ordinal);
+            var lineText = rawLines[index];
             var (tokens, nextState) = highlighter.HighlightLine(index + 1, lineText, state);
             state = nextState;
             lines.Add(new MarkdownHighlightedCodeLine(index + 1, lineText, tokens));

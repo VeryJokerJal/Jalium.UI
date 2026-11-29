@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Jalium.UI.Controls.Primitives;
+using Jalium.UI.Diagnostics;
 using Jalium.UI.Input;
 using Jalium.UI.Media;
 using Jalium.UI.Media.Animation;
@@ -2554,7 +2555,8 @@ public partial class ScrollViewer : ContentControl
             return offset;
         }
 
-        return Math.Round(offset * dpiScale, MidpointRounding.AwayFromZero) / dpiScale;
+        double snapped = Math.Round(offset * dpiScale, MidpointRounding.AwayFromZero) / dpiScale;
+        return maxOffset > 0 ? Math.Min(snapped, maxOffset) : snapped;
     }
 
     /// <summary>
@@ -2627,9 +2629,10 @@ public partial class ScrollViewer : ContentControl
         {
             ClearEndAnchor(isVertical: true);
         }
-        TraceVerticalState(
-            "set-vertical-request",
-            $"raw={rawOffset:R} validated={offset:R} applyingEndAnchor={_isApplyingEndAnchor} applyingSmooth={_isApplyingSmoothScrollStep}");
+        if (ScrollDiagnostics.Enabled)
+            TraceVerticalState(
+                "set-vertical-request",
+                $"raw={rawOffset:R} validated={offset:R} applyingEndAnchor={_isApplyingEndAnchor} applyingSmooth={_isApplyingSmoothScrollStep}");
 
         if (!_isApplyingSmoothScrollStep)
         {
@@ -2642,9 +2645,10 @@ public partial class ScrollViewer : ContentControl
             _scrollInfo.SetVerticalOffset(offset);
             _verticalOffset = _scrollInfo.VerticalOffset;
             UpdateRequestedOffsetsFromContent();
-            TraceVerticalState(
-                "set-vertical-provider-commit",
-                $"raw={rawOffset:R} sent={offset:R} old={oldOffset:R}");
+            if (ScrollDiagnostics.Enabled)
+                TraceVerticalState(
+                    "set-vertical-provider-commit",
+                    $"raw={rawOffset:R} sent={offset:R} old={oldOffset:R}");
 
             if (oldOffset != _verticalOffset)
             {
@@ -2659,9 +2663,10 @@ public partial class ScrollViewer : ContentControl
         var oldOff = _verticalOffset;
         _verticalOffset = Math.Clamp(offset, 0, ScrollableHeight);
         UpdateRequestedOffsetsFromContent();
-        TraceVerticalState(
-            "set-vertical-physical-commit",
-            $"raw={rawOffset:R} sent={offset:R} old={oldOff:R}");
+        if (ScrollDiagnostics.Enabled)
+            TraceVerticalState(
+                "set-vertical-physical-commit",
+                $"raw={rawOffset:R} sent={offset:R} old={oldOff:R}");
 
         if (oldOff != _verticalOffset)
         {
@@ -2724,7 +2729,18 @@ public partial class ScrollViewer : ContentControl
         }
 
         content.Arrange(targetRect);
-        return content.IsMeasureValid && content.IsArrangeValid;
+        if (!content.IsMeasureValid || !content.IsArrangeValid)
+        {
+            return false;
+        }
+
+        // Arrange records the moved content's dirty bounds. A scroll commit
+        // can happen after the thumb's frame was already presented, so make
+        // sure those bounds are painted even if no further input arrives.
+        if (previousRect != targetRect)
+            content.GetWindowHostOrNull()?.InvalidateWindow();
+
+        return true;
     }
 
     // Record only committed movement from a relative operation. Absolute offset changes,
@@ -4026,9 +4042,8 @@ public partial class ScrollViewer : ContentControl
         if (!_isSmoothScrolling)
             return;
 
-        TraceVerticalState(
-            "smooth-tick-enter",
-            $"elapsedMs={elapsedMs}");
+        if (ScrollDiagnostics.Enabled)
+            TraceVerticalState("smooth-tick-enter", $"elapsedMs={elapsedMs}");
 
         _smoothTargetY = _smoothVerticalEndAnchorPending
             ? ScrollableHeight
@@ -4054,7 +4069,6 @@ public partial class ScrollViewer : ContentControl
             SmoothScrollMinSpeedPixelsPerSecond * dtSeconds,
             oneDevicePixel);
 
-        bool moved = false;
         var offsetXBefore = _horizontalOffset;
         var offsetYBefore = _verticalOffset;
 
@@ -4063,8 +4077,8 @@ public partial class ScrollViewer : ContentControl
         {
             RunRelativeScroll(() =>
             {
-                moved |= StepSmoothAxis(_smoothTargetY, _verticalOffset, ScrollToVerticalOffset, alpha, minStep);
-                moved |= StepSmoothAxis(_smoothTargetX, _horizontalOffset, ScrollToHorizontalOffset, alpha, minStep);
+                StepSmoothAxis(isVertical: true, alpha, minStep, dpiScale);
+                StepSmoothAxis(isVertical: false, alpha, minStep, dpiScale);
             });
         }
         finally
@@ -4087,17 +4101,15 @@ public partial class ScrollViewer : ContentControl
             endTargetExpanded = true;
         }
 
-        TraceVerticalState(
-            "smooth-tick-commit",
-            $"elapsedMs={elapsedMs} moved={moved} endTargetExpanded={endTargetExpanded}");
+        bool moved = _horizontalOffset != offsetXBefore || _verticalOffset != offsetYBefore;
+        if (ScrollDiagnostics.Enabled)
+            TraceVerticalState("smooth-tick-commit", $"elapsedMs={elapsedMs} moved={moved} endTargetExpanded={endTargetExpanded}");
 
         // The committed offsets are quantized to whole device pixels, so a
         // sub-pixel closing step can round back onto the pixel the offset is
-        // already on. StepSmoothAxis still reports intent to move in that case;
-        // judging progress by the committed offsets is what guarantees the timer
-        // stops instead of spinning on a target it can never get closer to.
-        if (!endTargetExpanded &&
-            (!moved || (_horizontalOffset == offsetXBefore && _verticalOffset == offsetYBefore)))
+        // already on. Judge progress by the committed offsets, including a
+        // provider's own coercion, so that the timer can stop at that pixel.
+        if (!endTargetExpanded && !moved)
         {
             var anchorVerticalEnd = _smoothVerticalEndAnchorPending && IsAtScrollEnd(isVertical: true);
             var anchorHorizontalEnd = _smoothHorizontalEndAnchorPending && IsAtScrollEnd(isVertical: false);
@@ -4948,27 +4960,25 @@ public partial class ScrollViewer : ContentControl
         return Math.Clamp(alpha, 0.0, 1.0);
     }
 
-    private static bool StepSmoothAxis(double target, double current, Action<double> setter, double alpha, double minStep)
+    private void StepSmoothAxis(bool isVertical, double alpha, double minStep, double dpiScale)
     {
+        double target = isVertical ? _smoothTargetY : _smoothTargetX;
+        double current = isVertical ? _verticalOffset : _horizontalOffset;
         var remaining = target - current;
+        var distance = Math.Abs(remaining);
 
-        if (Math.Abs(remaining) <= 0.01)
-            return false;
+        if (distance <= 0.01)
+            return;
 
-        if (Math.Abs(remaining) <= SmoothScrollSnapThreshold)
-        {
-            setter(target);
-            return true;
-        }
+        double next = distance <= SmoothScrollSnapThreshold
+            ? target
+            : current + Math.CopySign(Math.Min(distance, Math.Max(minStep, distance * alpha)), remaining);
+        var snapped = SnapScrollOffsetToDevicePixels(next, GetWheelAxisMaximum(isVertical), dpiScale);
 
-        var step = remaining * alpha;
-        if (Math.Abs(step) < minStep)
-            step = Math.Sign(remaining) * minStep;
-        if (Math.Abs(step) > Math.Abs(remaining))
-            step = remaining;
-
-        setter(current + step);
-        return true;
+        // A fractional position established by an explicit or precise scroll
+        // can be beyond the last aligned pixel in this direction.
+        if (remaining > 0 ? snapped > current : snapped < current)
+            ApplyScrollOffset(isVertical, snapped);
     }
 
     private static bool AreClose(double left, double right)

@@ -9,8 +9,12 @@ using System.Reflection;
 namespace Jalium.UI.Tests;
 
 [Collection("macOS Window globals")]
-public sealed class MacOSScrollContentContractTests
+public sealed class MacOSScrollContentContractTests : IDisposable
 {
+    public MacOSScrollContentContractTests() => ScrollBarTemplateTestHelper.Register();
+
+    public void Dispose() => ScrollBarTemplateTestHelper.Reset();
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]

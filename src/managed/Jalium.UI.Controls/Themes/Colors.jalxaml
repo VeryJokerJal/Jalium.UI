@@ -1458,12 +1458,12 @@
             <SolidColorBrush x:Key="AppBarButtonForegroundDisabled" Color="#FF7F7F7F" />
             <SolidColorBrush x:Key="AppBarSeparatorForeground" Color="#FFFFFFFF" />
             <SolidColorBrush x:Key="MenuBarBackground" Color="#FF000000" />
-            <SolidColorBrush x:Key="MenuBarItemBackgroundHover" Color="#FF7F7F7F" />
-            <SolidColorBrush x:Key="MenuBarItemBackgroundPressed" Color="#FF7F7F7F" />
+            <SolidColorBrush x:Key="MenuBarItemBackgroundHover" Color="#FF5A5A5A" />
+            <SolidColorBrush x:Key="MenuBarItemBackgroundPressed" Color="#FF5A5A5A" />
             <SolidColorBrush x:Key="MenuFlyoutPresenterBackground" Color="#FF000000" />
             <SolidColorBrush x:Key="MenuFlyoutPresenterBorderBrush" Color="#FFFFFFFF" />
-            <SolidColorBrush x:Key="MenuFlyoutItemBackgroundHover" Color="#FF7F7F7F" />
-            <SolidColorBrush x:Key="MenuFlyoutItemBackgroundPressed" Color="#FF7F7F7F" />
+            <SolidColorBrush x:Key="MenuFlyoutItemBackgroundHover" Color="#FF5A5A5A" />
+            <SolidColorBrush x:Key="MenuFlyoutItemBackgroundPressed" Color="#FF5A5A5A" />
             <SolidColorBrush x:Key="SwipeItemBackground" Color="#FFFFFF00" />
             <SolidColorBrush x:Key="SwipeItemDestructiveBackground" Color="#FFFFFF00" />
             <!-- High-contrast editor and terminal palette -->

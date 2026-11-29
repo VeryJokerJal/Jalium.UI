@@ -3006,6 +3006,29 @@ JALIUM_TRACK_VIEW_GEOMETRY(setBoundsRotation, CGFloat, [super boundsRotation] ==
     return YES;
 }
 
+- (BOOL)acceptsFirstMouse:(NSEvent*)event {
+    if (!NSThread.isMainThread || !NSApp.active) return [super acceptsFirstMouse:event];
+    NSWindow* window = self.window;
+    NSWindow* key = NSApp.keyWindow;
+    auto* owner = _jaliumOwner;
+    if (!key || key == window || ![self canDispatchPointerForWindow:window owner:owner] ||
+        (owner->style & JALIUM_WINDOW_STYLE_INPUT_TRANSPARENT)) return [super acceptsFirstMouse:event];
+
+    auto popupGroupOwner = [](NSWindow* member) {
+        while ([member isKindOfClass:JaliumAppleWindow.class]) {
+            auto* state = ((JaliumAppleWindow*)member).jaliumOwner;
+            if (!IsLiveWindow(state, member) || !(state->style & JALIUM_WINDOW_STYLE_POPUP)) break;
+            NSWindow* parent = member.parentWindow;
+            if (!parent) break;
+            member = parent;
+        }
+        return member;
+    };
+    // AppKit otherwise uses the first click to transfer key status. Within
+    // this group the same click must reach the popup or dismiss it at its owner.
+    return popupGroupOwner(window) == popupGroupOwner(key) || [super acceptsFirstMouse:event];
+}
+
 - (void)noteTabletCursorButton:(NSInteger)button type:(NSEventType)type active:(BOOL)active {
     if (button < 0 || button > 4) return;
     NSUInteger bit = NSUInteger(1) << button;
