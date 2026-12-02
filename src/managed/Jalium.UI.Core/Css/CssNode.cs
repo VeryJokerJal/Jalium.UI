@@ -10,14 +10,44 @@ namespace Jalium.UI.Styling;
 /// <summary>A shared styling view of visual elements and nonvisual XAML document nodes.</summary>
 internal sealed class CssNode
 {
-    private static readonly ConditionalWeakTable<DependencyObject, CssNode> s_nodes = new();
+    private static readonly ConditionalWeakTable<DependencyObject, CssNode> s_otherNodes = new();
     private static readonly ConditionalWeakTable<DependencyObject, FrameworkContentElement> s_documentContainerParents = new();
     private CssElementState? _contentState;
+    // Pending CSS entries are written under the scheduler's dispatcher lock.
+    private volatile bool _cssSubtreePending;
+    private volatile bool _cssElementPending;
+
+    internal bool IsCssEvaluationPending(bool subtree) =>
+        subtree ? _cssSubtreePending : _cssElementPending;
+
+    internal void SetCssEvaluationPending(bool subtree, bool pending)
+    {
+        if (subtree)
+            _cssSubtreePending = pending;
+        else
+            _cssElementPending = pending;
+    }
+
     private CssNode(DependencyObject target) => Target = target;
     public DependencyObject Target { get; }
-    public static CssNode Get(DependencyObject target) => s_nodes.GetValue(target, static value => new CssNode(value));
-    internal static CssNode? Existing(DependencyObject target)
-        => s_nodes.TryGetValue(target, out var node) ? node : null;
+
+    public static CssNode Get(DependencyObject target) => target switch
+    {
+        FrameworkElement element => GetOrCreate(target, ref element.CssStyleNode),
+        FrameworkContentElement content => GetOrCreate(target, ref content.CssStyleNode),
+        _ => s_otherNodes.GetValue(target, static value => new CssNode(value)),
+    };
+
+    internal static CssNode? Existing(DependencyObject target) => target switch
+    {
+        FrameworkElement element => Volatile.Read(ref element.CssStyleNode),
+        FrameworkContentElement content => Volatile.Read(ref content.CssStyleNode),
+        _ => s_otherNodes.TryGetValue(target, out var node) ? node : null,
+    };
+
+    private static CssNode GetOrCreate(DependencyObject target, ref CssNode? slot) =>
+        Volatile.Read(ref slot) ?? Interlocked.CompareExchange(ref slot, new CssNode(target), null) ?? slot!;
+
     internal static void SetDocumentContainerParent(DependencyObject? child, FrameworkContentElement? container)
     {
         if (child is null) return;
@@ -125,48 +155,130 @@ internal sealed class CssNode
         remove { if (Target is FrameworkElement element) element.SizeChanged -= value; }
     }
     public IEnumerator LogicalChildren => EnumerateChildren().GetEnumerator();
-    public IEnumerable<CssNode> EnumerateChildren()
+
+    public ChildEnumerable EnumerateChildren(HashSet<DependencyObject>? siblingScratch = null) => new(Target, siblingScratch);
+
+    internal readonly struct ChildEnumerable(DependencyObject target, HashSet<DependencyObject>? siblingScratch) : IEnumerable<CssNode>
     {
-        if (Target is CssXmlElement xml)
-        { foreach (var child in xml.Children) yield return Get(child); yield break; }
-        var seen = new HashSet<DependencyObject>(ReferenceEqualityComparer.Instance);
-        // Logical registration appends even when an authored collection inserts
-        // earlier. Structural selectors must follow the actual document order.
-        IEnumerable authored = Target switch
-        {
-            Panel panel => panel.Children,
-            // A document proxy borrows these nodes; their CSS parent remains
-            // the original Paragraph, which already enumerates them.
-            TextBlock { IsDocumentParagraph: false, CssOriginalInlines: {} inlines } => inlines,
-            FlowDocument document => document.Blocks,
-            Section section => section.Blocks,
-            Jalium.UI.Documents.List list => list.ListItems,
-            ListItem item => item.Blocks,
-            Table table => table.Columns.Cast<DependencyObject>().Concat(table.RowGroups),
-            TableRowGroup group => group.Rows,
-            TableRow row => row.Cells,
-            TableCell cell => cell.Blocks,
-            BlockUIContainer { Child: { } blockChild } => new[] { blockChild },
-            Paragraph paragraph => paragraph.Inlines,
-            Span span => span.Inlines,
-            InlineUIContainer { Child: { } inlineChild } => new[] { inlineChild },
-            _ => Array.Empty<object>(),
-        };
-        foreach (var value in authored)
-            if (value is DependencyObject child && child is FrameworkElement or FrameworkContentElement && seen.Add(child))
-                yield return Get(child);
-        var logical = Target switch
-        {
-            FrameworkElement element => element.LogicalChildren,
-            FrameworkContentElement content => content.LogicalChildren,
-            _ => Array.Empty<object>().GetEnumerator(),
-        };
-        while (logical.MoveNext())
-            if (logical.Current is DependencyObject child && child is FrameworkElement or FrameworkContentElement && seen.Add(child))
-                yield return Get(child);
-        if (Target is Visual visual)
-            for (var i = 0; i < VisualTreeHelper.GetChildrenCount(visual); i++)
-                if (VisualTreeHelper.GetChild(visual, i) is FrameworkElement child &&
-                    child is not ICssAnonymousBox and not ICssGeneratedContentBox and not ICssStyledBox and not CssGeneratedText && seen.Add(child)) yield return Get(child);
+        public ChildEnumerator GetEnumerator() => new(target, siblingScratch);
+        IEnumerator<CssNode> IEnumerable<CssNode>.GetEnumerator() => GetEnumerator();
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
     }
+
+    // Keep foreach allocation-free for leaf controls while retaining lazy enumeration
+    // for callers that inspect siblings or interrupt a document walk.
+    internal struct ChildEnumerator(DependencyObject target, HashSet<DependencyObject>? siblingScratch) : IEnumerator<CssNode>
+    {
+        private enum Source { BeforeAuthored, Authored, Logical, Visual, Finished }
+
+        private Source _source;
+        private IEnumerator? _children;
+        private int _visualIndex;
+        private DependencyObject? _firstChild;
+        private HashSet<DependencyObject>? _additionalChildren;
+
+        public CssNode Current { get; private set; } = null!;
+        object IEnumerator.Current => Current;
+
+        public bool MoveNext()
+        {
+            while (_source < Source.Visual)
+            {
+                while (_children?.MoveNext() == true)
+                {
+                    var candidate = _children.Current;
+                    if (candidate is CssXmlElement xml && target is CssXmlElement)
+                    {
+                        Current = Get(xml);
+                        return true;
+                    }
+                    if (candidate is FrameworkElement or FrameworkContentElement &&
+                        TrySetCurrent((DependencyObject)candidate))
+                        return true;
+                }
+
+                ReleaseEnumerator();
+                _source++;
+                _children = _source switch
+                {
+                    Source.Authored => GetAuthoredChildren(target)?.GetEnumerator(),
+                    Source.Logical => GetLogicalChildren(target),
+                    _ => null,
+                };
+            }
+
+            if (_source == Source.Visual && target is Visual visual)
+            {
+                while (_visualIndex < VisualTreeHelper.GetChildrenCount(visual))
+                {
+                    if (VisualTreeHelper.GetChild(visual, _visualIndex++) is FrameworkElement child &&
+                        child is not ICssAnonymousBox and not ICssGeneratedContentBox and not ICssStyledBox and not CssGeneratedText &&
+                        TrySetCurrent(child))
+                        return true;
+                }
+            }
+
+            _source = Source.Finished;
+            return false;
+        }
+
+        private bool TrySetCurrent(DependencyObject child)
+        {
+            // Leaf and single-child controls only need one identity check.
+            if (_firstChild is null)
+                _firstChild = child;
+            else if (ReferenceEquals(_firstChild, child) ||
+                !(_additionalChildren ??= siblingScratch ?? new(ReferenceEqualityComparer.Instance)).Add(child))
+                return false;
+
+            Current = Get(child);
+            return true;
+        }
+
+        private void ReleaseEnumerator()
+        {
+            (_children as IDisposable)?.Dispose();
+            _children = null;
+        }
+
+        public void Dispose()
+        {
+            ReleaseEnumerator();
+            if (siblingScratch is not null && _additionalChildren is not null)
+                siblingScratch.Clear();
+            _source = Source.Finished;
+        }
+
+        public void Reset() => throw new NotSupportedException();
+    }
+
+    // Logical registration appends even when an authored collection inserts
+    // earlier. Structural selectors must follow the actual document order.
+    private static IEnumerable? GetAuthoredChildren(DependencyObject target) => target switch
+    {
+        CssXmlElement xml => xml.Children,
+        Panel panel => panel.Children,
+        // A document proxy borrows nodes that are still owned by the original Paragraph.
+        TextBlock { IsDocumentParagraph: false, CssOriginalInlines: { } inlines } => inlines,
+        FlowDocument document => document.Blocks,
+        Section section => section.Blocks,
+        Jalium.UI.Documents.List list => list.ListItems,
+        ListItem item => item.Blocks,
+        Table table => table.Columns.Cast<DependencyObject>().Concat(table.RowGroups),
+        TableRowGroup group => group.Rows,
+        TableRow row => row.Cells,
+        TableCell cell => cell.Blocks,
+        BlockUIContainer { Child: { } blockChild } => new[] { blockChild },
+        Paragraph paragraph => paragraph.Inlines,
+        Span span => span.Inlines,
+        InlineUIContainer { Child: { } inlineChild } => new[] { inlineChild },
+        _ => null,
+    };
+
+    private static IEnumerator? GetLogicalChildren(DependencyObject target) => target switch
+    {
+        FrameworkElement element => element.LogicalChildren,
+        FrameworkContentElement content => content.LogicalChildren,
+        _ => null,
+    };
 }

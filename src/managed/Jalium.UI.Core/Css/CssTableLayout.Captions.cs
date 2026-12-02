@@ -151,13 +151,13 @@ internal sealed partial class CssTableLayout
     {
         if (visual is not FrameworkElement element || DecorationBox(element) is not { } bounds || !CssDisplayLayout.TryTableFor(element, out var table)) return false;
         if (table!.PaintCollapsedBorders(context, default)) return true;
-        var border = CssBoxMetrics.BackgroundInsets(element, element.CssLayout?.ContainingWidthCache ?? bounds.Width).Border;
         // Background painting already emits the border-image center and edges.
-        if (CssBorderImagePainter.Active(element, bounds, border)) return true;
+        if (CssBorderImagePainter.Active(element, bounds.Size)) return true;
         var colors = CssBorderPaintProperties.Get(element);
         if (colors is null && CssDependencyPropertyLookup.Find(element.GetType(), "BorderBrush") is { } property && element.GetValue(property) is Brush brush)
             colors = new(brush, brush, brush, brush);
         if (colors is null) return true;
+        var border = CssBoxMetrics.BackgroundInsets(element, element.CssLayout?.ContainingWidthCache ?? bounds.Width).Border;
         table!._captionBorderPainter ??= new Border();
         table._captionBorderPainter.SetRootDpi(element.DpiScale);
         table._captionBorderPainter.DrawCssSideColorsFor(context, colors, CssBorderStyleProperties.Get(element), bounds, border, CssReplacedContent.Radii(element, bounds.Size));
@@ -167,7 +167,7 @@ internal sealed partial class CssTableLayout
     internal static void PaintGridBeforeChild(Visual visual, Visual? child, DrawingContext context, ref bool background, ref bool border)
     {
         if (visual is not FrameworkElement element || DecorationBox(element) is null || !CssDisplayLayout.TryTableFor(element, out var table) || table?._model is not { } model) return;
-        var caption = model.Captions.FirstOrDefault(caption => ReferenceEquals(caption.Element, child));
+        var caption = FindCaption(model, child);
         if (caption is { Bottom: false }) return;
         if (!background)
         {
@@ -181,9 +181,11 @@ internal sealed partial class CssTableLayout
 
     internal static Geometry? GridChildClip(Visual visual, Visual child)
     {
-        if (visual is not FrameworkElement element || element.Clip is not null || element.HasLocalOrAnimatedValue(UIElement.ClipToBoundsProperty) ||
-            DecorationBox(element) is not { } box || !CssDisplayLayout.TryTableFor(element, out var table) || table?._model is not { } model ||
-            model.Captions.Any(caption => ReferenceEquals(caption.Element, child)) || element.GetLayoutClip() is null) return null;
+        if (visual is not FrameworkElement element || DecorationBox(element) is not { } box ||
+            element.Clip is not null || element.HasLocalOrAnimatedValue(UIElement.ClipToBoundsProperty) ||
+            !CssDisplayLayout.TryTableFor(element, out var table) || table?._model is not { } model) return null;
+        if (FindCaption(model, child) is not null || element.GetLayoutClip() is null) return null;
+
         var border = CssBoxMetrics.BackgroundInsets(element, element.CssLayout?.ContainingWidthCache ?? box.Width).Border;
         var inner = ControlRenderGeometry.GetContentRect(box, border);
         return new CssRoundedRectangleGeometry(inner, CssReplacedContent.Radii(element, box.Size).Inset(border));
@@ -192,8 +194,20 @@ internal sealed partial class CssTableLayout
     internal static Visual[]? CaptionPaintChildren(Visual visual)
     {
         if (visual is not FrameworkElement element || DecorationBox(element) is null || !CssDisplayLayout.TryTableFor(element, out var table) || table?._model is not { } model) return null;
+        return OrderCaptionPaintChildren(visual, model);
+    }
+
+    private static Visual[] OrderCaptionPaintChildren(Visual visual, Model model)
+    {
         var captions = model.Captions.ToDictionary(caption => (Visual)caption.Element, caption => caption.Bottom ? 2 : 0);
         return Enumerable.Range(0, visual.InternalVisualChildrenCount).Select(visual.InternalGetVisualChild).OfType<Visual>()
             .OrderBy(child => captions.GetValueOrDefault(child, 1)).ToArray();
+    }
+
+    private static CaptionBox? FindCaption(Model model, Visual? child)
+    {
+        foreach (var caption in model.Captions)
+            if (ReferenceEquals(caption.Element, child)) return caption;
+        return null;
     }
 }

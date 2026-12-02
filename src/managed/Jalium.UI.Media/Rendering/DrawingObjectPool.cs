@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Threading;
 
 namespace Jalium.UI.Media.Rendering;
@@ -212,23 +213,25 @@ internal static class DrawingObjectPool
     }
 
     /// <summary>
-    /// Returns a canonical <see cref="FormattedText"/> with the same
-    /// observable value fields as <paramref name="text"/>. The returned
-    /// instance's <c>Foreground</c> is itself canonicalised; two calls with
-    /// the same text / font / size / weight / style / stretch / wrap
-    /// constraints / trimming / foreground colour return the same reference.
+    /// Captures a <see cref="FormattedText"/> for drawing. Plain text with
+    /// matching layout and paint inputs can share a pooled snapshot.
     /// </summary>
-    public static FormattedText CanonicalizeFormattedText(FormattedText text)
+    public static FormattedText CanonicalizeFormattedText(FormattedText text, bool snapshotInputs = false)
     {
-        var canonicalFg = CanonicalizeBrush(text.Foreground);
+        var canonicalFg = snapshotInputs
+            ? DrawInputSnapshotter.SnapshotTextBrush(text.Foreground)
+            : CanonicalizeBrush(text.Foreground);
         // Shaped lines carry their own run fonts, colors and native owner.
         // Scalar FormattedText fields cannot establish value equality for
         // them, and the global pool must not retain another layout's handle.
         // Filtered draws also carry transient glyph visibility which cannot
         // share the unfiltered value, or poison it for subsequent normal draws.
-        if (text.PlatformTextLine is not null || text.GlyphVisibility != 0 || text.HasCharacterFormats)
+        if (text.PlatformTextLine is not null || text.GlyphVisibility != 0 ||
+            text.HasCharacterFormats ||
+            canonicalFg is not (null or SolidColorBrush or GradientBrush { IsFrozen: true }))
         {
-            return text.CreateRenderSnapshot(canonicalFg);
+            return text.CreateRenderSnapshot(canonicalFg,
+                snapshotInputs && text.HasCharacterFormats ? DrawInputSnapshotter.SnapshotTextBrush : null);
         }
         int hash = HashFormattedText(text, canonicalFg);
 
@@ -288,6 +291,14 @@ internal static class DrawingObjectPool
 
     private static int HashFormattedText(FormattedText text, Brush? foreground)
     {
+        // A frozen gradient uses the measured text box as its paint bounds.
+        var paint = foreground switch
+        {
+            SolidColorBrush solid => (int)PackArgb(solid.Color),
+            GradientBrush gradient => HashCode.Combine(RuntimeHelpers.GetHashCode(gradient),
+                text.IsMeasured, text.Width, text.Height),
+            _ => 0,
+        };
         // Two-step combine because HashCode.Combine takes max 8 args.
         int h1 = HashCode.Combine(
             text.Text,
@@ -305,7 +316,8 @@ internal static class DrawingObjectPool
             text.FlowDirection,
             text.NaturalBidiDirection,
             text.NativeNoWrap,
-            foreground is SolidColorBrush scb ? (int)PackArgb(scb.Color) : 0);
+            HashCode.Combine(text.TextRenderingMode, text.TextFormattingMode, text.TextHintingMode),
+            paint);
     }
 
     private static bool FormattedTextValueEquals(FormattedText a, FormattedText b, Brush? canonicalForeground)
@@ -323,6 +335,11 @@ internal static class DrawingObjectPool
             && a.FlowDirection == b.FlowDirection
             && a.NaturalBidiDirection == b.NaturalBidiDirection
             && a.NativeNoWrap == b.NativeNoWrap
-            && ReferenceEquals(a.Foreground, canonicalForeground);
+            && a.TextRenderingMode == b.TextRenderingMode
+            && a.TextFormattingMode == b.TextFormattingMode
+            && a.TextHintingMode == b.TextHintingMode
+            && ReferenceEquals(a.Foreground, canonicalForeground)
+            && (canonicalForeground is not GradientBrush ||
+                (a.IsMeasured == b.IsMeasured && a.Width.Equals(b.Width) && a.Height.Equals(b.Height)));
     }
 }

@@ -383,6 +383,13 @@ internal readonly struct CssPanelChildren(FrameworkElement owner, bool includeIn
             throw new ArgumentOutOfRangeException(nameof(index));
         }
     }
+    internal bool Any(Func<UIElement, bool> predicate)
+    {
+        foreach (var child in this)
+            if (predicate(child)) return true;
+        return false;
+    }
+
     internal Enumerator EnumerateStruct() => new(this);
     public Enumerator GetEnumerator() => new(this);
     internal IEnumerable<UIElement> Enumerate()

@@ -100,6 +100,47 @@ public sealed class CssVisibilityTests
     }
 
     [Fact]
+    public void ReparentedCellLeavesItsCollapsedTrack()
+    {
+        var content = new Border { Width = 20, Height = 20 };
+        var cell = new Border { Child = content };
+        var row = new StackPanel();
+        row.Children.Add(cell);
+        var table = new StackPanel();
+        table.Children.Add(row);
+        Css.SetStyle(table, "display:table");
+        Css.SetStyle(row, "display:table-row;visibility:collapse");
+        Css.SetStyle(cell, "display:table-cell;visibility:visible");
+
+        Layout(table);
+        Assert.Equal(Visibility.Collapsed, CssDisplayProperties.EffectiveVisibility(content));
+
+        row.Children.Remove(cell);
+        var panel = new StackPanel();
+        panel.Children.Add(cell);
+        Assert.Equal(Visibility.Visible, CssDisplayProperties.EffectiveVisibility(content));
+    }
+
+    [Fact]
+    public void ColumnVisibilityFollowsItsUsedRoleAfterReparenting()
+    {
+        var content = new Border { Width = 20, Height = 20 };
+        var column = new Border { Child = content };
+        var table = new StackPanel();
+        table.Children.Add(column);
+        Css.SetStyle(table, "display:table");
+        Css.SetStyle(column, "display:table-column");
+
+        Layout(table);
+        Assert.Equal(Visibility.Collapsed, CssDisplayProperties.EffectiveVisibility(content));
+
+        table.Children.Remove(column);
+        var panel = new FlexPanel();
+        panel.Children.Add(column);
+        Assert.Equal(Visibility.Visible, CssDisplayProperties.EffectiveVisibility(content));
+    }
+
+    [Fact]
     public void CollapsedFlexItemRemovesMainSpaceAndGapButKeepsItsOriginalLineHeight()
     {
         var first = new Border { Width = 40, Height = 20, Background = Brushes.Blue };

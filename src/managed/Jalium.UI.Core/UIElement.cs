@@ -5,6 +5,7 @@ using Jalium.UI.Input.StylusPlugIns;
 using Jalium.UI.Media;
 using Jalium.UI.Media.Effects;
 using System.Collections.Specialized;
+using System.Runtime.InteropServices;
 using System.Threading;
 
 namespace Jalium.UI;
@@ -181,6 +182,45 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         ReRaiseButtonEvent(element, e, MouseLeftButtonUpEvent, MouseRightButtonUpEvent);
     }
 
+    private static bool HasTranslatedMouseButtonObserver(UIElement element, RoutedEvent translated)
+    {
+        if (RoutedEventDiagnostics.IsRecording || element.HasRoutedEventHandler(translated))
+            return true;
+
+        var type = element.GetType();
+        var cache = translated.GetMouseButtonHandlerCache();
+        if (cache.TryGetValue(type, out var observed))
+            return observed;
+
+        // Only the inherited UIElement forwarding handler is a no-op.
+        var handlers = EventManager.GetClassHandlers(translated, type);
+        observed = handlers.Length != 1 || handlers[0].ClassType != typeof(UIElement) ||
+                   !element.InheritsMouseButtonHandler(translated);
+        cache.TryAdd(type, observed);
+        return observed;
+    }
+
+    private bool InheritsMouseButtonHandler(RoutedEvent routedEvent)
+    {
+        Action<MouseButtonEventArgs>? handler = routedEvent.Name switch
+        {
+            nameof(PreviewMouseLeftButtonDown) => OnPreviewMouseLeftButtonDown,
+            nameof(PreviewMouseLeftButtonUp) => OnPreviewMouseLeftButtonUp,
+            nameof(PreviewMouseRightButtonDown) => OnPreviewMouseRightButtonDown,
+            nameof(PreviewMouseRightButtonUp) => OnPreviewMouseRightButtonUp,
+            nameof(MouseLeftButtonDown) => OnMouseLeftButtonDown,
+            nameof(MouseLeftButtonUp) => OnMouseLeftButtonUp,
+            nameof(MouseRightButtonDown) => OnMouseRightButtonDown,
+            nameof(MouseRightButtonUp) => OnMouseRightButtonUp,
+            _ => null,
+        };
+
+        // The bound delegate identifies the implementation for this instance,
+        // including overrides inherited through an intermediate class.
+        try { return handler?.Method.DeclaringType == typeof(UIElement); }
+        catch (Exception ex) when (ex is NotSupportedException or MemberAccessException) { return false; }
+    }
+
     /// <summary>把通用的 Mouse{Up/Down}Event 翻译成对应的左/右键专用 Direct routed event
     /// 并在当前元素上 raise。Handled 双向同步：翻译事件 Handled = true 会写回原事件，
     /// 让 bubble 链上后续 ancestor 看到已被处理；反之原事件已 Handled 不会重复翻译。
@@ -197,7 +237,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
             MouseButton.Right => rightEvent,
             _ => null,
         };
-        if (translated is null) return;
+        if (translated is null || !HasTranslatedMouseButtonObserver(element, translated)) return;
 
         var args = new MouseButtonEventArgs(
             translated,
@@ -232,7 +272,13 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
 
     #region Event Handlers
 
-    private Dictionary<RoutedEvent, List<RoutedEventHandlerInfo>>? _eventHandlers;
+    private struct InstanceEventHandlers
+    {
+        internal RoutedEventHandlerInfo First;
+        internal List<RoutedEventHandlerInfo>? Additional;
+    }
+
+    private Dictionary<RoutedEvent, InstanceEventHandlers>? _eventHandlers;
     private StylusPlugInCollection? _stylusPlugIns;
 
     /// <summary>
@@ -271,15 +317,13 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         ArgumentNullException.ThrowIfNull(routedEvent);
         ArgumentNullException.ThrowIfNull(handler);
 
-        _eventHandlers ??= new Dictionary<RoutedEvent, List<RoutedEventHandlerInfo>>();
-
-        if (!_eventHandlers.TryGetValue(routedEvent, out var handlers))
-        {
-            handlers = new List<RoutedEventHandlerInfo>();
-            _eventHandlers[routedEvent] = handlers;
-        }
-
-        handlers.Add(new RoutedEventHandlerInfo(handler, handledEventsToo));
+        _eventHandlers ??= new Dictionary<RoutedEvent, InstanceEventHandlers>();
+        ref var handlers = ref CollectionsMarshal.GetValueRefOrAddDefault(_eventHandlers, routedEvent, out bool exists);
+        var registration = new RoutedEventHandlerInfo(handler, handledEventsToo);
+        if (exists)
+            (handlers.Additional ??= []).Add(registration);
+        else
+            handlers.First = registration;
     }
 
     /// <summary>
@@ -297,13 +341,30 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
             return;
         }
 
-        for (int i = handlers.Count - 1; i >= 0; i--)
+        if (handlers.Additional is { } additional)
         {
-            if (handlers[i].Handler == handler)
+            for (int i = additional.Count - 1; i >= 0; i--)
             {
-                handlers.RemoveAt(i);
-                break;
+                if (additional[i].Handler == handler)
+                {
+                    additional.RemoveAt(i);
+                    return;
+                }
             }
+        }
+
+        if (handlers.First.Handler != handler)
+            return;
+
+        if (handlers.Additional is { Count: > 0 } remaining)
+        {
+            handlers.First = remaining[0];
+            remaining.RemoveAt(0);
+            _eventHandlers[routedEvent] = handlers;
+        }
+        else
+        {
+            _eventHandlers.Remove(routedEvent);
         }
     }
 
@@ -314,9 +375,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     /// </summary>
     internal bool HasRoutedEventHandler(RoutedEvent routedEvent)
     {
-        return _eventHandlers != null
-            && _eventHandlers.TryGetValue(routedEvent, out var handlers)
-            && handlers.Count != 0;
+        return _eventHandlers?.ContainsKey(routedEvent) == true;
     }
 
     /// <summary>
@@ -447,7 +506,6 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
 
     private void InvokeHandlers(object sender, RoutedEventArgs e)
     {
-        if (!e.IsCommandInputCurrent) return;
         var routedEvent = e.RoutedEvent!;
 
         // Invoke class handlers first
@@ -460,17 +518,16 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
             }
         }
 
-        // Invoke instance handlers (snapshot to allow handler list modification during dispatch)
+        // The first registration is already copied by TryGetValue. Snapshot any
+        // additional handlers before invoking it, since callbacks can change the list.
         if (_eventHandlers != null && _eventHandlers.TryGetValue(routedEvent, out var handlers))
         {
-            var snapshot = handlers.ToArray();
-            foreach (var handler in snapshot)
+            var additional = handlers.Additional?.ToArray();
+            if (!InvokeInstanceHandler(handlers.First, sender, e)) return;
+            if (additional is not null)
             {
-                if (!e.Handled || handler.InvokeHandledEventsToo)
-                {
-                    if (!e.IsCommandInputCurrent) return;
-                    e.InvokeHandler(handler.Handler, sender);
-                }
+                foreach (var handler in additional)
+                    if (!InvokeInstanceHandler(handler, sender, e)) return;
             }
         }
 
@@ -478,9 +535,19 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
             Input.CommandManager.InvokeCommandBindings(this, sender, e, _commandBindings);
     }
 
+    private static bool InvokeInstanceHandler(RoutedEventHandlerInfo handler, object sender, RoutedEventArgs e)
+    {
+        if (e.Handled && !handler.InvokeHandledEventsToo) return true;
+        if (!e.IsCommandInputCurrent) return false;
+        e.InvokeHandler(handler.Handler, sender);
+        return true;
+    }
+
     #endregion
 
     #region Dependency Properties
+
+    private static readonly object s_visible = Visibility.Visible;
 
     /// <summary>
     /// Identifies the Visibility dependency property.
@@ -488,7 +555,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     [DevToolsPropertyCategory(DevToolsPropertyCategory.Other)]
     public static readonly DependencyProperty VisibilityProperty =
         DependencyProperty.Register(nameof(Visibility), typeof(Visibility), typeof(UIElement),
-            new PropertyMetadata(Visibility.Visible, OnVisibilityChanged));
+            new PropertyMetadata(s_visible, OnVisibilityChanged));
 
     /// <summary>
     /// Identifies the IsEnabled dependency property.
@@ -563,7 +630,8 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         DependencyProperty.Register(nameof(RenderTransform), typeof(Transform), typeof(UIElement),
             new FrameworkPropertyMetadata(null,
                 FrameworkPropertyMetadataOptions.AffectsRender | FrameworkPropertyMetadataOptions.AffectsCompositionOnly,
-                OnRenderTransformChanged, Styling.CssMotionPath.CoerceRenderTransform));
+                OnRenderTransformChanged, Styling.CssMotionPath.CoerceRenderTransform))
+            .SetDefaultCoercionCondition(Styling.CssMotionPath.HasActivePose);
 
     /// <summary>
     /// Identifies the RenderTransformOrigin dependency property.
@@ -693,7 +761,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     public virtual Visibility Visibility
     {
         get => (Visibility)GetValue(VisibilityProperty)!;
-        set => SetValue(VisibilityProperty, value);
+        set => SetValue(VisibilityProperty, value == Visibility.Visible ? s_visible : value);
     }
 
     /// <summary>
@@ -704,15 +772,11 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     [DevToolsPropertyCategory(DevToolsPropertyCategory.State)]
     public bool IsEnabled
     {
-        get
-        {
-            var localValue = (bool)GetValue(IsEnabledProperty)!;
-            if (!localValue || !IsEnabledCore) return false;
-            // Check parent chain
-            return VisualParent is not UIElement parent || parent.IsEnabled;
-        }
+        get => IsLocallyEnabled && (VisualParent is not UIElement parent || parent.IsEnabled);
         set => SetValue(IsEnabledProperty, value);
     }
+
+    internal bool IsLocallyEnabled => (bool)GetValue(IsEnabledProperty)! && IsEnabledCore;
 
     /// <summary>
     /// Gets or sets whether this element can participate in hit testing.
@@ -722,14 +786,12 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     [DevToolsPropertyCategory(DevToolsPropertyCategory.Input)]
     public bool IsHitTestVisible
     {
-        get
-        {
-            var localValue = (bool)GetValue(IsHitTestVisibleProperty)!;
-            if (!localValue || Styling.CssContainmentProperties.SuppressedBySkippedAncestor(this)) return false;
-            return VisualParent is not UIElement parent || parent.IsHitTestVisible;
-        }
+        get => IsLocallyHitTestVisible && (VisualParent is not UIElement parent || parent.IsHitTestVisible);
         set => SetValue(IsHitTestVisibleProperty, value);
     }
+
+    internal bool IsLocallyHitTestVisible => (bool)GetValue(IsHitTestVisibleProperty)! &&
+        !Styling.CssContainmentProperties.SuppressedBySkippedAncestor(this);
 
     /// <summary>
     /// Gets or sets the opacity of this element.
@@ -1188,6 +1250,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     // every Arrange — see InvalidateScreenOffsetCache for the full rationale.
     private long _screenOffsetEpoch = -1;
     private static long s_screenOffsetEpoch;
+    internal static long ScreenOffsetEpoch => s_screenOffsetEpoch;
     private static long s_hitTestEpoch;
     internal static long HitTestEpoch => System.Threading.Interlocked.Read(ref s_hitTestEpoch);
     internal static void InvalidateHitTestCache() => System.Threading.Interlocked.Increment(ref s_hitTestEpoch);
@@ -1208,12 +1271,24 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     // effective value can be mirrored exactly by its changed callback. The
     // mirror also keeps background dirty registration out of DP dictionaries.
     private Transform? _renderTransformForBounds;
-    // 最近一次脏区计算为本元素提交的未 clip 屏幕 AABB（Window.ComputeDirtyRegions
-    // 在 present 前写，AddDirtyElement 注册时读作 PrevPaintedBounds）。用于擦除
+    internal Styling.CssTransform3DInputs CssTransform3DInputs;
+    // 最近一次脏区计算为本元素提交的屏幕 AABB，虚拟化行包含当时的视口约束
+    // （Window.ComputeDirtyRegions 在 present 前写，AddDirtyElement 注册时读作
+    // PrevPaintedBounds）。用于擦除
     // "先改值后失效 + 长空闲后不连续跳变 + 新 AABB 不含旧 AABB"场景下上次画过的
     // 像素。UI 线程写；后台注册线程可能读到撕裂值——影响限于一帧的过/欠擦除矩形，
     // 与既有跨线程 bounds 读取同级。
     internal Rect LastDirtyBounds = Rect.Empty;
+    private LayoutViewportDamage? _lastLayoutViewportDamage;
+
+    internal Rect GetPreviousPaintedBounds() =>
+        _lastLayoutViewportDamage is { } viewport ? Rect.Union(LastDirtyBounds, viewport.Bounds) : LastDirtyBounds;
+
+    internal void RecordPaintedBounds(Rect bounds)
+    {
+        LastDirtyBounds = bounds;
+        _lastLayoutViewportDamage = null;
+    }
 
     /// <summary>
     /// Gets the desired size computed during the measure pass.
@@ -1534,7 +1609,11 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     /// <summary>
     /// Invalidates the measure pass for this element.
     /// </summary>
-    public void InvalidateMeasure()
+    public void InvalidateMeasure() => InvalidateMeasureCore(fromScrolling: false);
+
+    internal void InvalidateMeasureFromScroll() => InvalidateMeasureCore(fromScrolling: true);
+
+    private void InvalidateMeasureCore(bool fromScrolling)
     {
         MeasureInputVersion = Interlocked.Increment(ref s_measureInputVersion);
         _isMeasureValid = false;
@@ -1552,7 +1631,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
 
         if (FindLayoutManager() is { } layoutManager)
         {
-            layoutManager.InvalidateMeasure(this);
+            layoutManager.InvalidateMeasure(this, fromScrolling);
         }
         else if (!IsLayoutIsolated)
         {
@@ -1603,7 +1682,13 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     }
 
     /// <summary>Invalidates the arrange pass for this element.</summary>
-    public void InvalidateArrange()
+    public void InvalidateArrange() => InvalidateArrangeCore(withinCurrentSlot: false);
+
+    internal void InvalidateArrangeWithinCurrentSlot() => InvalidateArrangeCore(withinCurrentSlot: true);
+
+    internal void InvalidateArrangeFromScroll() => InvalidateArrangeCore(withinCurrentSlot: false, fromScrolling: true);
+
+    private void InvalidateArrangeCore(bool withinCurrentSlot, bool fromScrolling = false)
     {
         _isArrangeValid = false;
 
@@ -1620,7 +1705,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
 
         if (FindLayoutManager() is { } layoutManager)
         {
-            layoutManager.InvalidateArrange(this);
+            layoutManager.InvalidateArrange(this, withinCurrentSlot, fromScrolling);
         }
         else if (!IsLayoutIsolated)
         {
@@ -1664,7 +1749,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         if (windowHost == null) return;
 
         windowHost.AddDirtyElement(this);
-        windowHost.InvalidateWindow();
+        windowHost.RequestElementRender();
     }
 
     /// <summary>
@@ -1679,7 +1764,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         if (windowHost != null)
         {
             windowHost.AddDirtyElement(this);
-            windowHost.InvalidateWindow();
+            windowHost.RequestElementRender();
         }
 
         if (LayoutDiagnostics.IsRecording)
@@ -1713,7 +1798,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         if (windowHost != null)
         {
             windowHost.AddDirtyElement(this);
-            windowHost.InvalidateWindow();
+            windowHost.RequestElementRender();
         }
 
         if (LayoutDiagnostics.IsRecording)
@@ -1750,7 +1835,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         if (windowHost != null)
         {
             windowHost.AddDirtyElement(this, localDirtyRect);
-            windowHost.InvalidateWindow();
+            windowHost.RequestElementRender();
         }
 
         if (LayoutDiagnostics.IsRecording)
@@ -1821,6 +1906,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     {
         _cachedWindowHost = null;
         _cachedLayoutManager = null;
+        _lastLayoutViewportDamage = null;
 
         // Recursively invalidate children's host caches too
         var count = InternalVisualChildrenCount;
@@ -1837,8 +1923,8 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     /// </summary>
     /// <remarks>
     /// This used to walk the entire visual subtree setting a per-element
-    /// "invalid" bool. Because <see cref="Arrange"/> calls it and
-    /// <c>ArrangeCore</c> recurses into every child's <see cref="Arrange"/>,
+    /// "invalid" bool. Because <see cref="Arrange(Rect)"/> calls it and
+    /// <c>ArrangeCore</c> recurses into every child's <see cref="Arrange(Rect)"/>,
     /// each descendant was re-invalidated once per ancestor on the way down —
     /// an O(n·depth) blow-up that dominated the arrange pass on deep/wide
     /// trees (measured ~31 ms for a single Canvas-heavy frame).
@@ -1970,6 +2056,26 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
                 -extra, -extra, size.Width + extra * 2, size.Height + extra * 2));
         }
         return GetRenderBounds();
+    }
+
+    internal Rect ClipVirtualizedRowDamage(Rect bounds, IWindowHost? window) =>
+        !bounds.IsEmpty && GetVirtualizedRowDamageClip(window) is { } clip
+            ? Rect.Intersect(bounds, clip)
+            : bounds;
+
+    internal Rect? GetVirtualizedRowDamageClip(IWindowHost? window)
+    {
+        // A realized row can carry an old slot in the cache band outside the
+        // viewport. Its parent still clips both the old and new paint.
+        if (window is null ||
+            ParentVisual is not Controls.VirtualizingStackPanel panel ||
+            panel.GetType() != typeof(Controls.VirtualizingStackPanel) ||
+            !ReferenceEquals(panel.GetWindowHostOrNull(), window) ||
+            Styling.CssPositionedLayout.HasPositionedElementsInSubtree(panel) ||
+            Styling.CssTransform3D.ChainHas3DTransform(this, panel))
+            return null;
+
+        return panel.TryGetArrangedChildrenClip(window, out var clip) ? clip : null;
     }
 
     /// <summary>
@@ -2173,16 +2279,24 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     /// changes only <c>InvalidateVisual</c> and never bump <c>s_screenOffsetEpoch</c>, so a cached
     /// intersection would go stale and under-erase.
     /// </remarks>
-    private bool TryGetAncestorClipScreenBounds(out Rect clipBounds)
+    private bool TryGetAncestorClipScreenBounds(out Rect clipBounds) =>
+        TryGetScreenClipBounds(ParentVisual, false, out clipBounds);
+
+    private static bool TryGetScreenClipBounds(Visual? current, bool requireContainedDamage, out Rect clipBounds)
     {
         clipBounds = Rect.Empty;
         bool found = false;
-        // Start at the parent: an element's own layout clip never clips its own bounds.
-        Visual? current = ParentVisual;
         while (current != null && current is not IWindowHost)
         {
             if (current is UIElement ui)
             {
+                if (requireContainedDamage &&
+                    (ui._effectForDirtyBounds is { HasEffect: true } || ui.BackdropEffect is { HasEffect: true } ||
+                     ui.GetExtraDirtyPadding() > 0 ||
+                     Styling.CssPositionedLayout.CanBypassAncestorLayoutClip(ui) ||
+                     Styling.CssContentsLayout.IsContents(ui)))
+                    return false;
+
                 // A transform/offset ancestor breaks the transform-unaware GetScreenBounds origin
                 // used below to place its clip — bail on the whole chain (see summary). Because we
                 // bail on the FIRST such ancestor, any successful (found=true) result guarantees
@@ -2314,11 +2428,31 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     /// Positions child elements and determines a size for this element.
     /// </summary>
     /// <param name="finalRect">The final area for this element.</param>
-    public void Arrange(Rect finalRect)
+    public void Arrange(Rect finalRect) => Arrange(finalRect, damageCoveredByViewport: false);
+
+    // A single clip registration can cover a full arrange of all visible rows.
+    internal sealed class LayoutViewportDamage(Rect bounds)
+    {
+        internal Rect Bounds { get; } = bounds;
+    }
+
+    [ThreadStatic]
+    private static (UIElement? Parent, LayoutViewportDamage? Damage) t_viewportCoveredArrange;
+
+    internal void Arrange(Rect finalRect, bool damageCoveredByViewport) =>
+        Arrange(finalRect, damageCoveredByViewport, viewportDamage: null);
+
+    internal void ArrangeInViewport(Rect finalRect, LayoutViewportDamage? viewportDamage) =>
+        Arrange(finalRect, damageCoveredByViewport: false, viewportDamage);
+
+    private void Arrange(
+        Rect finalRect,
+        bool damageCoveredByViewport,
+        LayoutViewportDamage? viewportDamage)
     {
         if (!Jalium.UI.Styling.CssPositionedLayout.IsActive)
         {
-            ArrangeInternal(finalRect);
+            ArrangeInternal(finalRect, damageCoveredByViewport, viewportDamage);
             return;
         }
 
@@ -2327,14 +2461,25 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         var completed = false;
         try
         {
-            ArrangeInternal(finalRect);
+            ArrangeInternal(finalRect, damageCoveredByViewport, viewportDamage);
             completed = true;
         }
         finally { Jalium.UI.Styling.CssPositionedLayout.EndArrange(this, completed); }
     }
 
-    private void ArrangeInternal(Rect finalRect)
+    private void ArrangeInternal(
+        Rect finalRect,
+        bool damageCoveredByViewport,
+        LayoutViewportDamage? viewportDamage)
     {
+        var coveredArrange = t_viewportCoveredArrange;
+        // Reentrant layout of an unrelated visual still needs its own damage.
+        if (viewportDamage is null && coveredArrange.Parent != null &&
+            ReferenceEquals(ParentVisual, coveredArrange.Parent))
+        {
+            viewportDamage = coveredArrange.Damage;
+        }
+
         if (Jalium.UI.Styling.CssEngine.IsActive && this is FrameworkElement cssRoot)
             Jalium.UI.Styling.CssEngine.RecordViewportAllocation(cssRoot, finalRect.Size);
         if (Visibility == Visibility.Collapsed)
@@ -2366,58 +2511,17 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         if (_isArrangeValid && !relativeInputsChanged && _previousFinalRect == finalRect)
             return;
 
-        // A ScrollViewer moves non-IScrollInfo content by changing only the
-        // parent's arrange origin. When every size/alignment input is unchanged,
-        // rerunning ArrangeCore would recursively arrange the entire subtree even
-        // though its local geometry is identical. Translate the existing parent-
-        // space bounds instead and keep the retained drawing cache intact.
-        if (_isArrangeValid &&
-            !relativeInputsChanged &&
-            _hasArrangedOnce &&
+        // When only the origin changes, reuse the arranged subtree and its drawing.
+        if (!relativeInputsChanged &&
             this is FrameworkElement translatedElement &&
-            !translatedElement.UseLayoutRounding &&
-            _desiredSize == _previousDesiredSize &&
+            CanReuseArrangedBounds(translatedElement) &&
             finalRect.Width == _previousFinalRect.Width &&
             finalRect.Height == _previousFinalRect.Height)
         {
-            double deltaX = finalRect.X - _previousFinalRect.X;
-            double deltaY = finalRect.Y - _previousFinalRect.Y;
-            if (deltaX != 0 || deltaY != 0)
-            {
-                var translationWindowHost = GetWindowHostOrNull();
-                bool trackTranslationDirtyBounds =
-                    translationWindowHost?.ShouldTrackLayoutDirtyBounds == true;
-                Rect translationOldDirtyBounds = trackTranslationDirtyBounds
-                    ? GetDirtyRenderBounds()
-                    : Rect.Empty;
-                Rect oldVisualBounds = translatedElement.VisualBounds;
-
-                _previousFinalRect = finalRect;
-                translatedElement.SetVisualBounds(new Rect(
-                    oldVisualBounds.X + deltaX,
-                    oldVisualBounds.Y + deltaY,
-                    oldVisualBounds.Width,
-                    oldVisualBounds.Height));
-
-                if (trackTranslationDirtyBounds)
-                {
-                    Rect translationNewDirtyBounds = GetDirtyRenderBounds();
-                    if (translationNewDirtyBounds != translationOldDirtyBounds)
-                    {
-                        bool cull = TryGetAncestorClipScreenBounds(out var clip)
-                                    && Rect.Intersect(translationNewDirtyBounds, clip).IsEmpty
-                                    && Rect.Intersect(translationOldDirtyBounds, clip).IsEmpty;
-                        if (!cull)
-                        {
-                            if (!translationOldDirtyBounds.IsEmpty)
-                                translationWindowHost!.AddDirtyRect(translationOldDirtyBounds);
-                            translationWindowHost!.AddDirtyElement(this);
-                        }
-                    }
-                }
-
-                return;
-            }
+            TranslateArrangedBounds(translatedElement, finalRect, damageCoveredByViewport || viewportDamage != null);
+            if (viewportDamage != null)
+                _lastLayoutViewportDamage = viewportDamage;
+            return;
         }
 
         // RC4-b 位移钩子前置短路：槽与期望尺寸都没变 ⇒ ArrangeCore 的 alignment 输入
@@ -2426,7 +2530,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         // 与滚动中未动的行完全跳过下面两次 O(depth) 屏幕 bounds 走链。
         bool trackDisplacement =
             !_hasArrangedOnce || finalRect != _previousFinalRect || _desiredSize != _previousDesiredSize;
-        var displacementWindowHost = trackDisplacement ? GetWindowHostOrNull() : null;
+        var displacementWindowHost = trackDisplacement && viewportDamage is null ? GetWindowHostOrNull() : null;
         bool trackDisplacementDirtyBounds =
             displacementWindowHost?.ShouldTrackLayoutDirtyBounds == true;
         // 旧 bounds 必须在 InvalidateScreenOffsetCache 抬升全局 epoch 之前捕获（缓存
@@ -2438,7 +2542,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         // GetDirtyRenderBounds 会返回非空的 padding 矩形，且此刻祖先链未布局、位置
         // 错位，注册它只会多擦一块无关区域。
         Rect oldDirtyBounds = trackDisplacementDirtyBounds && _hasArrangedOnce
-            ? GetDirtyRenderBounds()
+            ? ClipVirtualizedRowDamage(GetDirtyRenderBounds(), displacementWindowHost)
             : Rect.Empty;
 
         var oldRenderSize = _renderSize;
@@ -2452,6 +2556,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         _arrangeInvalidatedWhileArranging = false;
         try
         {
+            t_viewportCoveredArrange = viewportDamage is null ? default : (this, viewportDamage);
             ArrangeCore(finalRect);
         }
         catch
@@ -2461,6 +2566,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         }
         finally
         {
+            t_viewportCoveredArrange = coveredArrange;
             _isArrangeInProgress = wasArrangeInProgress;
         }
 
@@ -2477,7 +2583,14 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         _hasArrangedOnce = true;
         _previousDesiredSize = _desiredSize;
 
-        if (trackDisplacementDirtyBounds)
+        if (viewportDamage != null)
+        {
+            // A later composition change can move the element again before it
+            // has an individual painted bound. Its previous ink is within this clip.
+            if (trackDisplacement || _renderSize != oldRenderSize)
+                _lastLayoutViewportDamage = viewportDamage;
+        }
+        else if (trackDisplacementDirtyBounds)
         {
             // RC4-b：父级驱动的位移（reflow 推动的兄弟、Canvas 偏移、邻居尺寸变化引发
             // 的 alignment 平移）只会走到这里——元素自身没有任何失效调用，窗口脏集里
@@ -2494,19 +2607,16 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
             // 出，其旧像素上帧也在 clip 外无需擦除 ⇒ 完全跳过全部四条脏区通道。目标：让脏区
             // bounding box 从 ≈3×视口（视口 + 上下各一 cache band）收敛到 ≈视口 + O(边缘行
             // 高)，消除"中窗列表被 promote 50% 阈值误判转全窗重绘"。
-            //   · 三态契约：唯一 cull 条件是旧且新都严格在 clip 外；跨界行（滚入/滚出视口边
-            //     缘，旧或新与 clip 有交）仍走 full 注册，其溢出 clip ≤1 行高的部分进 aggregator
-            //     （不足以触发 promote、渲染时被剔除），刻意接受。
+            //   · 跨界元素（旧或新位置与 clip 有交）必须注册。虚拟化行的 bounds 已按实际
+            //     绘制时的视口分别裁剪；其它元素沿用完整 bounds。
             //   · 保守退化：祖先带 RenderTransform/RenderOffset → TryGetAncestorClipScreenBounds
             //     放弃整链返回 false → 回退现状 full 注册，永不欠擦除。
             //   · 隐式耦合契约：clip 用 new 时刻走链、拿去交【旧】AABB，仅当 clip 祖先本帧不动
             //     才严格同帧同坐标系。clip 祖先若移动/resize，必经自身 InvalidateArrange→本
             //     RC4-b 分支，其旧 AABB（自身 epoch bump 前捕获=旧 clip 区）经 AddDirtyRect 提交，
             //     覆盖任何被误 cull 后代的旧像素——由回归测试 SvTranslateAndRowDisplace 锁死。
-            //   · 刻意不做：不裁跨界行的新位置通道（post-layout/PreLayoutBounds 在消费侧现算，
-            //     要裁需改 ComputeDirtyRegions、牵动所有 dirty 元素口径与祖先 RenderOffset 补偿）；
-            //     不缓存 clip 交集（Clip/ClipToBounds 变化不 bump 屏幕偏移 epoch，缓存必陈旧）。
-            var newDirtyBounds = GetDirtyRenderBounds();
+            //   · 不缓存 clip 交集（Clip/ClipToBounds 变化不 bump 屏幕偏移 epoch）。
+            var newDirtyBounds = ClipVirtualizedRowDamage(GetDirtyRenderBounds(), displacementWindowHost);
             if (newDirtyBounds != oldDirtyBounds)
             {
                 if (displacementWindowHost != null)
@@ -2519,9 +2629,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
                                 && Rect.Intersect(oldDirtyBounds, clip).IsEmpty;
                     if (!cull)
                     {
-                        if (!oldDirtyBounds.IsEmpty)
-                            displacementWindowHost.AddDirtyRect(oldDirtyBounds);
-                        displacementWindowHost.AddDirtyElement(this);
+                        displacementWindowHost.AddLayoutDisplacement(this, oldDirtyBounds, newDirtyBounds);
                     }
                 }
             }
@@ -2553,6 +2661,87 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         }
     }
 
+    private bool CanReuseArrangedBounds(FrameworkElement element) =>
+        _isArrangeValid && _hasArrangedOnce && _desiredSize == _previousDesiredSize && !element.UseLayoutRounding;
+
+    internal bool CanTranslateArrangedSlot =>
+        _isMeasureValid && !_neverMeasured && !_isArrangeInProgress && !_previousFinalRect.IsEmpty &&
+        this is FrameworkElement element && CanReuseArrangedBounds(element) &&
+        Visibility == Visibility.Visible && !element.CssRelativeArrangeInputsChanged(_previousFinalRect.Size);
+
+    // The parent checks CanTranslateArrangedSlot before moving its arranged children.
+    internal void TranslateArrangedSlot(Point origin, bool damageCoveredByViewport) =>
+        TranslateArrangedBounds((FrameworkElement)this, new Rect(origin, _previousFinalRect.Size), damageCoveredByViewport);
+
+    internal bool TryInvalidateArrangedChildrenClip()
+    {
+        if (GetWindowHostOrNull() is not { } window)
+            return false;
+        if (!window.ShouldTrackLayoutDirtyBounds)
+            return true;
+
+        return TryRegisterArrangedChildrenClip(window, out _);
+    }
+
+    internal LayoutViewportDamage? InvalidateArrangedChildrenViewport()
+    {
+        // Window consumes the viewport rectangle and the deferred painted bounds.
+        var window = GetWindowHostOrNull();
+        return window is Window && window.ShouldTrackLayoutDirtyBounds &&
+            TryRegisterArrangedChildrenClip(window, out var clip)
+            ? new LayoutViewportDamage(clip)
+            : null;
+    }
+
+    private bool TryRegisterArrangedChildrenClip(IWindowHost window, out Rect clip)
+    {
+        if (!TryGetArrangedChildrenClip(window, out clip))
+            return false;
+        window.AddDirtyRect(clip);
+        return true;
+    }
+
+    private bool TryGetArrangedChildrenClip(IWindowHost window, out Rect clip)
+    {
+        clip = Rect.Empty;
+        // All moving children share this stationary clip. Effects and transforms
+        // can extend damage beyond it, so those trees keep per-child tracking.
+        if (window is UIElement host &&
+            (host._effectForDirtyBounds is { HasEffect: true } || host.BackdropEffect is { HasEffect: true } ||
+             host.GetExtraDirtyPadding() > 0 || host._renderTransformForBounds != null || host.RenderOffset != default))
+            return false;
+
+        return !Styling.CssTransform3D.ChainHas3DTransform(this) && TryGetScreenClipBounds(this, true, out clip);
+    }
+
+    private void TranslateArrangedBounds(FrameworkElement element, Rect finalRect, bool damageCoveredByViewport)
+    {
+        double deltaX = finalRect.X - _previousFinalRect.X;
+        double deltaY = finalRect.Y - _previousFinalRect.Y;
+        if (deltaX == 0 && deltaY == 0)
+            return;
+
+        var window = damageCoveredByViewport ? null : GetWindowHostOrNull();
+        bool trackDamage = window?.ShouldTrackLayoutDirtyBounds == true;
+        Rect oldDamage = trackDamage ? ClipVirtualizedRowDamage(GetDirtyRenderBounds(), window) : Rect.Empty;
+        Rect bounds = element.VisualBounds;
+
+        _previousFinalRect = finalRect;
+        element.SetVisualBounds(new Rect(bounds.X + deltaX, bounds.Y + deltaY, bounds.Width, bounds.Height));
+
+        if (!trackDamage)
+            return;
+
+        Rect newDamage = ClipVirtualizedRowDamage(GetDirtyRenderBounds(), window);
+        if (newDamage == oldDamage)
+            return;
+
+        bool clipped = TryGetAncestorClipScreenBounds(out var clip) &&
+            Rect.Intersect(newDamage, clip).IsEmpty && Rect.Intersect(oldDamage, clip).IsEmpty;
+        if (!clipped)
+            window!.AddLayoutDisplacement(this, oldDamage, newDamage);
+    }
+
     /// <summary>
     /// Override to implement custom measure logic.
     /// </summary>
@@ -2576,6 +2765,10 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
 
     #region Property Changed Callbacks
 
+    // A host that clips its entire subtree can repaint the host bounds when it is
+    // shown or hidden. Descendant drawings remain valid until their own state changes.
+    internal virtual bool RetainsDescendantDrawingsOnVisibilityChange => false;
+
     private static void OnVisibilityChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         if (d is UIElement element)
@@ -2590,7 +2783,8 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
             element.InvalidateMeasure();
             element.InvalidateArrange();
             element.InvalidateVisual();
-            InvalidateVisualRecursive(element);
+            if (!element.RetainsDescendantDrawingsOnVisibilityChange)
+                InvalidateVisualRecursive(element);
 
             // 父级也需要重新 layout — 子元素 Collapsed/Visible 切换会改变父级的
             // 可用空间分配。也要 InvalidateVisual 以擦除/绘制子元素留下的痕迹。
@@ -4981,6 +5175,9 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
 
     private sealed class ElementAnimation
     {
+        private readonly UIElement _target;
+        public DependencyProperty Property { get; }
+        public ElementAnimation? Previous { get; set; }
         public IAnimationTimeline Animation { get; }
         public IAnimationClock Clock { get; }
         public object? BaseValue { get; }
@@ -5006,6 +5203,8 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         public IStoryboardClockOwner? StoryboardOwner { get; }
 
         public ElementAnimation(
+            UIElement target,
+            DependencyProperty property,
             IAnimationTimeline animation,
             IAnimationClock clock,
             object? baseValue,
@@ -5016,6 +5215,8 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
             IStoryboardClockOwner? storyboardOwner = null,
             bool isCssTransition = false)
         {
+            _target = target;
+            Property = property;
             Animation = animation;
             Clock = clock;
             BaseValue = baseValue;
@@ -5025,6 +5226,41 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
             HasHandoffSnapshot = hasHandoffSnapshot;
             StoryboardOwner = storyboardOwner;
             IsCssTransition = isCssTransition;
+        }
+
+        public void AttachClockHandlers()
+        {
+            if (Clock is not Media.Animation.Clock clock) return;
+            clock.CurrentTimeInvalidated += OnClockInvalidated;
+            clock.CurrentStateInvalidated += OnClockInvalidated;
+            clock.CurrentGlobalSpeedInvalidated += OnClockInvalidated;
+            clock.RemoveRequested += OnClockRemoved;
+        }
+
+        public void DetachClockHandlers()
+        {
+            if (Clock is not Media.Animation.Clock clock) return;
+            clock.CurrentTimeInvalidated -= OnClockInvalidated;
+            clock.CurrentStateInvalidated -= OnClockInvalidated;
+            clock.CurrentGlobalSpeedInvalidated -= OnClockInvalidated;
+            clock.RemoveRequested -= OnClockRemoved;
+        }
+
+        private void OnClockInvalidated(object? sender, EventArgs e)
+        {
+            if (!_target.TryFindAnimation(Property, Clock, out var current) || !ReferenceEquals(current, this)) return;
+            if (_target.UpdateAnimatedValue(Property))
+            {
+                if (_target.IsCompositionOnlyDp(Property)) _target.InvalidateComposition();
+                else _target.InvalidateVisual();
+            }
+            _target.EnsureAnimationFrameSource();
+        }
+
+        private void OnClockRemoved(object? sender, EventArgs e)
+        {
+            _target.RemoveAnimationEntry(Property, this, clearAnimatedValue: true);
+            _target.UnregisterFromAnimationManagerIfIdle();
         }
 
         public bool ConsumePendingStart()
@@ -5118,7 +5354,8 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     /// <param name="handoffBehavior">How to handle existing animations. With
     /// <see cref="Media.Animation.HandoffBehavior.SnapshotAndReplace"/> the currently displayed value is
     /// captured at the replacement instant and used as the new animation's origin;
-    /// <see cref="Media.Animation.HandoffBehavior.Compose"/> currently degrades to the same behavior.</param>
+    /// <see cref="Media.Animation.HandoffBehavior.Compose"/> appends a clock that receives the
+    /// value produced by the existing animations.</param>
     internal void BeginAnimation(
         DependencyProperty dp,
         IAnimationTimeline? animation,
@@ -5148,10 +5385,19 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         IStoryboardClockOwner? storyboardOwner = null,
         bool isCssTransition = false)
     {
+        VerifyAccess();
+        if (dp.ReadOnly || dp.GetMetadata(GetType()) is UIPropertyMetadata { IsAnimationProhibited: true })
+            throw new ArgumentException("This property cannot be animated.", nameof(dp));
+        Type propertyType = Nullable.GetUnderlyingType(dp.PropertyType) ?? dp.PropertyType;
+        if (animation != null && !propertyType.IsAssignableFrom(animation.TargetPropertyType))
+            throw new ArgumentException($"The animation type does not match '{dp.Name}'.", nameof(animation));
+        if (animation == null && handoffBehavior == Media.Animation.HandoffBehavior.Compose) return true;
+
         _activeAnimations ??= new Dictionary<DependencyProperty, ElementAnimation>();
 
         object? handoffSnapshot = null;
         var hasHandoffSnapshot = false;
+        ElementAnimation? previousAnimation = null;
 
         // Stop any existing animation on this property
         if (_activeAnimations.TryGetValue(dp, out var existing))
@@ -5166,21 +5412,20 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
                 return false;
             }
 
-            // Compose degrades to SnapshotAndReplace (documented on BeginAnimation):
-            // both take the snapshot, otherwise a Compose caller would restart the
-            // new animation from the base value — a visible jump when the old
-            // animation was mid-flight with FillBehavior.Stop.
-            if (animation != null &&
-                (handoffBehavior == Media.Animation.HandoffBehavior.SnapshotAndReplace ||
-                 handoffBehavior == Media.Animation.HandoffBehavior.Compose))
+            if (animation != null && handoffBehavior == Media.Animation.HandoffBehavior.Compose &&
+                kind != ElementAnimationKind.AutomaticTransition && existing.Kind != ElementAnimationKind.AutomaticTransition)
             {
-                // Capture the currently displayed value BEFORE the old animation
-                // is removed — the animated layer is still in effect here.
-                handoffSnapshot = GetValue(dp);
-                hasHandoffSnapshot = true;
+                previousAnimation = existing;
             }
-
-            RemoveAnimationCore(dp, existing, clearAnimatedValueOnReplace);
+            else
+            {
+                if (animation != null)
+                {
+                    handoffSnapshot = GetValue(dp);
+                    hasHandoffSnapshot = true;
+                }
+                RemoveAnimationCore(dp, existing, clearAnimatedValueOnReplace);
+            }
         }
 
         if (animation == null)
@@ -5193,7 +5438,9 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         var baseValue = GetAnimationBaseValue(dp);
         var clock = existingClock ?? animation.CreateClock();
 
-        _activeAnimations[dp] = new ElementAnimation(
+        var added = new ElementAnimation(
+            this,
+            dp,
             animation,
             clock,
             baseValue,
@@ -5202,19 +5449,21 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
             handoffSnapshot,
             hasHandoffSnapshot,
             storyboardOwner,
-            isCssTransition);
+            isCssTransition) { Previous = previousAnimation };
+        _activeAnimations[dp] = added;
 
         // Subscribe to completion
         clock.Completed += OnAnimationClockCompleted;
+        added.AttachClockHandlers();
 
         if (!deferClockBeginUntilRendering)
         {
             // Start the clock immediately unless the caller needs the first rendered frame to begin at 0%.
-            clock.Begin();
+            if (clock is not Media.Animation.AnimationClock { HasStarted: true }) clock.Begin();
         }
 
         // Start receiving animation frames
-        RegisterWithAnimationManager();
+        EnsureAnimationFrameSource();
 
         // Set initial animated value
         if (useInitialAnimatedValue)
@@ -5252,7 +5501,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         // permanently suppress the storyboard's Completed event. Pre-settle it as
         // superseded (counts like natural completion); the terminated notification
         // fired by RemoveAnimationCore is then an idempotent no-op.
-        if (TryGetActiveAnimation(dp, out var existing) &&
+        if (handoffBehavior != Media.Animation.HandoffBehavior.Compose && TryGetActiveAnimation(dp, out var existing) &&
             ReferenceEquals(existing.StoryboardOwner, owner))
         {
             owner.NotifyClockSuperseded(existing.Clock);
@@ -5276,10 +5525,11 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     /// </summary>
     internal void StopStoryboardAnimation(DependencyProperty dp, IAnimationClock clock)
     {
-        if (!TryGetActiveAnimation(dp, out var existing) || !ReferenceEquals(existing.Clock, clock))
+        if (!TryFindAnimation(dp, clock, out var existing))
             return;
 
-        RemoveAnimationCore(dp, existing, clearAnimatedValue: true);
+        RemoveAnimationEntry(dp, existing, clearAnimatedValue: true);
+        clock.Stop();
         UnregisterFromAnimationManagerIfIdle();
     }
 
@@ -5305,6 +5555,46 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         return false;
     }
 
+    private bool TryFindAnimation(DependencyProperty dp, IAnimationClock clock, out ElementAnimation animation)
+    {
+        if (TryGetActiveAnimation(dp, out var current))
+        {
+            for (ElementAnimation? entry = current; entry != null; entry = entry.Previous)
+            {
+                if (!ReferenceEquals(entry.Clock, clock)) continue;
+                animation = entry;
+                return true;
+            }
+        }
+        animation = null!;
+        return false;
+    }
+
+    internal bool OwnsStoryboardAnimation(DependencyProperty dp, IAnimationClock clock) => TryFindAnimation(dp, clock, out _);
+
+    private void RemoveAnimationEntry(DependencyProperty dp, ElementAnimation animation, bool clearAnimatedValue, bool terminated = true)
+    {
+        if (!TryGetActiveAnimation(dp, out var root)) return;
+        if (ReferenceEquals(root, animation))
+        {
+            if (animation.Previous is { } previous) _activeAnimations![dp] = previous;
+            else _activeAnimations!.Remove(dp);
+        }
+        else
+        {
+            var parent = root;
+            while (parent.Previous != null && !ReferenceEquals(parent.Previous, animation)) parent = parent.Previous;
+            if (parent.Previous == null) return;
+            parent.Previous = animation.Previous;
+        }
+        animation.Previous = null;
+        animation.DetachClockHandlers();
+        animation.Clock.Completed -= OnAnimationClockCompleted;
+        if (TryGetActiveAnimation(dp, out _)) UpdateAnimatedValue(dp);
+        else if (clearAnimatedValue) DiscardAnimatedValue(dp);
+        if (terminated) animation.StoryboardOwner?.NotifyClockTerminated(animation.Clock);
+    }
+
     private void StopAnimationCore(DependencyProperty dp, ElementAnimationKind kind, bool clearAnimatedValue)
     {
         if (!TryGetActiveAnimation(dp, out var existing) || existing.Kind != kind)
@@ -5316,9 +5606,12 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
 
     private void RemoveAnimationCore(DependencyProperty dp, ElementAnimation animation, bool clearAnimatedValue)
     {
-        animation.Clock.Stop();
-        animation.Clock.Completed -= OnAnimationClockCompleted;
         _activeAnimations?.Remove(dp);
+        for (ElementAnimation? entry = animation; entry != null; entry = entry.Previous)
+        {
+            entry.DetachClockHandlers();
+            entry.Clock.Completed -= OnAnimationClockCompleted;
+        }
 
         if (clearAnimatedValue)
         {
@@ -5341,7 +5634,8 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         // release its static root. Idempotent for a clock that already settled
         // naturally. Notified last so the storyboard observes the element's
         // final state.
-        animation.StoryboardOwner?.NotifyClockTerminated(animation.Clock);
+        for (ElementAnimation? entry = animation; entry != null; entry = entry.Previous)
+            entry.StoryboardOwner?.NotifyClockTerminated(entry.Clock);
     }
 
     private void OnAnimationClockCompleted(object? sender, EventArgs e)
@@ -5358,10 +5652,10 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
 
         foreach (var (dp, anim) in _activeAnimations)
         {
-            if (anim.Clock == clock)
+            if (TryFindAnimation(dp, clock, out var entry))
             {
                 completedProperty = dp;
-                completedAnimation = anim;
+                completedAnimation = entry;
                 break;
             }
         }
@@ -5372,16 +5666,17 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         // Handle fill behavior
         var fillBehavior = completedAnimation.Animation.AnimationFillBehavior;
 
-        if (completedAnimation.IsCssTransition || fillBehavior == AnimationFillBehavior.Stop)
+        if (completedAnimation.IsCssTransition ||
+            (fillBehavior == AnimationFillBehavior.Stop && clock is not Media.Animation.AnimationClock
+                { Parent: Media.Animation.ClockGroup { HasFutureTiming: true } }))
         {
             // Remove animation and restore base value
-            RemoveAnimationCore(completedProperty, completedAnimation, clearAnimatedValue: true);
+            RemoveAnimationEntry(completedProperty, completedAnimation, clearAnimatedValue: true, terminated: false);
         }
         // For HoldEnd, keep the animation record but mark as completed
         // The final value remains via the animated value layer
 
         UnregisterFromAnimationManagerIfIdle();
-        InvalidateVisual();
     }
 
     private void RegisterWithAnimationManager()
@@ -5398,10 +5693,18 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     /// </summary>
     internal void EnsureAnimationFrameSource()
     {
-        if (_activeAnimations == null || _activeAnimations.Count == 0)
-            return;
+        if (HasRunnableAnimations()) RegisterWithAnimationManager();
+        else UnregisterFromAnimationManagerIfIdle();
+    }
 
-        RegisterWithAnimationManager();
+    private bool HasRunnableAnimations()
+    {
+        if (_activeAnimations == null) return false;
+        foreach (var root in _activeAnimations.Values)
+            for (ElementAnimation? entry = root; entry != null; entry = entry.Previous)
+                if (entry.StartPending || (!entry.Clock.IsCompleted && !entry.Clock.IsPaused &&
+                    entry.Clock is not Media.Animation.Clock { IsTimeProgressBlocked: true })) return true;
+        return false;
     }
 
     /// <summary>
@@ -5414,14 +5717,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         if (_animationTickSubscription == null)
             return;
 
-        if (_activeAnimations != null && _activeAnimations.Count > 0)
-        {
-            foreach (var anim in _activeAnimations.Values)
-            {
-                if (anim.StartPending || (!anim.Clock.IsCompleted && !anim.Clock.IsPaused))
-                    return;
-            }
-        }
+        if (HasRunnableAnimations()) return;
 
         Animation.AnimationManager.Unregister(_animationTickSubscription);
     }
@@ -5447,7 +5743,6 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         foreach (var pair in _activeAnimations)
             scratch[count++] = pair;
 
-        var hasRunningAnimation = false;
         var anyVisibleChange = false;
         var anyNonCompositionChange = false;
 
@@ -5464,25 +5759,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
                 if (!_activeAnimations.TryGetValue(dp, out var current) || !ReferenceEquals(current, anim))
                     continue;
 
-                if (anim.ConsumePendingStart())
-                {
-                    anim.Clock.BeginAt(frameTimestamp);
-                    hasRunningAnimation = true;
-                    // The first animated value is written on the next tick; nothing
-                    // changed this frame, so do not force an invalidation here.
-                    continue;
-                }
-
-                if (anim.Clock.IsCompleted)
-                    continue;
-
-                if (anim.Clock.IsPaused)
-                    continue;
-
-                hasRunningAnimation = true;
-
-                // Update clock progress
-                anim.Clock.Tick(frameTimestamp);
+                TickAnimationChain(dp, anim, frameTimestamp);
 
                 // Update animated value (routes through SetAnimatedValue → metadata
                 // callback → InvalidateVisual / InvalidateComposition). Crucially this
@@ -5516,19 +5793,25 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
                 InvalidateComposition();
         }
 
-        return hasRunningAnimation;
+        return HasRunnableAnimations();
+    }
+
+    private void TickAnimationChain(DependencyProperty dp, ElementAnimation animation, long frameTimestamp)
+    {
+        if (animation.Previous is { } previous) TickAnimationChain(dp, previous, frameTimestamp);
+        if (!TryFindAnimation(dp, animation.Clock, out var current) || !ReferenceEquals(current, animation)) return;
+        if (animation.ConsumePendingStart())
+        {
+            animation.Clock.BeginAt(frameTimestamp);
+            return;
+        }
+        if (!animation.Clock.IsCompleted && !animation.Clock.IsPaused)
+            animation.Clock.Tick(frameTimestamp);
     }
 
     private bool IsCompositionOnlyDp(DependencyProperty dp)
     {
         return dp.GetMetadata(GetType()) is FrameworkPropertyMetadata fpm && fpm.AffectsCompositionOnly;
-    }
-
-    /// <summary>Applies an explicit storyboard seek without advancing a paused clock.</summary>
-    internal void RefreshStoryboardAnimationValue(DependencyProperty dp, IAnimationClock clock)
-    {
-        if (_activeAnimations?.TryGetValue(dp, out var animation) == true && ReferenceEquals(animation.Clock, clock))
-            UpdateAnimatedValue(dp);
     }
 
     /// <summary>
@@ -5542,14 +5825,17 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         if (_activeAnimations == null || !_activeAnimations.TryGetValue(dp, out var anim))
             return false;
 
+        // A CSS/automatic transition owns its initial snapshot during a positive
+        // delay. A stopped clock returns the destination base value, which would
+        // otherwise flash the new value before the transition actually begins.
+        if (anim.Kind == ElementAnimationKind.AutomaticTransition &&
+            anim.Clock is Media.Animation.Clock { CurrentState: Media.Animation.ClockState.Stopped })
+            return false;
+
         try
         {
-            var baseValue = anim.BaseValue ?? dp.DefaultMetadata.DefaultValue ?? GetDefaultAnimationValue(dp);
-            // SnapshotAndReplace: the value displayed at the replacement instant
-            // is the origin, so a To-only animation continues from the visual
-            // value it took over instead of jumping back to the base value.
-            var originValue = anim.HasHandoffSnapshot ? (anim.HandoffSnapshot ?? baseValue) : baseValue;
-            var currentValue = anim.Animation.GetCurrentValue(originValue, baseValue, anim.Clock);
+            var baseValue = GetAnimationBaseValue(dp) ?? dp.GetMetadata(GetType()).DefaultValue ?? GetDefaultAnimationValue(dp);
+            var currentValue = EvaluateAnimationChain(anim, baseValue);
 
             var holdEnd = anim.Animation.AnimationFillBehavior == AnimationFillBehavior.HoldEnd;
             return SetAnimatedValue(dp, currentValue, holdEnd);
@@ -5559,6 +5845,16 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
             // If animation value calculation fails, silently continue
             return false;
         }
+    }
+
+    private static object EvaluateAnimationChain(ElementAnimation animation, object baseValue)
+    {
+        bool snapshotVisible = animation.HasHandoffSnapshot &&
+            animation.Clock is not Media.Animation.AnimationClock { IsStoppedAfterCompletion: true };
+        object origin = animation.Previous != null ? EvaluateAnimationChain(animation.Previous, baseValue) :
+            snapshotVisible ? animation.HandoffSnapshot ?? baseValue : baseValue;
+        if (animation.Clock is Media.Animation.Clock { CurrentState: Media.Animation.ClockState.Stopped }) return origin;
+        return animation.Animation.GetCurrentValue(origin, baseValue, animation.Clock);
     }
 
     [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2072:RequiresUnreferencedCode",
@@ -5666,6 +5962,9 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     private Input.CommandBindingCollection? _commandBindings;
     private Input.InputBindingCollection? _inputBindings;
 
+    internal Input.CommandBindingCollection? ExistingCommandBindings => _commandBindings;
+    internal Input.InputBindingCollection? ExistingInputBindings => _inputBindings;
+
     /// <summary>
     /// Gets the collection of command bindings associated with this element.
     /// </summary>
@@ -5720,7 +6019,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         NotifyAutomationStructureChanged();
     }
 
-    private void NotifyAutomationStructureChanged()
+    internal void NotifyAutomationStructureChanged()
     {
         // Find the nearest element (self or ancestor) with an existing automation peer
         UIElement? current = this;
@@ -6696,8 +6995,10 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         DependencyProperty.RegisterReadOnly(nameof(IsStylusDirectlyOver), typeof(bool), typeof(UIElement), new PropertyMetadata(false, OnIsStylusDirectlyOverPropertyChanged));
     private static readonly DependencyPropertyKey IsStylusOverPropertyKey =
         DependencyProperty.RegisterReadOnly(nameof(IsStylusOver), typeof(bool), typeof(UIElement), new PropertyMetadata(false));
+    private static readonly object s_boxedVisible = true;
+    private static readonly object s_boxedHidden = false;
     private static readonly DependencyPropertyKey IsVisiblePropertyKey =
-        DependencyProperty.RegisterReadOnly(nameof(IsVisible), typeof(bool), typeof(UIElement), new PropertyMetadata(true, OnIsVisiblePropertyChanged));
+        DependencyProperty.RegisterReadOnly(nameof(IsVisible), typeof(bool), typeof(UIElement), new PropertyMetadata(s_boxedVisible, OnIsVisiblePropertyChanged));
 
     public static readonly DependencyProperty AllowDropProperty = DragDrop.AllowDropProperty;
     public static readonly DependencyProperty AreAnyTouchesCapturedProperty = AreAnyTouchesCapturedPropertyKey.DependencyProperty;
@@ -6922,9 +7223,11 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
 
         if (_eventHandlers != null && _eventHandlers.TryGetValue(route.RoutedEvent, out var handlers))
         {
-            foreach (var handler in handlers.ToArray())
+            route.Add(this, handlers.First.Handler, handlers.First.InvokeHandledEventsToo);
+            if (handlers.Additional is { } additional)
             {
-                route.Add(this, handler.Handler, handler.InvokeHandledEventsToo);
+                foreach (var handler in additional.ToArray())
+                    route.Add(this, handler.Handler, handler.InvokeHandledEventsToo);
             }
         }
     }
@@ -7220,12 +7523,14 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         // 若不相等（例如默认值与新父的可见性冲突）则不短路，照常刷完整棵子树。
         // 声明期 Visibility=Collapsed 的节点也安全：设初值本身会触发 Visibility 的变更
         // 回调，那里已调用本方法把该节点及其子树刷成 false。
-        if (IsVisible == visible && !forceDescendants)
+        bool wasVisible = IsVisible;
+        if (wasVisible == visible && !forceDescendants)
         {
             return;
         }
 
-        if (IsVisible != visible) SetValue(IsVisiblePropertyKey, visible);
+        if (wasVisible != visible)
+            SetValue(IsVisiblePropertyKey, visible ? s_boxedVisible : s_boxedHidden);
         for (var index = 0; index < InternalVisualChildrenCount; index++)
         {
             if (InternalGetVisualChild(index) is UIElement child)
@@ -7235,17 +7540,13 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         }
     }
 
-    private static HashSet<UIElement> GetAncestorSet(UIElement? element)
-    {
-        var result = new HashSet<UIElement>();
-        Visual? current = element;
-        while (current != null)
-        {
-            if (current is UIElement ui) result.Add(ui);
-            current = current.VisualParent;
-        }
+    [ThreadStatic]
+    private static (HashSet<UIElement> Old, HashSet<UIElement> New)? t_withinAncestors;
 
-        return result;
+    private static void CollectAncestors(UIElement? element, HashSet<UIElement> ancestors)
+    {
+        for (Visual? current = element; current != null; current = current.VisualParent)
+            if (current is UIElement ui) ancestors.Add(ui);
     }
 
     private static void UpdateMouseDirectlyOverDependencyState(UIElement? oldElement, UIElement? newElement)
@@ -7277,16 +7578,24 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
 
     private static void UpdateWithinState(UIElement? oldElement, UIElement? newElement, DependencyPropertyKey key)
     {
-        var oldAncestors = GetAncestorSet(oldElement);
-        var newAncestors = GetAncestorSet(newElement);
-        foreach (var element in oldAncestors)
+        var (oldAncestors, newAncestors) = t_withinAncestors ?? (new HashSet<UIElement>(), new HashSet<UIElement>());
+        // Property callbacks can update capture or hover before this update returns.
+        t_withinAncestors = null;
+        try
         {
-            if (!newAncestors.Contains(element)) element.SetValue(key, false);
-        }
+            CollectAncestors(oldElement, oldAncestors);
+            CollectAncestors(newElement, newAncestors);
+            foreach (var element in oldAncestors)
+                if (!newAncestors.Contains(element)) element.SetValue(key, false);
 
-        foreach (var element in newAncestors)
+            foreach (var element in newAncestors)
+                if (!oldAncestors.Contains(element)) element.SetValue(key, true);
+        }
+        finally
         {
-            if (!oldAncestors.Contains(element)) element.SetValue(key, true);
+            oldAncestors.Clear();
+            newAncestors.Clear();
+            t_withinAncestors ??= (oldAncestors, newAncestors);
         }
     }
 
@@ -7392,6 +7701,9 @@ public interface IWindowHost
     /// </summary>
     void InvalidateWindow();
 
+    // Called after the element's damage has been added to the host.
+    internal void RequestElementRender() => InvalidateWindow();
+
     /// <summary>
     /// Adds a dirty element for partial rendering. The element's full screen bounds
     /// are used as the dirty region.
@@ -7413,6 +7725,13 @@ public interface IWindowHost
     /// but still know what pixels changed. Default implementation is a no-op.
     /// </summary>
     void AddDirtyRect(Rect screenRect) { }
+
+    internal void AddLayoutDisplacement(UIElement element, Rect oldBounds, Rect newBounds)
+    {
+        if (!oldBounds.IsEmpty)
+            AddDirtyRect(oldBounds);
+        AddDirtyElement(element);
+    }
 
     /// <summary>
     /// Requests a full invalidation (entire window redraw).

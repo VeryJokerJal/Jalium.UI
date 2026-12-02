@@ -24,6 +24,8 @@ public sealed class D3D12GlyphDirtyRowUploadTests
         try
         {
             target.SetDpi(96, 96);
+            var original = DrawReferenceFrame();
+            Assert.True(target.TryQueryGpuStats(out var initialStats));
             // Grow and populate the atlas. Subsequent additions start well past
             // row zero; a source/destination Y mix-up cannot pass as an initial
             // full-atlas upload. Revisit after growth invalidates memoized UVs.
@@ -35,7 +37,8 @@ public sealed class D3D12GlyphDirtyRowUploadTests
                 FetchFrame();
             }
             Assert.True(target.TryQueryGpuStats(out var stats));
-            Assert.True(stats.GlyphSlotsTotal > 256);
+            Assert.True(stats.GlyphSlotsTotal > initialStats.GlyphSlotsTotal);
+            Assert.Equal(original, DrawReferenceFrame());
 
             var uploaded = DrawInterleavedFrame();
             var cached = DrawInterleavedFrame();
@@ -47,6 +50,21 @@ public sealed class D3D12GlyphDirtyRowUploadTests
                 for (int x = 0; x < 450; x++)
                     if (uploaded[(y * width + x) * 4 + 3] > 10) ink++;
                 Assert.True(ink > 40, $"Missing freshly uploaded text in row group {group}.");
+            }
+
+            // A DPI round trip invalidates the strikes while retaining the GPU
+            // texture. Fresh glyphs and their padding must overwrite reused rows.
+            target.SetDpi(120, 120);
+            target.SetDpi(96, 96);
+            Assert.Equal(original, DrawReferenceFrame());
+
+            byte[] DrawReferenceFrame()
+            {
+                Begin();
+                target.DrawText("Atlas A国Hmw", formats[0], 8, 8, width - 16, 40, white);
+                var pixels = FetchFrame();
+                Assert.True(Enumerable.Range(0, width * 48).Count(i => pixels[i * 4 + 3] > 10) > 40);
+                return pixels;
             }
 
             byte[] DrawInterleavedFrame()

@@ -14,32 +14,86 @@ internal static class CssEvaluationScheduler
 {
     private sealed class DispatcherState
     {
-        public ConditionalWeakTable<CssNode, object> SubtreeRoots = new();
-        public ConditionalWeakTable<CssNode, object> SelfElements = new();
-        public bool Scheduled;
+        public readonly PendingNodes SubtreeRoots = new(subtree: true);
+        public readonly PendingNodes SelfElements = new(subtree: false);
+        public readonly Action Callback;
+        public volatile bool Scheduled;
+
+        public DispatcherState(Dispatcher dispatcher) => Callback = () => Run(dispatcher, this);
+    }
+
+    private sealed class PendingNodes(bool subtree)
+    {
+        private readonly List<WeakReference<CssNode?>> _references = [];
+        private int _count;
+
+        public void Add(CssNode node)
+        {
+            if (node.IsCssEvaluationPending(subtree))
+                return;
+
+            if (_count < _references.Count)
+                _references[_count].SetTarget(node);
+            else
+                _references.Add(new(node));
+            _count++;
+            node.SetCssEvaluationPending(subtree, true);
+        }
+
+        public void DrainInto(HashSet<CssNode> liveNodes)
+        {
+            // Queued reevaluation must allow detached visuals to be collected.
+            // Take strong references only for the active evaluation batch.
+            for (int i = 0; i < _count; i++)
+            {
+                var reference = _references[i];
+                if (reference.TryGetTarget(out var node) && node is not null)
+                {
+                    // Evaluation callbacks may enqueue this node for the next batch.
+                    node.SetCssEvaluationPending(subtree, false);
+                    liveNodes.Add(node);
+                }
+                reference.SetTarget(null);
+            }
+            _count = 0;
+            if (_references.Count > MaxReusablePendingCount)
+            {
+                _references.RemoveRange(MaxReusablePendingCount, _references.Count - MaxReusablePendingCount);
+                _references.Capacity = MaxReusablePendingCount;
+            }
+        }
+    }
+
+    private sealed class PendingEvaluation
+    {
+        public readonly HashSet<CssNode> SubtreeRoots = new();
+        public readonly HashSet<CssNode> SelfElements = new();
     }
 
     private const int MaxChainDepth = 4096;
+    private const int MaxReusablePendingCount = 128;
+    private const int MaxReusableWalkCapacity = 4096;
+
+    private sealed class SubtreeWalk
+    {
+        public readonly HashSet<CssNode> Visited = new();
+        public readonly Stack<CssNode> Pending = new();
+        public readonly HashSet<DependencyObject> SiblingIdentities = new(ReferenceEqualityComparer.Instance);
+        public readonly List<CssNode> Children = new();
+    }
+
+    [ThreadStatic]
+    private static SubtreeWalk? t_subtreeWalk;
+
+    [ThreadStatic]
+    private static PendingEvaluation? t_pendingEvaluation;
 
     private static readonly ConditionalWeakTable<Dispatcher, DispatcherState> s_states = new();
-    private static readonly object s_pendingMarker = new();
 
-    public static void InvalidateSubtree(CssNode root)
-    {
-        var dispatcher = root.Dispatcher;
-        var state = s_states.GetValue(dispatcher, static _ => new DispatcherState());
-        state.SubtreeRoots.GetValue(root, static _ => s_pendingMarker);
-        Schedule(dispatcher, state);
-    }
+    public static void InvalidateSubtree(CssNode root) => Invalidate(root, subtree: true);
 
     /// <summary>Re-evaluates a single element (subject-position pseudo-class flips).</summary>
-    public static void InvalidateElement(CssNode element)
-    {
-        var dispatcher = element.Dispatcher;
-        var state = s_states.GetValue(dispatcher, static _ => new DispatcherState());
-        state.SelfElements.GetValue(element, static _ => s_pendingMarker);
-        Schedule(dispatcher, state);
-    }
+    public static void InvalidateElement(CssNode element) => Invalidate(element, subtree: false);
 
     /// <summary>Runs any pending evaluation synchronously (layout entry, tests).</summary>
     internal static bool HasPending(Dispatcher dispatcher)
@@ -60,15 +114,25 @@ internal static class CssEvaluationScheduler
         }
     }
 
-    private static void Schedule(Dispatcher dispatcher, DispatcherState state)
+    private static void Invalidate(CssNode node, bool subtree)
     {
-        if (state.Scheduled || dispatcher.HasShutdownStarted)
-        {
+        var dispatcher = node.Dispatcher;
+        // A node always belongs to the same dispatcher. Repeated tree changes
+        // on its thread can reuse a pending entry without entering the queue lock.
+        if (node.IsCssEvaluationPending(subtree) && dispatcher.CheckAccess())
             return;
+
+        var state = s_states.GetValue(dispatcher, static owner => new DispatcherState(owner));
+        lock (state)
+        {
+            if (dispatcher.HasShutdownStarted) return;
+
+            (subtree ? state.SubtreeRoots : state.SelfElements).Add(node);
+            if (state.Scheduled) return;
+            state.Scheduled = true;
         }
 
-        state.Scheduled = true;
-        dispatcher.BeginInvoke(DispatcherPriority.Render, () => Run(dispatcher, state));
+        dispatcher.BeginInvoke(DispatcherPriority.Render, state.Callback);
     }
 
     private static void Run(Dispatcher dispatcher, DispatcherState state)
@@ -78,39 +142,58 @@ internal static class CssEvaluationScheduler
             return; // Already flushed synchronously before the dispatcher callback fired.
         }
 
-        state.Scheduled = false;
-        // A pending dispatcher pass must not own detached templates or data.
-        // Hold only the nodes still alive when the actual evaluation begins.
-        var roots = state.SubtreeRoots.Select(static pending => pending.Key).ToHashSet();
-        var selfElements = state.SelfElements.Select(static pending => pending.Key).ToHashSet();
-        if (roots.Count == 0 && selfElements.Count == 0)
+        var batch = t_pendingEvaluation ?? new PendingEvaluation();
+        // Applying CSS can synchronously flush additional work from a property callback.
+        t_pendingEvaluation = null;
+        try
         {
-            return;
-        }
+            DrainPending(state, batch);
+            var roots = batch.SubtreeRoots;
+            var selfElements = batch.SelfElements;
+            if (roots.Count == 0 && selfElements.Count == 0) return;
 
-        state.SubtreeRoots = new();
-        state.SelfElements = new();
-
-        foreach (var root in roots)
-        {
-            if (roots.Count > 1 && HasAncestorIn(root, roots))
+            foreach (var root in roots)
             {
-                continue; // Covered by an enqueued ancestor's subtree pass.
+                if (roots.Count > 1 && HasAncestorIn(root, roots))
+                {
+                    continue; // Covered by an enqueued ancestor's subtree pass.
+                }
+
+                EvaluateSubtree(root);
             }
 
-            EvaluateSubtree(root);
-        }
-
-        foreach (var element in selfElements)
-        {
-            if (roots.Count > 0 && (roots.Contains(element) || HasAncestorIn(element, roots)))
+            foreach (var element in selfElements)
             {
-                continue; // Already evaluated within a subtree pass.
+                if (roots.Count > 0 && (roots.Contains(element) || HasAncestorIn(element, roots)))
+                {
+                    continue; // Already evaluated within a subtree pass.
+                }
+
+                CssEngine.EvaluateElement(element);
             }
 
-            CssEngine.EvaluateElement(element);
+            CssCounters.Flush(dispatcher);
         }
-        CssCounters.Flush(dispatcher);
+        finally
+        {
+            batch.SubtreeRoots.Clear();
+            batch.SelfElements.Clear();
+            if (batch.SubtreeRoots.EnsureCapacity(0) <= MaxReusablePendingCount &&
+                batch.SelfElements.EnsureCapacity(0) <= MaxReusablePendingCount)
+                t_pendingEvaluation = batch;
+        }
+    }
+
+    private static void DrainPending(DispatcherState state, PendingEvaluation batch)
+    {
+        lock (state)
+        {
+            if (!state.Scheduled) return;
+
+            state.SubtreeRoots.DrainInto(batch.SubtreeRoots);
+            state.SelfElements.DrainInto(batch.SelfElements);
+            state.Scheduled = false;
+        }
     }
 
     private static bool HasAncestorIn(CssNode element, HashSet<CssNode> roots)
@@ -130,14 +213,38 @@ internal static class CssEvaluationScheduler
 
     internal static void EvaluateSubtree(CssNode root)
     {
-        var visited = new HashSet<CssNode>();
-        var pending = new Stack<CssNode>();
-        pending.Push(root);
-        while (pending.TryPop(out var node))
+        var walk = t_subtreeWalk ?? new SubtreeWalk();
+        // Evaluation can invoke application callbacks that start another walk.
+        t_subtreeWalk = null;
+        try
         {
-            if (!visited.Add(node)) continue;
-            CssEngine.EvaluateElement(node);
-            foreach (var child in node.EnumerateChildren().Reverse()) pending.Push(child);
+            walk.Pending.Push(root);
+            while (walk.Pending.TryPop(out var node))
+            {
+                if (!walk.Visited.Add(node))
+                    continue;
+
+                CssEngine.EvaluateElement(node);
+                walk.Children.Clear();
+                foreach (var child in node.EnumerateChildren(walk.SiblingIdentities))
+                    walk.Children.Add(child);
+                for (int i = walk.Children.Count - 1; i >= 0; i--)
+                    walk.Pending.Push(walk.Children[i]);
+            }
+        }
+        finally
+        {
+            walk.Pending.Clear();
+            walk.Children.Clear();
+            walk.Visited.Clear();
+            walk.SiblingIdentities.Clear();
+
+            // Large document walks should not pin their backing arrays to the UI thread.
+            if (walk.Visited.EnsureCapacity(0) <= MaxReusableWalkCapacity &&
+                walk.Pending.EnsureCapacity(0) <= MaxReusableWalkCapacity &&
+                walk.Children.Capacity <= MaxReusableWalkCapacity &&
+                walk.SiblingIdentities.EnsureCapacity(0) <= MaxReusableWalkCapacity)
+                t_subtreeWalk = walk;
         }
     }
 }

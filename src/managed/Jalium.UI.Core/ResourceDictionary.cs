@@ -1419,6 +1419,17 @@ public static partial class ResourceLookup
     /// </summary>
     public static Func<FrameworkElement, FrameworkElement?>? AncestorRedirectLookup { get; set; }
 
+    private static Func<FrameworkElement, FrameworkElement?>? s_frameworkAncestorRedirect;
+
+    internal static bool HasCustomAncestorRedirect =>
+        AncestorRedirectLookup is { } redirect && !ReferenceEquals(redirect, s_frameworkAncestorRedirect);
+
+    internal static void SetFrameworkAncestorRedirect(Func<FrameworkElement, FrameworkElement?>? redirect)
+    {
+        s_frameworkAncestorRedirect = redirect;
+        AncestorRedirectLookup = redirect;
+    }
+
     // Resource lookup cache: maps (element identity, resourceKey) to cached result.
     // Invalidated when resources change via InvalidateResourceCache().
     [ThreadStatic]

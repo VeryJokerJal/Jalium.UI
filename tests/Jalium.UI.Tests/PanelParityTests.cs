@@ -203,6 +203,37 @@ public sealed class PanelParityTests
             .GetField("_zOrderMap", BindingFlags.Instance | BindingFlags.NonPublic)!
             .GetValue(panel);
 
+    [Fact]
+    public void DeferredChildRepaintKeepsOrderAndRenderStateCurrent()
+    {
+        var panel = new ProbePanel();
+        var front = new Border();
+        var back = new Border();
+        Panel.SetZIndex(front, 2);
+        panel.Children.Add(front);
+        panel.Children.Add(back);
+        Assert.Same(back, panel.GetOrderedChild(0));
+        panel.ClearRenderDirty();
+
+        panel.BeginVisualChildUpdates();
+        try
+        {
+            panel.Children.Remove(back);
+            Assert.Same(front, panel.GetOrderedChild(0));
+            Assert.True(panel.IsRenderDirty);
+
+            panel.ClearRenderDirty();
+            var replacement = new Border();
+            panel.Children.Add(replacement);
+            Assert.Same(replacement, panel.GetOrderedChild(0));
+            Assert.True(panel.IsRenderDirty);
+        }
+        finally
+        {
+            panel.EndVisualChildUpdates();
+        }
+    }
+
     private static void AssertProtectedInternalVirtualProperty(string name, Type propertyType)
     {
         var property = typeof(Panel).GetProperty(

@@ -349,6 +349,35 @@ public sealed class CssScrollContainmentAndNativeUiTests : IDisposable
     }
 
     [Fact]
+    public void ContentVisibilityAutoTracksEffectiveValuesWhenSubtreesMoveBetweenScrollViewers()
+    {
+        var detached = new StackPanel();
+        var first = new Border();
+        var second = new Border();
+        detached.Children.Add(first);
+        detached.Children.Add(second);
+
+        CssContainmentProperties.SetContentVisibility(first, CssContentVisibility.Auto);
+        var original = new ScrollViewer { Content = detached };
+        Assert.True(original.HasAutoContentVisibilityInSubtree);
+
+        CssContainmentProperties.SetContentVisibility(second, CssContentVisibility.Auto);
+        first.ClearValue(CssContainmentProperties.ContentVisibilityProperty);
+        Assert.True(original.HasAutoContentVisibilityInSubtree);
+
+        original.Content = null;
+        Assert.False(original.HasAutoContentVisibilityInSubtree);
+        Assert.True(detached.HasAutoContentVisibilityInSubtree);
+
+        var destination = new ScrollViewer { Content = detached };
+        Assert.True(destination.HasAutoContentVisibilityInSubtree);
+
+        CssContainmentProperties.SetContentVisibility(second, CssContentVisibility.Hidden);
+        Assert.False(destination.HasAutoContentVisibilityInSubtree);
+        Assert.False(detached.HasAutoContentVisibilityInSubtree);
+    }
+
+    [Fact]
     public void NativeUiPropertiesAccentColorZoomAppearanceColorSchemeAndUrlCursorRoundTrip()
     {
         var container = new StackPanel { Orientation = Orientation.Vertical };

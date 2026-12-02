@@ -40,7 +40,7 @@ internal sealed class CssElementState
     public Jalium.UI.Media.Transform? ContextTransform;
     public System.Collections.Specialized.NotifyCollectionChangedEventHandler? AttributesChanged;
     public bool StructuralDependencies;
-    public HashSet<string>? NativeAttributeNames;
+    public IReadOnlySet<string>? NativeAttributeNames;
     public Dictionary<string, object?>? NativeAttributeValues;
     public static readonly string[] EmptyClasses = Array.Empty<string>();
 

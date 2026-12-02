@@ -940,16 +940,15 @@ public sealed class BindingExpression : BindingExpressionBase
     private INotifyPropertyChanged? _sourceNotify;
     private INotifyDataErrorInfo? _notifyDataErrorInfo;
     private DataSourceProvider? _dataSourceProvider;
-    private DependencyObject? _sourceDependencyObject;
-    private Action<DependencyProperty, object?, object?>? _sourceDependencyHandler;
-    private Action? _sourceRadiusHandler;
+    private WeakDependencySourceSubscription? _dependencySourceSubscription;
     private PropertyInfo? _sourceProperty;
     private DependencyProperty? _sourceDependencyProperty;
     private object? _effectiveSource;
     private WeakReference<FrameworkElement>? _dataContextElement;
     private bool _isUpdating;
     private bool _isAsyncUpdatePending;
-    private List<(INotifyPropertyChanged Notify, string PropertyName)>? _intermediateSubscriptions;
+    private bool _listensForLostFocus;
+    private List<(INotifyPropertyChanged Notify, string PropertyName, bool IsFinalProperty)>? _intermediateSubscriptions;
     private List<INotifyCollectionChanged>? _indexedCollectionSubscriptions;
     private List<(DependencyObject Source, DependencyProperty Property,
         Action<DependencyProperty, object?, object?> Handler)>? _intermediateDependencySubscriptions;
@@ -1022,6 +1021,12 @@ public sealed class BindingExpression : BindingExpressionBase
     /// <inheritdoc />
     protected override bool ReceiveWeakEvent(Type managerType, object sender, EventArgs e)
     {
+        if (managerType == typeof(LostFocusEventManager))
+        {
+            UpdateSource();
+            return true;
+        }
+
         if (managerType == typeof(DataChangedEventManager) && ReferenceEquals(sender, _dataSourceProvider))
         {
             UnsubscribeFromSource();
@@ -1069,7 +1074,7 @@ public sealed class BindingExpression : BindingExpressionBase
                 // 防重 subscribe — 多次 Activate 失败时（XAML 解析时 + ReactivateBindings 时
                 // visual tree 仍未就绪等场景）不应叠加多份 handler，否则 DataContext 后续
                 // 就绪时 OnDataContextChanged 会被调用多次，徒增 SubscribeToSource 累积。
-                SubscribeToDataContextChanges(pendingDataContextElement);
+                UpdateDataContextSubscription(pendingDataContextElement);
             }
             BindingDiagnostics.NotifyStatus(this, "Unattached — source not resolved");
             if (_binding.ShouldSerializeFallbackValue())
@@ -1548,6 +1553,8 @@ public sealed class BindingExpression : BindingExpressionBase
 
     private void ResolveDataSource()
     {
+        var previousProperty = _sourceProperty;
+        var previousType = previousProperty == null ? null : _effectiveSource?.GetType();
         _effectiveSource = null;
         _sourceProperty = null;
         _sourceDependencyProperty = null;
@@ -1581,7 +1588,7 @@ public sealed class BindingExpression : BindingExpressionBase
         // Resolve property from path
         if (ResolvedSource != null && _binding.Path != null)
         {
-            ResolveSourceProperty();
+            ResolveSourceProperty(previousType, previousProperty);
         }
     }
 
@@ -1698,8 +1705,9 @@ public sealed class BindingExpression : BindingExpressionBase
         FrameworkElement? current = GetDataContextElement();
         while (current != null)
         {
-            if (current.DataContext != null)
-                return current.DataContext;
+            var context = current.DataContext;
+            if (context != null)
+                return context;
             current = current.VisualParent as FrameworkElement;
         }
         return null;
@@ -1710,7 +1718,7 @@ public sealed class BindingExpression : BindingExpressionBase
 
     [UnconditionalSuppressMessage("Trimming", "IL2026:RequiresUnreferencedCode",
         Justification = "The JALXAML source generator registers application-local binding types through AotTypeRegistry.Register(Type), whose DAM contract preserves their public properties. PropertyAccessorRegistry keeps reflection only as the lookup mechanism for that preserved metadata or for explicitly registered external accessors.")]
-    private void ResolveSourceProperty()
+    private void ResolveSourceProperty(Type? previousType = null, PropertyInfo? previousProperty = null)
     {
         _effectiveSource = null;
         _sourceProperty = null;
@@ -1738,10 +1746,19 @@ public sealed class BindingExpression : BindingExpressionBase
 
         _effectiveSource = current;
         var lastSegment = segments[segments.Length - 1];
-        if (current is DependencyObject)
+        var dependencySource = current as DependencyObject;
+        if (dependencySource != null)
             _sourceDependencyProperty = _binding.Path.TryGetAttachedDependencyProperty(lastSegment);
-        if (_sourceDependencyProperty == null)
-            _sourceProperty = PropertyAccessorRegistry.TryGetPropertyInfo(current, lastSegment);
+        if (_sourceDependencyProperty != null)
+            return;
+
+        // Recycled rows often replace the item while keeping the same CLR
+        // member. Resolve the new path owner before reusing its metadata.
+        _sourceProperty = previousProperty != null && current.GetType() == previousType && previousProperty.Name == lastSegment
+            ? previousProperty
+            : PropertyAccessorRegistry.TryGetPropertyInfo(current, lastSegment);
+        if (_sourceProperty == null && dependencySource != null)
+            _sourceDependencyProperty = DependencyProperty.FromName(dependencySource.GetType(), lastSegment);
     }
 
     [UnconditionalSuppressMessage("Trimming", "IL2026:RequiresUnreferencedCode",
@@ -1755,17 +1772,23 @@ public sealed class BindingExpression : BindingExpressionBase
         if (root == null)
             return _binding.FallbackValue;
 
-        if (_binding.Path == null || _binding.Path.CachedParsedSegments.Length == 0)
+        var path = _binding.Path;
+        if (path == null || path.CachedParsedSegments.Length == 0)
             return root;
 
         // Navigate the path
         object? current = root;
-        foreach (var segment in _binding.Path.CachedParsedSegments)
+        foreach (var segment in path.CachedParsedSegments)
         {
             if (current == null)
                 return _binding.FallbackValue;
 
-            if (!_binding.Path.TryReadBindingSegment(current, segment, out var next))
+            // Reuse the final member's metadata while its owner and path
+            // match. Other nodes and reparented or replaced sources resolve normally.
+            var resolvedProperty = ReferenceEquals(current, _effectiveSource) && _sourceProperty?.Name == segment
+                ? _sourceProperty
+                : null;
+            if (!path.TryReadBindingSegment(current, segment, out var next, resolvedProperty))
                 return _binding.FallbackValue;
 
             current = next;
@@ -1857,8 +1880,7 @@ public sealed class BindingExpression : BindingExpressionBase
         // late/replaced row items resolve, without observing the source or its path.
         if (GetEffectiveMode() == BindingMode.OneTime)
         {
-            if (GetDataContextElement() is { } contextElement)
-                SubscribeToDataContextChanges(contextElement);
+            UpdateDataContextSubscription(GetDataContextElement());
             return;
         }
 
@@ -1880,47 +1902,30 @@ public sealed class BindingExpression : BindingExpressionBase
             PropertyChangedEventManager.AddHandler(_sourceNotify, _sourcePcHandler, "");
         }
 
-        // Also subscribe to DependencyObject PropertyChangedInternal for DependencyProperty changes
-        UnsubscribeFromDependencySource();
+        _dependencySourceSubscription?.Detach();
         if (ResolvedSource is DependencyObject depObj)
         {
-            _sourceDependencyObject = depObj;
-            // A long-lived DP source must not root a discarded template through
-            // its binding expression and target. Match the weak INPC contract.
-            var weakExpression = new WeakReference<BindingExpression>(this);
-            Action<DependencyProperty, object?, object?>? handler = null;
-            handler = (property, oldValue, newValue) =>
+            // A whole-object binding follows source replacement through the
+            // context/provider subscription. Its dependency-property callback
+            // has no path member to observe.
+            bool watchTemplateRadius = Styling.CssBorderRadiusProperties.IsTemplateRadiusBinding(
+                _binding.TemplateSourceProperty, TargetProperty);
+            if (watchTemplateRadius || _binding.Path is { CachedParsedSegments.Length: > 0 })
             {
-                if (weakExpression.TryGetTarget(out var expression)) expression.OnSourceDependencyPropertyChanged(property, oldValue, newValue);
-                else depObj.PropertyChangedInternal -= handler;
-            };
-            _sourceDependencyHandler = handler;
-            depObj.PropertyChangedInternal += handler;
-            if (Styling.CssBorderRadiusProperties.IsTemplateRadiusBinding(_binding.TemplateSourceProperty, TargetProperty))
-            {
-                Action? radiusHandler = null;
-                radiusHandler = () =>
-                {
-                    if (weakExpression.TryGetTarget(out var expression)) expression.TransferTemplateCssRadius();
-                    else depObj.CssCornerRadiusPresentationChanged -= radiusHandler;
-                };
-                _sourceRadiusHandler = radiusHandler;
-                depObj.CssCornerRadiusPresentationChanged += radiusHandler;
+                (_dependencySourceSubscription ??= new WeakDependencySourceSubscription(this)).Attach(depObj, watchTemplateRadius,
+                    followsDataContext: _binding.Source is null && string.IsNullOrEmpty(_binding.ElementName) && _binding.RelativeSource is null);
             }
         }
 
         // Also subscribe to DataContext changes. Non-visual dependency objects can
         // receive a framework mentor from their owning control.
-        var dataContextElement = GetDataContextElement();
-        if (dataContextElement != null)
-        {
-            SubscribeToDataContextChanges(dataContextElement);
-        }
+        UpdateDataContextSubscription(GetDataContextElement());
 
         // Subscribe to LostFocus for UpdateSourceTrigger.LostFocus
-        if (_binding.UpdateSourceTrigger == UpdateSourceTrigger.LostFocus && Target is UIElement targetElement)
+        if (!_listensForLostFocus && _binding.UpdateSourceTrigger == UpdateSourceTrigger.LostFocus && Target is UIElement targetElement)
         {
-            LostFocusEventManager.AddHandler(targetElement, OnTargetLostFocus);
+            LostFocusEventManager.AddListener(targetElement, this);
+            _listensForLostFocus = true;
         }
 
         // Subscribe to INotifyDataErrorInfo if enabled
@@ -1941,7 +1946,7 @@ public sealed class BindingExpression : BindingExpressionBase
         SubscribeToConverter();
     }
 
-    private void UnsubscribeFromSource()
+    private void UnsubscribeFromSource(bool keepDataContextSubscription = false)
     {
         if (_dataSourceProvider != null)
         {
@@ -1955,17 +1960,15 @@ public sealed class BindingExpression : BindingExpressionBase
             _sourceNotify = null;
         }
 
-        UnsubscribeFromDependencySource();
+        _dependencySourceSubscription?.Detach();
 
-        if (_dataContextElement?.TryGetTarget(out var dataContextElement) == true)
-        {
-            dataContextElement.DataContextChanged -= OnDataContextChanged;
-        }
-        _dataContextElement = null;
+        if (!keepDataContextSubscription)
+            UpdateDataContextSubscription(null);
 
-        if (Target is UIElement targetElementUnsub)
+        if (_listensForLostFocus)
         {
-            LostFocusEventManager.RemoveHandler(targetElementUnsub, OnTargetLostFocus);
+            _listensForLostFocus = false;
+            LostFocusEventManager.RemoveListener(Target, this);
         }
 
         if (_notifyDataErrorInfo != null)
@@ -1978,17 +1981,19 @@ public sealed class BindingExpression : BindingExpressionBase
         UnsubscribeFromConverter();
     }
 
-    private void SubscribeToDataContextChanges(FrameworkElement element)
+    private void UpdateDataContextSubscription(FrameworkElement? element)
     {
-        if (_dataContextElement?.TryGetTarget(out var previousElement) == true &&
-            !ReferenceEquals(previousElement, element))
+        if (_dataContextElement?.TryGetTarget(out var previousElement) == true)
         {
+            if (ReferenceEquals(previousElement, element))
+                return;
+
             previousElement.DataContextChanged -= OnDataContextChanged;
         }
 
-        _dataContextElement = new WeakReference<FrameworkElement>(element);
-        element.DataContextChanged -= OnDataContextChanged;
-        element.DataContextChanged += OnDataContextChanged;
+        _dataContextElement = element == null ? null : new WeakReference<FrameworkElement>(element);
+        if (element != null)
+            element.DataContextChanged += OnDataContextChanged;
     }
 
     private void SubscribeToConverter()
@@ -2084,14 +2089,60 @@ public sealed class BindingExpression : BindingExpressionBase
         UpdateTarget();
     }
 
-    private void UnsubscribeFromDependencySource()
+    // The same expression follows many data items as its container is recycled.
+    // Reuse its callbacks while keeping the source's reference to the binding weak.
+    private sealed class WeakDependencySourceSubscription
     {
-        if (_sourceDependencyObject != null)
+        private readonly WeakReference<BindingExpression> _expression;
+        private readonly Action<DependencyProperty, object?, object?> _propertyChanged;
+        private Action? _radiusChanged;
+        private DependencyObject? _source;
+
+        public DependencyObject? Source => _source;
+
+        public WeakDependencySourceSubscription(BindingExpression expression)
         {
-            if (_sourceDependencyHandler != null) _sourceDependencyObject.PropertyChangedInternal -= _sourceDependencyHandler;
-            if (_sourceRadiusHandler != null) _sourceDependencyObject.CssCornerRadiusPresentationChanged -= _sourceRadiusHandler;
+            _expression = new(expression);
+            _propertyChanged = OnPropertyChanged;
         }
-        _sourceDependencyObject = null; _sourceDependencyHandler = null; _sourceRadiusHandler = null;
+
+        public void Attach(DependencyObject source, bool watchRadius, bool followsDataContext)
+        {
+            _source = source;
+            if (followsDataContext)
+                source.AddBindingPropertyChangedHandler(_propertyChanged);
+            else
+                source.PropertyChangedInternal += _propertyChanged;
+            if (watchRadius)
+                source.CssCornerRadiusPresentationChanged += _radiusChanged ??= OnRadiusChanged;
+        }
+
+        public void Detach()
+        {
+            if (_source is not { } source) return;
+            _source = null;
+            source.PropertyChangedInternal -= _propertyChanged;
+            if (_radiusChanged != null)
+                source.CssCornerRadiusPresentationChanged -= _radiusChanged;
+        }
+
+        private void OnPropertyChanged(DependencyProperty property, object? oldValue, object? newValue)
+        {
+            if (_source == null) return;
+            if (_expression.TryGetTarget(out var expression))
+                expression.OnSourceDependencyPropertyChanged(property);
+            else
+                Detach();
+        }
+
+        private void OnRadiusChanged()
+        {
+            if (_source == null) return;
+            if (_expression.TryGetTarget(out var expression))
+                expression.TransferTemplateCssRadius();
+            else
+                Detach();
+        }
     }
 
     private void UnsubscribeFromIntermediates()
@@ -2104,7 +2155,7 @@ public sealed class BindingExpression : BindingExpressionBase
         }
         if (_intermediateSubscriptions != null)
         {
-            foreach (var (notify, _) in _intermediateSubscriptions)
+            foreach (var (notify, _, _) in _intermediateSubscriptions)
             {
                 PropertyChangedEventManager.RemoveHandler(notify, _intermediatePcHandler, "");
             }
@@ -2128,9 +2179,12 @@ public sealed class BindingExpression : BindingExpressionBase
         var segments = _binding.Path.CachedParsedSegments;
         if (segments.Length == 0) return;
 
-        _intermediateSubscriptions = new();
-        _indexedCollectionSubscriptions = new();
-        _intermediateDependencySubscriptions = new();
+        // The root subscription already observes a direct property. XPath and
+        // indexers can introduce additional objects even with one segment.
+        if (segments.Length == 1 && string.IsNullOrEmpty(_binding.XPath) &&
+            (ResolvedSource is not DependencyObject || ReferenceEquals(ResolvedSource, _dependencySourceSubscription?.Source)) &&
+            !PropertyPath.TryGetIndexedSegment(segments[0], out _, out _))
+            return;
 
         object? current = ResolvedSource == null ? null : EvaluateXPath(ResolvedSource);
         // Subscribe to intermediate objects (segments[0] through segments[Length-2]).
@@ -2140,12 +2194,12 @@ public sealed class BindingExpression : BindingExpressionBase
         for (int i = 0; i < segments.Length; i++)
         {
             if (current == null) break;
-            if (current is DependencyObject dependencySource && !ReferenceEquals(current, _sourceDependencyObject))
+            if (current is DependencyObject dependencySource && !ReferenceEquals(current, _dependencySourceSubscription?.Source))
             {
                 var property = _binding.Path.TryGetAttachedDependencyProperty(PropertyPath.BindingPropertyName(segments[i])) ??
                     DependencyProperty.FromName(current.GetType(), PropertyPath.BindingPropertyName(segments[i]));
-                if (property != null && !_intermediateDependencySubscriptions.Any(entry =>
-                    ReferenceEquals(entry.Source, dependencySource) && entry.Property == property))
+                if (property != null && _intermediateDependencySubscriptions?.Any(entry =>
+                    ReferenceEquals(entry.Source, dependencySource) && entry.Property == property) != true)
                 {
                     var weakExpression = new WeakReference<BindingExpression>(this);
                     Action<DependencyProperty, object?, object?>? handler = null;
@@ -2157,8 +2211,8 @@ public sealed class BindingExpression : BindingExpressionBase
                         }
                         else dependencySource.PropertyChangedInternal -= handler;
                     };
-                    dependencySource.PropertyChangedInternal += handler;
-                    _intermediateDependencySubscriptions.Add((dependencySource, property, handler));
+                    dependencySource.AddBindingPropertyChangedHandler(handler);
+                    (_intermediateDependencySubscriptions ??= new()).Add((dependencySource, property, handler));
                 }
             }
             if (PropertyPath.TryGetIndexedSegment(segments[i], out var propertyName, out _))
@@ -2169,12 +2223,12 @@ public sealed class BindingExpression : BindingExpressionBase
                 if (collection is INotifyCollectionChanged changed)
                 {
                     CollectionChangedEventManager.AddHandler(changed, _indexedCollectionChangedHandler);
-                    _indexedCollectionSubscriptions.Add(changed);
+                    (_indexedCollectionSubscriptions ??= new()).Add(changed);
                 }
                 else if (collection is INotifyPropertyChanged indexedNotify && !ReferenceEquals(indexedNotify, _sourceNotify))
                 {
                     PropertyChangedEventManager.AddHandler(indexedNotify, _intermediatePcHandler, "");
-                    _intermediateSubscriptions.Add((indexedNotify, "Item[]"));
+                    (_intermediateSubscriptions ??= new()).Add((indexedNotify, "Item[]", false));
                 }
             }
             if (i == segments.Length - 1 || !_binding.Path.TryReadBindingSegment(current, segments[i], out var intermediateObj))
@@ -2188,7 +2242,10 @@ public sealed class BindingExpression : BindingExpressionBase
                 // Subscribe to this intermediate object for property changes
                 // (e.g., for path A.B.C, subscribe to A's value for "B" changes)
                 PropertyChangedEventManager.AddHandler(inpc, _intermediatePcHandler, "");
-                _intermediateSubscriptions.Add((inpc, PropertyPath.BindingPropertyName(segments[i + 1])));
+                var nextSegment = segments[i + 1];
+                bool isFinalProperty = i + 1 == segments.Length - 1 &&
+                    !PropertyPath.TryGetIndexedSegment(nextSegment, out _, out _);
+                (_intermediateSubscriptions ??= new()).Add((inpc, PropertyPath.BindingPropertyName(nextSegment), isFinalProperty));
             }
             current = intermediateObj;
         }
@@ -2212,7 +2269,7 @@ public sealed class BindingExpression : BindingExpressionBase
         // Find which intermediate this sender corresponds to
         if (_intermediateSubscriptions != null)
         {
-            foreach (var (notify, propertyName) in _intermediateSubscriptions)
+            foreach (var (notify, propertyName, isFinalProperty) in _intermediateSubscriptions)
             {
                 if (ReferenceEquals(notify, sender))
                 {
@@ -2220,9 +2277,12 @@ public sealed class BindingExpression : BindingExpressionBase
                     // or if PropertyName is null/empty (meaning all properties changed)
                     if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == propertyName)
                     {
-                        // Re-resolve the entire property chain since an intermediate changed
                         ResolveSourceProperty();
-                        SubscribeToIntermediates();
+                        // A named change to the final property keeps the path's owners in place.
+                        // Indexers and broad notifications can change which objects to observe.
+                        if (!isFinalProperty || string.IsNullOrEmpty(e.PropertyName) ||
+                            !ReferenceEquals(_effectiveSource, notify))
+                            SubscribeToIntermediates();
                         UpdateTarget();
                     }
                     return;
@@ -2280,7 +2340,7 @@ public sealed class BindingExpression : BindingExpressionBase
 
     [UnconditionalSuppressMessage("Trimming", "IL2026:RequiresUnreferencedCode",
         Justification = "Owner-qualified paths use the same registered XAML type resolver as PropertyPath reads; explicit DependencyProperty parameters require no reflection.")]
-    private void OnSourceDependencyPropertyChanged(DependencyProperty dp, object? oldValue, object? newValue)
+    private void OnSourceDependencyPropertyChanged(DependencyProperty dp)
     {
         if (_isUpdating) return;
         if (_binding.Path == null)
@@ -2318,12 +2378,26 @@ public sealed class BindingExpression : BindingExpressionBase
             UpdateSource();
     }
 
-    private void OnTargetLostFocus(object? sender, RoutedEventArgs e) => UpdateSource();
-
     private void OnDataContextChanged(object? sender, DependencyPropertyChangedEventArgs e)
     {
-        // Re-resolve the data source when DataContext changes
-        UnsubscribeFromSource();
+        // An earlier handler can clear this binding during the same event.
+        if (_dataContextElement?.TryGetTarget(out var element) != true || !ReferenceEquals(element, sender))
+            return;
+
+        // Descendant propagation reactivates bindings before raising this event.
+        // A binding already attached to the new context has transferred its value.
+        if (IsActive && Status == BindingStatus.Active && _dataSourceProvider is null &&
+            e.NewValue is { } context &&
+            ReferenceEquals(ResolvedSource, context) &&
+            _binding.Source is null && _binding.RelativeSource is null &&
+            string.IsNullOrEmpty(_binding.ElementName) && !_binding.IsAsync &&
+            string.IsNullOrEmpty(_binding.PendingConverterKey) && ReferenceEquals(GetDataContext(), context))
+        {
+            return;
+        }
+
+        // The target or its mentor still owns the context listener as the source changes.
+        UnsubscribeFromSource(keepDataContextSubscription: true);
         ResolveDataSource();
 
         // 关键：首次 Activate 时若 visual tree 还没建立，ResolvedSource = null →
@@ -2332,8 +2406,6 @@ public sealed class BindingExpression : BindingExpressionBase
         // 当 DataContext 终于就绪触发本回调时，必须把 IsActive 升回 true，否则
         // 下方 UpdateTarget() 会因 if (!IsActive) 直接 return —— 表现为
         // "Source PropertyChanged 永远到不了 Converter / Target 永远停留在初值"。
-        // 同时把 Subscribe 重新挂上（DataContextChanged 路径上 SubscribeToSource 也会再 subscribe
-        // DataContextChanged，UnsubscribeFromSource 已先解除避免重复）。
         if (ResolvedSource != null || _binding.Source != null)
         {
             IsActive = true;

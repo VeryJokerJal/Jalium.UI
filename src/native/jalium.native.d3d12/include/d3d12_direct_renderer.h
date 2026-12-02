@@ -11,12 +11,14 @@
 #include <stack>
 #include <memory>
 #include <atomic>
+#include <unordered_map>
 
 namespace jalium {
 
 class D3D12VelloRenderer;  // forward declaration
 class D3D12RetainedLayer;  // forward declaration (retained GPU layer fast path)
 class PathClip;
+struct D3D12PipelineCompilation;
 
 // ============================================================================
 // 3x2 affine transform (column-major)
@@ -229,7 +231,7 @@ struct RoundedClipState {
 
 class D3D12DirectRenderer {
 public:
-    explicit D3D12DirectRenderer(D3D12Backend* backend);
+    explicit D3D12DirectRenderer(D3D12Backend* backend, HWND window = nullptr);
     ~D3D12DirectRenderer();
 
     bool Initialize(IDXGISwapChain3* swapChain, UINT frameCount);
@@ -780,7 +782,8 @@ private:
     bool CreatePSOs();
     bool CreateRootSignature();
     bool CreateFrameResources();
-    bool CreateBlurResources();
+    bool CreateBlurRootSignature();
+    HRESULT CreateBlurResources();
     bool EnsureBlurResources();
     bool CreateStencilPathResources();
     bool EnsureStencilPathResources();
@@ -802,7 +805,8 @@ private:
     bool EnsureSnapshotTexture();
     bool EnsureBlurTemps(UINT requiredWidth, UINT requiredHeight);
     bool EnsureOffscreenTargets(UINT requiredWidth, UINT requiredHeight);
-    ID3D12PipelineState* GetOrCreateCustomShaderPSO(const uint8_t* shaderBytecode, uint32_t shaderBytecodeSize);
+    ID3D12PipelineState* GetOrCreateCustomShaderPSO(
+        const uint8_t* shaderBytecode, uint32_t shaderBytecodeSize, bool prepareBackdrop = false);
     void RetirePendingPipelineStates(uint64_t submissionFenceValue);
     void ReclaimRetiredPipelineStates(uint64_t completedFenceValue);
     void UploadInstances();
@@ -810,12 +814,14 @@ private:
 
     D3D12Backend* backend_ = nullptr;
     ID3D12Device* device_ = nullptr;
+    HWND window_ = nullptr;
     IDXGISwapChain3* swapChain_ = nullptr;
 
     // Per-frame resources (double-buffered)
     static constexpr UINT kMaxFrames = 3;
     struct FrameResources {
         ComPtr<ID3D12CommandAllocator> commandAllocator;
+        ComPtr<ID3D12Resource> glyphUploadBuffer;    // first glyph upload, protected by this slot's fence
         ComPtr<ID3D12Resource> instanceUploadBuffer;  // upload heap, persistently mapped — lazy-allocated, grow ×2
         void* instanceMappedPtr = nullptr;
         size_t instanceCapacity = 0;                  // current size in bytes of instanceUploadBuffer (0 = not yet allocated)
@@ -1228,6 +1234,8 @@ private:
         ComPtr<ID3D12PipelineState> pso;
     };
     std::vector<CustomShaderCacheEntry> customShaderCache_;
+    std::shared_ptr<D3D12PipelineCompilation> backdropCompilation_;
+    bool backdropPipelineFailed_ = false;
 
     struct RetiredPipelineState {
         ComPtr<ID3D12PipelineState> pso;
@@ -1454,7 +1462,7 @@ private:
     // --- Gaussian blur compute resources ---
     ComPtr<ID3D12RootSignature> blurRootSignature_;
     ComPtr<ID3D12PipelineState> blurPSO_;
-    ComPtr<ID3DBlob> blurCS_;
+    std::shared_ptr<D3D12PipelineCompilation> blurCompilation_;
 
     // Non-shader-visible descriptor heap for blur UAV/SRV (CPU staging for CopyDescriptors)
     ComPtr<ID3D12DescriptorHeap> blurCpuHeap_;
@@ -1518,19 +1526,21 @@ private:
     // route is unavailable so the caller can fall back to the in-PS box blur.
     bool BlurSnapshotRegion(const JaliumBackdropMaterialDesc& material,
                             BackdropBlurRegion& outRegion);
+    bool BlurSnapshotRegion(float left, float top, float right, float bottom,
+                            float radius, float sigma, uint32_t downsample,
+                            BackdropBlurRegion& outRegion);
 
     // --- Liquid glass resources ---
     ComPtr<ID3D12RootSignature> lgRootSignature_;
     ComPtr<ID3D12PipelineState> lgPSO_;
-    ComPtr<ID3DBlob> lgVS_;
-    ComPtr<ID3DBlob> lgPS_;
-    ComPtr<ID3D12Resource> lgConstantsBuffer_;
-    void* lgConstantsMapped_ = nullptr;
+    std::shared_ptr<D3D12PipelineCompilation> glassCompilation_;
     bool lgResourcesReady_ = false;
+    bool lgResourcesInitAttempted_ = false;
 
-    bool CreateLiquidGlassResources();
+    bool CreateLiquidGlassRootSignature();
+    bool EnsureLiquidGlassResources();
 
-    // Liquid glass constants layout (must match cbuffer in shader: 192 bytes = 12 float4)
+    // Liquid glass constants layout matches the shader's 13 registers.
     struct LiquidGlassConstants {
         // Register 0: glass rect
         float glassX, glassY, glassW, glassH;
@@ -1542,8 +1552,8 @@ private:
         float tintOpacity, highlightOpacity, lightPosX, lightPosY;
         // Register 4: shadow
         float shadowOffset, shadowRadius, shadowOpacity, blurTexW;
-        // Register 5: screen size + shape
-        float scrW, scrH, shapeType, shapeN;
+        // Register 5: blur origin in DIPs + shape
+        float blurOriginX, blurOriginY, shapeType, shapeN;
         // Register 6: fusion
         float neighborCount, fusionRadius, blurTexH, _pad2;
         // Registers 7-10: neighbor rects
@@ -1553,12 +1563,10 @@ private:
         float n3x, n3y, n3w, n3h;
         // Register 11: neighbor corner radii
         float n0r, n1r, n2r, n3r;
+        // Register 12: last valid texel center in normalized texture coordinates
+        float blurMaxU, blurMaxV, _pad3, _pad4;
     };
-    static_assert(sizeof(LiquidGlassConstants) == 192, "LiquidGlassConstants must be 192 bytes");
-
-    // Blur the full snapshot for liquid glass refraction.
-    // Result is in blurTempA_ (PIXEL_SHADER_RESOURCE state).
-    bool BlurSnapshotForGlass(float blurRadius);
+    static_assert(sizeof(LiquidGlassConstants) == 208, "LiquidGlassConstants must be 208 bytes");
 
     // Geometry constants for liquid glass VS (16 bytes)
     struct LiquidGlassGeom {

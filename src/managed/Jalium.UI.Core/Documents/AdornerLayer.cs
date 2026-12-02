@@ -166,11 +166,25 @@ public sealed class AdornerLayer : FrameworkElement
 
     internal void InvalidateAdornerPositions(UIElement ancestor)
     {
-        if (_adorners.Any(info => IsAncestorOrSelf(ancestor, info.Adorner.AdornedElement)))
+        foreach (var info in _adorners)
         {
+            if (!IsAncestorOrSelf(ancestor, info.Adorner.AdornedElement))
+                continue;
+
             InvalidateArrange();
             InvalidateVisual();
+            return;
         }
+    }
+
+    internal void ArrangeForHost(Rect bounds)
+    {
+        // Adorned descendants can move even when the layer's own slot stays
+        // fixed. An empty layer needs layout only when its slot or state changes.
+        if (_adorners.Count > 0)
+            InvalidateArrange();
+
+        Arrange(bounds);
     }
 
     /// <summary>

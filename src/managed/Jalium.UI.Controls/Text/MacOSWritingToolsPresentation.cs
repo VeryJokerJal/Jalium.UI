@@ -135,12 +135,18 @@ internal static partial class MacOSWritingToolsPresentation
         Invalidate(owner);
     }
 
-    internal static void ApplyGlyphRanges(UIElement owner, FormattedText text, int documentOffset, int? layoutLength = null)
+    internal static void ApplyGlyphRanges(UIElement owner, FormattedText text, int documentOffset, int? layoutLength = null) =>
+        ApplyGlyphRanges(owner, text, documentOffset, layoutLength, preserveInput: false);
+
+    internal static FormattedText WithGlyphRanges(UIElement owner, FormattedText text, int documentOffset) =>
+        ApplyGlyphRanges(owner, text, documentOffset, null, preserveInput: true);
+
+    private static FormattedText ApplyGlyphRanges(UIElement owner, FormattedText text, int documentOffset, int? layoutLength, bool preserveInput)
     {
-        if (!UsesShapedGlyphRanges) return;
+        if (!UsesShapedGlyphRanges) return text;
         bool preview = _previewDepth != 0 && ReferenceEquals(owner, _previewOwner);
         State? state = null;
-        if (!preview && (_previewDepth != 0 || !States.TryGetValue(owner, out state) || !state.Current())) return;
+        if (!preview && (_previewDepth != 0 || !States.TryGetValue(owner, out state) || !state.Current())) return text;
         int length = layoutLength ?? text.Text.Length;
         List<(uint Start, uint End)> intervals = new();
         void Add(int start, int count)
@@ -151,14 +157,12 @@ internal static partial class MacOSWritingToolsPresentation
         if (preview)
         {
             Add(_previewStart, _previewLength);
-            text.GlyphVisibility = 1;
         }
         else
         {
             foreach (var animation in PresentedAnimations(state!).ToArray())
                 if (animation.Kind != 8 || EnsureInactive(owner, state, animation)) Add(animation.Start, animation.Length);
-            if (intervals.Count == 0 || !state.Current()) return;
-            text.GlyphVisibility = 2;
+            if (intervals.Count == 0 || !state.Current()) return text;
         }
         intervals.Sort((left, right) => left.Start.CompareTo(right.Start));
         List<uint> ranges = new();
@@ -168,7 +172,10 @@ internal static partial class MacOSWritingToolsPresentation
                 ranges[^1] = Math.Max(ranges[^2] + ranges[^1], interval.End) - ranges[^2];
             else { ranges.Add(interval.Start); ranges.Add(interval.End - interval.Start); }
         }
+        if (preserveInput) text = text.CreateRenderSnapshot(text.Foreground);
+        text.GlyphVisibility = preview ? 1 : 2;
         text.GlyphRanges = ranges.ToArray();
+        return text;
     }
 
     // CSS leaves retain source indices through whitespace collapse, text

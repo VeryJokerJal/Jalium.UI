@@ -40,10 +40,11 @@ public enum TextTrimmingMode
 /// </summary>
 public sealed class NativeTextFormat : IDisposable
 {
-    private readonly object _lifetimeGate = new();
+    private const int DisposedFlag = int.MinValue;
+
     private nint _handle;
-    private int _disposed; // 0 = live, 1 = logically disposed; writes are serialized by _lifetimeGate
-    private int _activeNativeUses;
+    // The sign bit blocks new users. The remaining bits count in-flight operations.
+    private int _nativeUseState;
     private RenderContext.BackendResourceLease? _contextLease;
     private TextTrimmingMode? _currentTrimming;
     internal bool NoWrap { get; private set; }
@@ -338,7 +339,7 @@ public sealed class NativeTextFormat : IDisposable
     /// </summary>
     public bool IsValid =>
         Volatile.Read(ref _handle) != nint.Zero &&
-        Volatile.Read(ref _disposed) == 0;
+        Volatile.Read(ref _nativeUseState) >= 0;
 
     /// <summary>
     /// Gets the font family name.
@@ -705,25 +706,14 @@ public sealed class NativeTextFormat : IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
-        nint handle = nint.Zero;
-        RenderContext.BackendResourceLease? contextLease = null;
-        lock (_lifetimeGate)
-        {
-            if (Volatile.Read(ref _disposed) != 0)
-            {
-                return;
-            }
-
-            Volatile.Write(ref _disposed, 1);
-            if (_activeNativeUses == 0)
-            {
-                DetachNativeResourcesLocked(out handle, out contextLease);
-            }
-        }
+        int previous = Interlocked.Or(ref _nativeUseState, DisposedFlag);
+        if (previous < 0)
+            return;
 
         try
         {
-            ReleaseNativeResources(handle, contextLease, suppressExceptions: false);
+            if (previous == 0)
+                ReleaseNativeResources(suppressExceptions: false);
         }
         finally
         {
@@ -733,31 +723,8 @@ public sealed class NativeTextFormat : IDisposable
 
     ~NativeTextFormat()
     {
-        // Field initialization may fail before a native format is created. Such
-        // an object is still finalizable, but has neither a gate nor resources.
-        var lifetimeGate = _lifetimeGate;
-        if (lifetimeGate == null)
-        {
-            return;
-        }
-
-        nint handle = nint.Zero;
-        RenderContext.BackendResourceLease? contextLease = null;
-        lock (lifetimeGate)
-        {
-            if (Volatile.Read(ref _disposed) != 0)
-            {
-                return;
-            }
-
-            Volatile.Write(ref _disposed, 1);
-            if (_activeNativeUses == 0)
-            {
-                DetachNativeResourcesLocked(out handle, out contextLease);
-            }
-        }
-
-        ReleaseNativeResources(handle, contextLease, suppressExceptions: true);
+        if (Interlocked.Or(ref _nativeUseState, DisposedFlag) == 0)
+            ReleaseNativeResources(suppressExceptions: true);
     }
 
     private NativeUse AcquireNativeUse()
@@ -785,7 +752,7 @@ public sealed class NativeTextFormat : IDisposable
     }
 
     // Paragraph construction retains several formats at once. A heap lease can
-    // be tracked in its finally list while sharing the same lifetime gate as
+    // be tracked in its finally list while sharing the same lifetime as
     // the stack-only leases used by individual measurement/drawing calls.
     internal NativeLease? RetainForParagraph() => TryPinNativeHandle(out var handle) ? new(this, handle) : null;
 
@@ -798,57 +765,39 @@ public sealed class NativeTextFormat : IDisposable
 
     private bool TryPinNativeHandle(out nint handle)
     {
-        lock (_lifetimeGate)
+        int state = Volatile.Read(ref _nativeUseState);
+        while (state >= 0)
         {
-            if (Volatile.Read(ref _disposed) != 0 || _handle == nint.Zero)
+            nint currentHandle = Volatile.Read(ref _handle);
+            if (currentHandle == nint.Zero)
+                break;
+
+            // Once this increment succeeds, disposal must wait for our release.
+            int observed = Interlocked.CompareExchange(ref _nativeUseState, state + 1, state);
+            if (observed == state)
             {
-                handle = nint.Zero;
-                return false;
+                handle = currentHandle;
+                return true;
             }
 
-            _activeNativeUses++;
-            handle = _handle;
-            return true;
+            state = observed;
         }
+
+        handle = nint.Zero;
+        return false;
     }
 
     private void ReleaseNativeUse()
     {
-        nint handle = nint.Zero;
-        RenderContext.BackendResourceLease? contextLease = null;
-        lock (_lifetimeGate)
-        {
-            if (_activeNativeUses <= 0)
-            {
-                return;
-            }
-
-            _activeNativeUses--;
-            if (_activeNativeUses == 0 && Volatile.Read(ref _disposed) != 0)
-            {
-                DetachNativeResourcesLocked(out handle, out contextLease);
-            }
-        }
-
-        // Dispose may have logically retired the format while this call was in
-        // flight. The last caller performs the deferred native destroy, but must
-        // not turn a successful native operation into a cleanup exception.
-        ReleaseNativeResources(handle, contextLease, suppressExceptions: true);
+        // The last in-flight caller takes over cleanup when Dispose has retired the format.
+        if (Interlocked.Decrement(ref _nativeUseState) == DisposedFlag)
+            ReleaseNativeResources(suppressExceptions: true);
     }
 
-    private void DetachNativeResourcesLocked(
-        out nint handle,
-        out RenderContext.BackendResourceLease? contextLease)
+    private void ReleaseNativeResources(bool suppressExceptions)
     {
-        handle = Interlocked.Exchange(ref _handle, nint.Zero);
-        contextLease = Interlocked.Exchange(ref _contextLease, null);
-    }
-
-    private static void ReleaseNativeResources(
-        nint handle,
-        RenderContext.BackendResourceLease? contextLease,
-        bool suppressExceptions)
-    {
+        nint handle = Interlocked.Exchange(ref _handle, nint.Zero);
+        var contextLease = Interlocked.Exchange(ref _contextLease, null);
         if (suppressExceptions)
         {
             try

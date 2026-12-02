@@ -39,6 +39,8 @@ public partial class Window
     private int _inputDetachPostDepth;
     private volatile bool _inputDetachFrameFallbackPending;
 
+    internal bool HasInputStateInSubtree(UIElement subtree) => _inputDispatcher.HasInputStateInSubtree(subtree);
+
     void IInputTreeLifetimeHost.OnInputSubtreeDetached(UIElement subtree)
     {
         if (_isClosing || _managedTeardownStarted) return;
@@ -48,7 +50,7 @@ public partial class Window
             _hitMemoElement = null;
             _hitMemoLayoutGeneration = -1;
         }
-        if (!_inputDispatcher.HasInputStateInSubtree(subtree)) return;
+        if (!HasInputStateInSubtree(subtree)) return;
 
         InputDetachAttempt attempt;
         lock (_inputDetachLifetimeGate)
@@ -185,16 +187,27 @@ public partial class Window
     {
         if (!_inputDetachFrameFallbackPending) return;
         HashSet<UIElement>? roots;
+        bool retry;
         lock (_inputDetachLifetimeGate)
         {
             if (!_inputDetachFrameFallbackPending || _isClosing || _managedTeardownStarted ||
-                _inputDetachAttempt != null || _inputDetachPostDepth != 0) return;
-            _inputDetachFrameFallbackPending = false;
-            roots = _pendingInputDetachRoots;
-            _pendingInputDetachRoots = null;
-            unchecked { _inputDetachGeneration++; }
+                _inputDetachAttempt != null) return;
+
+            retry = _inputDetachPostDepth != 0;
+            roots = null;
+            if (!retry)
+            {
+                _inputDetachFrameFallbackPending = false;
+                roots = _pendingInputDetachRoots;
+                _pendingInputDetachRoots = null;
+                unchecked { _inputDetachGeneration++; }
+            }
         }
-        ProcessDetachedInputRoots(roots);
+
+        if (retry)
+            Media.CompositionTarget.RequestFrame();
+        else
+            ProcessDetachedInputRoots(roots);
     }
 
     private void ProcessDetachedInputRoots(HashSet<UIElement>? roots)

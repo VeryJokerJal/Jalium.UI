@@ -38,7 +38,7 @@ public sealed class DevToolsReplTemplateTests
         editor.Text = "中文😀"; Assert.Equal("中文😀", view.InputText); Assert.Equal("中文😀", source.InputText);
         source.InputText = "next"; Assert.Equal("next", editor.Text);
         Assert.Equal("project>", Part<TextBlock>(view, "PART_Prompt").Text); Assert.Equal("Selected control", Part<TextBlock>(view, "PART_Context").Text);
-        Assert.Contains("Menlo", view.FontFamily.Source);
+        Assert.Contains(OperatingSystem.IsMacOS() ? "Menlo" : "Cascadia Code", view.FontFamily.Source);
         var family = new FontFamily("monospace"); view.FontFamily = family;
         Assert.Same(family, editor.FontFamily); Assert.Same(family, Part<Terminal>(view, "PART_Terminal").FontFamily);
         view.IsReadOnly = true; Assert.True(editor.IsReadOnly); Assert.False(view.CanSubmit);

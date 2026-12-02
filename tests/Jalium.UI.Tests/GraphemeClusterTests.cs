@@ -23,6 +23,7 @@ public class GraphemeClusterTests
         { "arrow + VS16",                    EmojiTestStrings.ArrowVs16 },
         { "head shaking (Emoji 15.1 ZWJ)",   EmojiTestStrings.HeadShaking },
         { "base letter + combining mark",    EmojiTestStrings.ECombiningAcute },
+        { "CRLF",                           "\r\n" },
     };
 
     [Theory]

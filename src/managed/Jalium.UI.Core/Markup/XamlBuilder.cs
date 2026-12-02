@@ -343,6 +343,9 @@ public static class XamlBuilder
     /// <summary>Registered by Jalium.UI.Xaml: apply an SG-pre-split <c>{Binding ...}</c> to an attached dependency property.</summary>
     public static Action<object, string, string, string?, string[], string[], XamlBuildContext, string>? SetCompiledAttachedBindingImpl { get; set; }
 
+    /// <summary>Registered by Jalium.UI.Xaml to apply a compiled binding to a known dependency property.</summary>
+    public static Action<object, DependencyProperty, string?, string[], string[], XamlBuildContext>? SetCompiledDependencyPropertyBindingImpl { get; set; }
+
     /// <summary>
     /// Bind <paramref name="propertyName"/> on <paramref name="target"/> to a Razor value-expression
     /// (<c>@(expr)</c>, <c>@identifier</c>, <c>$.path</c>, <c>#.path</c>, or interpolated mix).
@@ -424,6 +427,12 @@ public static class XamlBuilder
                 values,
                 ctx,
                 elementNamespaceUri);
+
+    /// <summary>Apply a compiled binding when the generated code can reference the dependency property directly.</summary>
+    public static void SetCompiledDependencyPropertyBinding(
+        object target, DependencyProperty property, string? positionalPath, string[] names, string[] values, XamlBuildContext ctx)
+        => Required(SetCompiledDependencyPropertyBindingImpl, nameof(SetCompiledDependencyPropertyBindingImpl))(
+            target, property, positionalPath, names, values, ctx);
 
     // Strongly-typed attached fast paths.
     /// <summary>Strongly-typed setter for <c>Grid.Row</c>.</summary>

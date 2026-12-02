@@ -225,6 +225,15 @@ public class CssNamespaceTests
         Layout(root); Assert.Equal(40,root.Width); Assert.True(double.IsNaN(root.Height));
         root.Tag="second"; root.UpdateLayout(); Assert.True(double.IsNaN(root.Width));
         root.Tag="first"; root.UpdateLayout(); Assert.Equal(40,root.Width);
+
+        Css.SetAttribute(root, ns, "Tag", "second");
+        root.UpdateLayout();
+        Assert.True(double.IsNaN(root.Width));
+        Assert.True(double.IsNaN(root.Height));
+
+        Css.SetAttribute(root, ns, "Tag", null);
+        root.UpdateLayout();
+        Assert.Equal(40, root.Width);
     }
 
     [Fact]

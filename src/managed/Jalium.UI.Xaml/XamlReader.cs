@@ -3,6 +3,7 @@ using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using System.Runtime.Serialization;
 using System.Text;
 using System.Xml;
@@ -29,6 +30,8 @@ public partial class XamlReader
     private const int RestrictiveMaxElements = 100_000;
 
     private static readonly Jalium.UI.Xaml.XamlSchemaContext s_wpfSchemaContext = new();
+    private static readonly ConditionalWeakTable<Type, ContentPropertyAttribute> s_contentProperties = new();
+    private static readonly ContentPropertyAttribute s_noContentProperty = new();
     private CancellationTokenSource? _asyncCancellation;
 
     public XamlReader()
@@ -3807,6 +3810,18 @@ public partial class XamlReader
             ?? throw new XamlParseException(
                 $"Attached binding '{ownerTypeName}.{propertyName}' requires a registered DependencyProperty.");
 
+        BuilderApplyCompiledDependencyPropertyBinding(target, targetProperty, positionalPath, names, values, context);
+    }
+
+    [RequiresUnreferencedCode("Binding parameters can refer to markup extensions that use reflection.")]
+    internal static void BuilderApplyCompiledDependencyPropertyBinding(
+        object target,
+        DependencyProperty targetProperty,
+        string? positionalPath,
+        string[] names,
+        string[] values,
+        XamlParserContext context)
+    {
         var extension = MarkupExtensionParser.BuildBindingExtension(
             positionalPath,
             names,
@@ -3822,7 +3837,7 @@ public partial class XamlReader
         if (result is not BindingExpressionBase)
         {
             throw new XamlParseException(
-                $"Unable to attach binding to '{ownerTypeName}.{propertyName}'.");
+                $"Unable to attach binding to '{targetProperty.OwnerType.Name}.{targetProperty.Name}'.");
         }
     }
 
@@ -3932,6 +3947,12 @@ public partial class XamlReader
             TryGetBuiltInSetterCollection(instance, type, out var setters))
         {
             ((System.Collections.IList)setters).Add(childValue);
+            return;
+        }
+        if (type == typeof(VisualState) && propertyName == nameof(VisualState.Setters) &&
+            childValue is Setter stateSetter)
+        {
+            ((VisualState)instance).Setters.Add(stateSetter);
             return;
         }
         if (propertyName == nameof(ControlTemplate.Triggers) && childValue is TriggerBase)
@@ -4222,7 +4243,8 @@ public partial class XamlReader
 
     [RequiresUnreferencedCode("Reads ContentPropertyAttribute metadata from the runtime type.")]
     private static string? GetContentPropertyName(Type type)
-        => type.GetCustomAttribute<ContentPropertyAttribute>(inherit: true)?.Name;
+        => s_contentProperties.GetValue(type, static target =>
+            target.GetCustomAttribute<ContentPropertyAttribute>(inherit: true) ?? s_noContentProperty).Name;
 }
 
 /// <summary>
@@ -5302,12 +5324,16 @@ public static class XamlTypeRegistry
         "Css" => typeof(global::Jalium.UI.Styling.Css),
         "DataGrid" => typeof(global::Jalium.UI.Controls.DataGrid),
         "DataGridCell" => typeof(global::Jalium.UI.Controls.DataGridCell),
+        "DataGridCheckBoxColumn" => typeof(global::Jalium.UI.Controls.DataGridCheckBoxColumn),
+        "DataGridComboBoxColumn" => typeof(global::Jalium.UI.Controls.DataGridComboBoxColumn),
         "DataGridDetailsPresenter" => typeof(global::Jalium.UI.Controls.Primitives.DataGridDetailsPresenter),
         "DataGridColumnDragIndicator" => typeof(global::Jalium.UI.Controls.DataGridColumnDragIndicator),
         "DataGridDropLocationIndicator" => typeof(global::Jalium.UI.Controls.DataGridDropLocationIndicator),
         "DataGridColumnHeader" => typeof(global::Jalium.UI.Controls.Primitives.DataGridColumnHeader),
+        "DataGridHyperlinkColumn" => typeof(global::Jalium.UI.Controls.DataGridHyperlinkColumn),
         "DataGridRow" => typeof(global::Jalium.UI.Controls.DataGridRow),
         "DataGridRowHeader" => typeof(global::Jalium.UI.Controls.Primitives.DataGridRowHeader),
+        "DataGridTextColumn" => typeof(global::Jalium.UI.Controls.DataGridTextColumn),
         "DataTemplateSelector" => typeof(global::Jalium.UI.Controls.DataTemplateSelector),
         "DatePicker" => typeof(global::Jalium.UI.Controls.DatePicker),
         "DatePickerTextBox" => typeof(global::Jalium.UI.Controls.Primitives.DatePickerTextBox),

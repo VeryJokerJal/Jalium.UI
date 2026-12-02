@@ -1915,6 +1915,8 @@ internal static class JalxamlCodeGenerator
         var prop = attr.LocalName;
         var value = attr.Value;
         var ownerNamespace = string.IsNullOrEmpty(attr.NamespaceUri) ? elementNamespaceUri : attr.NamespaceUri;
+        var ownerName = ctx.XmlnsResolver?.ResolveToGlobalQualifiedName(owner, ownerNamespace);
+        var ownerSymbol = ownerName == null ? null : ctx.ResolveType(ownerName.Replace("global::", string.Empty));
 
         // Attached dependency properties participate in the same binding system
         // as normal properties, but their DependencyProperty identity belongs to
@@ -1930,6 +1932,17 @@ internal static class JalxamlCodeGenerator
             var pathExpr = bindPath == null
                 ? "null"
                 : EscapeStringLiteral(bindPath);
+            var propertyField = ownerSymbol?.GetMembers(prop + "Property").OfType<IFieldSymbol>().FirstOrDefault(
+                static field => field is { IsStatic: true, DeclaredAccessibility: Accessibility.Public } &&
+                    SymbolTypeHelper.ToGlobalName(field.Type) == "global::Jalium.UI.DependencyProperty");
+            if (propertyField != null &&
+                ctx.ResolveType("Jalium.UI.Markup.XamlBuilder")?.GetMembers("SetCompiledDependencyPropertyBinding").Length > 0)
+            {
+                sb.AppendLine(
+                    $"{pad}global::Jalium.UI.Markup.XamlBuilder.SetCompiledDependencyPropertyBinding({targetVar}, {ownerName}.{propertyField.Name}, {pathExpr}, {EmitStringArray(bindNames)}, {EmitStringArray(bindValues)}, {ctx.ContextExpression});");
+                return;
+            }
+
             sb.AppendLine(
                 $"{pad}global::Jalium.UI.Markup.XamlBuilder.SetCompiledAttachedBinding({targetVar}, \"{owner}\", \"{prop}\", {pathExpr}, {EmitStringArray(bindNames)}, {EmitStringArray(bindValues)}, {ctx.ContextExpression}, {EscapeStringLiteral(ownerNamespace)});");
             return;
@@ -1947,8 +1960,6 @@ internal static class JalxamlCodeGenerator
         // Lower other public attached setters when their literal conversion is
         // known. This also works in prebuilt theme dictionaries, which cannot
         // register element names with the XAML assembly's runtime type registry.
-        var ownerName = ctx.XmlnsResolver?.ResolveToGlobalQualifiedName(owner, ownerNamespace);
-        var ownerSymbol = ownerName == null ? null : ctx.ResolveType(ownerName.Replace("global::", string.Empty));
         if (ownerSymbol != null)
         {
             foreach (var method in ownerSymbol.GetMembers("Set" + prop).OfType<IMethodSymbol>())

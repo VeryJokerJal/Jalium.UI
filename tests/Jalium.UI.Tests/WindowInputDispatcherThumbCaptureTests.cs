@@ -82,6 +82,87 @@ public sealed class WindowInputDispatcherThumbCaptureTests
     }
 
     [Fact]
+    public void MouseWheel_ActiveGestureTargetCountsAsInputStateAfterTheHitChanges()
+    {
+        UIElement.ForceReleaseMouseCapture();
+        using var host = new CountingInputHost();
+        var first = new Border();
+        var second = new Border();
+        var content = new Grid();
+        content.Children.Add(first);
+        content.Children.Add(second);
+        host.Self.Content = content;
+        var dispatcher = new WindowInputDispatcher(host) { SuppressMouseToPointerPromotion = true };
+
+        host.HitTarget = first;
+        dispatcher.HandleMouseWheel(new Point(6, 10), 0, -2, true, MouseButtonStates.AllReleased,
+            ModifierKeys.None, 1, MouseWheelPhase.Began);
+        host.HitTarget = second;
+        dispatcher.HandleMouseWheel(new Point(6, 10), 0, 2, true, MouseButtonStates.AllReleased,
+            ModifierKeys.None, 2, MouseWheelPhase.Changed);
+
+        Assert.True(dispatcher.HasInputStateInSubtree(first));
+        Assert.False(dispatcher.HasInputStateInSubtree(second));
+        dispatcher.HandleMouseWheel(new Point(6, 10), 0, 0, true, MouseButtonStates.AllReleased,
+            ModifierKeys.None, 3, MouseWheelPhase.None, MouseWheelPhase.Ended);
+        Assert.False(dispatcher.HasInputStateInSubtree(first));
+    }
+
+    [Fact]
+    public void MouseWheel_RowDetachKeepsGestureInItsViewerUntilTheViewerLeaves()
+    {
+        UIElement.ForceReleaseMouseCapture();
+        using var host = new CountingInputHost();
+        var leaf = new Border();
+        var rows = new StackPanel();
+        rows.Children.Add(leaf);
+        var viewer = new ScrollViewer { Template = null, Content = rows };
+        var otherViewer = new ScrollViewer();
+        var content = new Grid();
+        content.Children.Add(viewer);
+        content.Children.Add(otherViewer);
+        host.Self.Content = content;
+
+        var dispatcher = new WindowInputDispatcher(host);
+        var viewerPackets = new List<(MouseWheelPhase Phase, MouseWheelPhase Momentum)>();
+        int otherPackets = 0;
+        viewer.AddHandler(UIElement.PreviewMouseWheelEvent, new MouseWheelEventHandler((_, e) =>
+            viewerPackets.Add((e.Phase, e.MomentumPhase))));
+        otherViewer.AddHandler(UIElement.PreviewMouseWheelEvent, new MouseWheelEventHandler((_, _) => otherPackets++));
+
+        void Wheel(UIElement hit, MouseWheelPhase phase, MouseWheelPhase momentum = MouseWheelPhase.None)
+        {
+            host.HitTarget = hit;
+            dispatcher.HandleMouseWheel(new Point(6, 10), 0, -2, true,
+                MouseButtonStates.AllReleased, ModifierKeys.None, 1, phase, momentum);
+        }
+
+        Wheel(leaf, MouseWheelPhase.Began);
+        Assert.Single(viewerPackets);
+        rows.Children.Remove(leaf);
+        dispatcher.HandleSubtreeDetached(leaf);
+        Wheel(otherViewer, MouseWheelPhase.Changed);
+        Wheel(otherViewer, MouseWheelPhase.Ended);
+        Wheel(otherViewer, MouseWheelPhase.None, MouseWheelPhase.Began);
+        Assert.Equal(new[]
+        {
+            (MouseWheelPhase.Began, MouseWheelPhase.None),
+            (MouseWheelPhase.Changed, MouseWheelPhase.None),
+            (MouseWheelPhase.Ended, MouseWheelPhase.None),
+            (MouseWheelPhase.None, MouseWheelPhase.Began),
+        }, viewerPackets);
+        Assert.Equal(0, otherPackets);
+
+        content.Children.Remove(viewer);
+        dispatcher.HandleSubtreeDetached(viewer);
+        Wheel(otherViewer, MouseWheelPhase.None, MouseWheelPhase.Changed);
+        Assert.Equal(4, viewerPackets.Count);
+        Assert.Equal(0, otherPackets);
+        Wheel(otherViewer, MouseWheelPhase.Began);
+        Assert.Equal(1, otherPackets);
+    }
+
+    [Fact]
     public void CapturedThumb_MoveAndRelease_BypassHitTestAndReleaseImmediately()
     {
         UIElement.ForceReleaseMouseCapture();

@@ -217,6 +217,38 @@ public sealed class ResizeLayoutOptimizationTests
     }
 
     [Fact]
+    public void InheritedSource_SiblingsObserveTheirOwnOverridesAndParentChanges()
+    {
+        var property = DependencyProperty.Register("SiblingInheritance", typeof(double), typeof(ResizeLayoutOptimizationTests),
+            new PropertyMetadata(10.0, null, null, inherits: true));
+        var root = new StackPanel();
+        var parent = new StackPanel();
+        var first = new Border();
+        var second = new Border();
+        root.Children.Add(parent);
+        parent.Children.Add(first);
+        parent.Children.Add(second);
+        root.SetValue(property, 20.0);
+
+        Assert.Equal(20.0, first.GetValue(property));
+        Assert.Equal(20.0, second.GetValue(property));
+        first.SetValue(property, 30.0);
+        parent.SetValue(property, 40.0);
+        Assert.Equal(30.0, first.GetValue(property));
+        Assert.Equal(40.0, second.GetValue(property));
+        first.ClearValue(property);
+        Assert.Equal(40.0, first.GetValue(property));
+
+        parent.ClearValue(property);
+        var other = new StackPanel();
+        other.SetValue(property, 50.0);
+        root.Children.Remove(parent);
+        other.Children.Add(parent);
+        Assert.Equal(50.0, second.GetValue(property));
+        Assert.Equal(50.0, first.GetValue(property));
+    }
+
+    [Fact]
     public void InheritedSource_DoesNotCacheAnAnimatedProvidersCoercedValue()
     {
         var parent = new StackPanel();

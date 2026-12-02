@@ -814,7 +814,7 @@ public partial class EditControl : Control, IImeSupport, IEditorViewMetrics, Sty
 
         var contentSize = new Size(contentBackdropWidth, contentHeight);
 
-        dc.PushClip(new RectangleGeometry(new Rect(0, 0, RenderSize.Width, RenderSize.Height)));
+        dc.PushRectangleClip(new Rect(0, 0, RenderSize.Width, RenderSize.Height));
         try
         {
             if (fontSize <= 0)
@@ -827,13 +827,13 @@ public partial class EditControl : Control, IImeSupport, IEditorViewMetrics, Sty
 
             bool hasContentClip = contentBackdropWidth > 0 && contentHeight > 0;
             if (hasContentClip)
-                dc.PushClip(new RectangleGeometry(new Rect(0, 0, contentBackdropWidth, contentHeight)));
+                dc.PushRectangleClip(new Rect(0, 0, contentBackdropWidth, contentHeight));
 
             try
             {
                 bool applyGutterOverflowShield = ShouldApplyGutterOverflowShield(contentHeight);
 
-                _view.Render(dc, contentSize, _caret, _selection,
+                int renderedLines = _view.Render(dc, contentSize, _caret, _selection,
                     ShowLineNumbers, HighlightCurrentLine,
                     ResolveForegroundBrush(),
                     ResolveSelectionBrush(),
@@ -849,7 +849,6 @@ public partial class EditControl : Control, IImeSupport, IEditorViewMetrics, Sty
 
                 if (_profiler != null && IsFeatureEnabled(EditFeature.RenderProfiling))
                 {
-                    int renderedLines = _view.VisibleLineCount;
                     int highlightedLines = SyntaxHighlighter == null ? 0 : renderedLines;
                     _profiler.OnRenderCompleted(new RenderStats(
                         _view.VisibleLineCount,

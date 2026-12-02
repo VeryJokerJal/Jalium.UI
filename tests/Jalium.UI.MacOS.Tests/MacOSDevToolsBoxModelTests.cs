@@ -2,6 +2,7 @@ using System.Reflection;
 using Jalium.UI.Controls;
 using Jalium.UI.Controls.DevTools;
 using Jalium.UI.Media;
+using Jalium.UI.Media.Rendering;
 
 namespace Jalium.UI.Tests;
 
@@ -42,6 +43,44 @@ public sealed class MacOSDevToolsBoxModelTests
         try { Select(tools, element); Assert.Empty(Properties(tools).Items.OfType<DevToolsBoxModel>()); }
         finally { tools.CloseDevTools(); target.Close(); }
     }
+
+    [Fact]
+    public void SettledHighlightRequestsRedrawWhenTheTargetMovesOrDetaches()
+    {
+        Jalium.UI.Markup.ThemeLoader.Initialize();
+        _ = Application.Current ?? new Application();
+        var element = new Border { Width = 120, Height = 40 };
+        var target = new DisplayedTestWindow { Content = element };
+        var overlay = new DevToolsOverlay(target);
+        var recorder = new DrawingRecorder();
+        recorder.Bind(new object());
+
+        try
+        {
+            Layout(target);
+            overlay.HighlightElement(element);
+            typeof(DevToolsOverlay).GetMethod("StopAnimation", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(overlay, null);
+            overlay.DrawOverlay(recorder);
+            Assert.False(overlay.NeedsFullHighlightRedraw);
+
+            element.RenderOffset = new Point(16, 0);
+            Assert.True(overlay.NeedsFullHighlightRedraw);
+            overlay.DrawOverlay(recorder);
+            Assert.False(overlay.NeedsFullHighlightRedraw);
+
+            target.Content = null;
+            Layout(target);
+            Assert.True(overlay.NeedsFullHighlightRedraw);
+            overlay.DrawOverlay(recorder);
+            Assert.False(overlay.NeedsFullHighlightRedraw);
+        }
+        finally
+        {
+            overlay.HighlightElement(null);
+            target.Close();
+        }
+    }
+
     private static DevToolsDetailsList Properties(DevToolsWindow tools) => (DevToolsDetailsList)typeof(DevToolsWindow).GetField("_propertiesPanel", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(tools)!;
     private static void Select(DevToolsWindow tools, Visual? element) => typeof(DevToolsWindow).GetMethod("UpdatePropertiesPanel", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(tools, [element]);
     private static void Layout(UIElement element) { for (int pass = 0; pass < 2; pass++) { element.InvalidateMeasure(); element.Measure(new Size(640, 480)); element.Arrange(new Rect(0, 0, 640, 480)); element.UpdateLayout(); } }

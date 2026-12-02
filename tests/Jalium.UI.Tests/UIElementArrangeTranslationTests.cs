@@ -63,13 +63,13 @@ public class UIElementArrangeTranslationTests
         viewer.Measure(new Size(140, 90));
         viewer.Arrange(new Rect(0, 0, 140, 90));
         int initialArrangeCount = panel.ArrangeOverrideCount;
-        Rect initialBounds = panel.VisualBounds;
+        Rect initialBounds = panel.GetScreenBounds();
 
         viewer.ScrollToVerticalOffset(36);
         viewer.Arrange(new Rect(0, 0, 140, 90));
 
         Assert.Equal(initialArrangeCount, panel.ArrangeOverrideCount);
-        Assert.Equal(initialBounds.Y - 36, panel.VisualBounds.Y);
+        Assert.Equal(initialBounds.Y - 36, panel.GetScreenBounds().Y);
     }
 
     [Fact]
@@ -102,7 +102,7 @@ public class UIElementArrangeTranslationTests
             viewer.Arrange(new Rect(0, 0, 140, 90));
         }
         int initialArrangeCount = panel.ArrangeOverrideCount;
-        Rect initialBounds = panel.VisualBounds;
+        Rect initialBounds = panel.GetScreenBounds();
 
         viewer.ScrollToVerticalOffset(36);
 
@@ -111,7 +111,7 @@ public class UIElementArrangeTranslationTests
         Assert.True(panel.IsMeasureValid);
         Assert.True(panel.IsArrangeValid);
         Assert.Equal(initialArrangeCount, panel.ArrangeOverrideCount);
-        Assert.Equal(initialBounds.Y - 36, panel.VisualBounds.Y);
+        Assert.Equal(initialBounds.Y - 36, panel.GetScreenBounds().Y);
     }
 
     [Fact]

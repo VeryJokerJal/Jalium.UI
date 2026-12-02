@@ -44,6 +44,46 @@ public sealed class DataBindingTier1ParityTests
     }
 
     [Fact]
+    public void BindingExpression_WritesToTheCurrentContextAndPropertyAfterRebinding()
+    {
+        var first = new NumericModel { Value = 1 };
+        var target = new Border { DataContext = first };
+        var binding = new Binding(nameof(NumericModel.Value))
+        {
+            Mode = BindingMode.TwoWay,
+            UpdateSourceTrigger = UpdateSourceTrigger.Explicit
+        };
+        var expression = Assert.IsType<BindingExpression>(
+            BindingOperations.SetBinding(target, FrameworkElement.TagProperty, binding));
+
+        var second = new NumericModel { Value = 2 };
+        target.DataContext = second;
+        Assert.Equal(2, target.Tag);
+        target.Tag = 3;
+        expression.UpdateSource();
+        Assert.Equal(3, second.Value);
+        Assert.Equal(1, first.Value);
+
+        var text = new TextModel { Value = "text" };
+        target.DataContext = text;
+        Assert.Equal("text", target.Tag);
+        target.Tag = "updated";
+        expression.UpdateSource();
+        Assert.Equal("updated", text.Value);
+        Assert.Equal(3, second.Value);
+
+        binding.Path!.Path = nameof(TextModel.Label);
+        var another = new TextModel { Value = "value", Label = "label" };
+        target.DataContext = another;
+        Assert.Equal("label", target.Tag);
+        Assert.Equal(nameof(TextModel.Label), expression.ResolvedSourcePropertyName);
+        target.Tag = "renamed";
+        expression.UpdateSource();
+        Assert.Equal("renamed", another.Label);
+        Assert.Equal("value", another.Value);
+    }
+
+    [Fact]
     public void PriorityBinding_ShouldSerializeBindings_TracksCollectionContent()
     {
         var binding = new PriorityBinding();
@@ -150,6 +190,12 @@ public sealed class DataBindingTier1ParityTests
     private sealed class NumericModel
     {
         public int Value { get; set; }
+    }
+
+    private sealed class TextModel
+    {
+        public string Value { get; set; } = string.Empty;
+        public string Label { get; set; } = string.Empty;
     }
 
     private sealed class NonNegativeRule : ValidationRule

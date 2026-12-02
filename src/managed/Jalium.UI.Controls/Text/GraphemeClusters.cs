@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Text;
+using System.Threading;
 
 namespace Jalium.UI.Controls;
 
@@ -35,15 +37,9 @@ namespace Jalium.UI.Controls;
 /// </para>
 /// <para>
 /// Cluster boundaries follow Unicode Standard Annex #29 <em>extended grapheme
-/// cluster</em> rules. The scan delegates to
-/// <see cref="StringInfo.GetTextElementEnumerator(string)"/>, whose text-element
-/// segmentation has implemented UAX #29 — including the emoji ZWJ and
-/// regional-indicator rules — since .NET 5. Relying on the framework segmenter
-/// rather than a hand-rolled table keeps cluster handling correct as the runtime
-/// tracks new Unicode versions. This is deliberately <em>not</em> the legacy
-/// <see cref="StringInfo.ParseCombiningCharacters(string)"/>, which groups only a
-/// base character with its combining marks and still splits ZWJ sequences and
-/// emoji modifiers.
+/// cluster</em> rules. The Unicode scan uses the runtime's
+/// <see cref="StringInfo.GetNextTextElementLength(ReadOnlySpan{char})"/> to handle
+/// emoji sequences, combining marks, and other multi-character clusters.
 /// </para>
 /// <para>
 /// All offsets are UTF-16 code-unit indices into the supplied string, within
@@ -56,6 +52,10 @@ namespace Jalium.UI.Controls;
 /// </remarks>
 internal static class GraphemeClusters
 {
+    private const int MaxCachedAsciiLength = 128;
+    private const int MaxStackBoundaryCount = 256;
+    private static readonly int[]?[] s_asciiBoundaries = new int[MaxCachedAsciiLength + 1][];
+
     /// <summary>Boundary set for empty or <see langword="null"/> text.</summary>
     private static readonly int[] EmptyBoundaries = { 0 };
 
@@ -86,20 +86,51 @@ internal static class GraphemeClusters
             return _cachedBoundaries;
         }
 
-        var boundaries = new List<int>(text.Length + 1);
-        var enumerator = StringInfo.GetTextElementEnumerator(text);
-        while (enumerator.MoveNext())
-        {
-            // ElementIndex is the start offset of each text element; the first
-            // element always starts at 0.
-            boundaries.Add(enumerator.ElementIndex);
-        }
-        boundaries.Add(text.Length);
+        // CRLF is the only multi-character ASCII grapheme cluster.
+        var result = Ascii.IsValid(text) && !text.Contains("\r\n", StringComparison.Ordinal)
+            ? GetAsciiBoundaries(text.Length)
+            : ScanTextElements(text);
 
-        var result = boundaries.ToArray();
         _cachedText = text;
         _cachedBoundaries = result;
         return result;
+    }
+
+    private static int[] GetAsciiBoundaries(int length)
+    {
+        if (length > MaxCachedAsciiLength)
+            return CreateAsciiBoundaries(length);
+
+        var boundaries = Volatile.Read(ref s_asciiBoundaries[length]);
+        if (boundaries != null)
+            return boundaries;
+
+        boundaries = CreateAsciiBoundaries(length);
+        return Interlocked.CompareExchange(ref s_asciiBoundaries[length], boundaries, null) ?? boundaries;
+    }
+
+    private static int[] CreateAsciiBoundaries(int length)
+    {
+        var boundaries = new int[length + 1];
+        for (int i = 1; i < boundaries.Length; i++)
+            boundaries[i] = i;
+        return boundaries;
+    }
+
+    private static int[] ScanTextElements(string text)
+    {
+        var capacity = text.Length + 1;
+        var largeBuffer = capacity > MaxStackBoundaryCount ? new int[capacity] : null;
+        Span<int> boundaries = largeBuffer is null ? stackalloc int[capacity] : largeBuffer;
+        var count = 0;
+        var position = 0;
+        while (position < text.Length)
+        {
+            boundaries[count++] = position;
+            position += StringInfo.GetNextTextElementLength(text.AsSpan(position));
+        }
+        boundaries[count++] = text.Length;
+        return count == capacity && largeBuffer != null ? largeBuffer : boundaries[..count].ToArray();
     }
 
     /// <summary>

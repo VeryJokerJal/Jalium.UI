@@ -4,6 +4,8 @@
 #include <memory>
 #include <vector>
 namespace jalium {
+struct MetalScissorPixels;
+
 class JALIUM_TEXT_API MetalTextFormat final : public TextFormat, public FontMathConstantsProvider, public TextRangeMetricsProvider, public TextLineMetricsProvider, public TextParagraphProvider, public TextParagraphWrappingProvider, public TextParagraphVerticalProvider, public TextParagraphVerticalAdvanceProvider, public TextFontFallbackProvider, public TextFontCharacterProvider, public FontUnitMetricsProvider, public TextFontFeatureProvider, public TextFontFeatureQueryProvider, public TextParagraphSpacingProvider, public TextParagraphContextProvider, public TextParagraphAdvanceProvider, public TextFontCapsProvider, public TextFontCapsContextProvider, public TextFontCapsContinuationProvider, public TextFontPositionProvider, public TextFontEmojiProvider, public TextFontVariationProvider, public TextFontOpticalVariationProvider, public TextFontSizeAdjustProvider, public TextFontFaceMetricsProvider, public TextParagraphUprightProvider, public TextParagraphCombineProvider, public TextOrientationProvider {
 public:
     JaliumResult SetTextOrientation(int32_t orientation, int32_t baseline) override {
@@ -127,6 +129,15 @@ public:
         std::vector<uint8_t>& pixels, uint32_t& pixelWidth,
         uint32_t& pixelHeight, float& deviceX, float& deviceY,
         const uint32_t* ranges, uint32_t rangeCount, int32_t visibility) const;
+    bool Rasterize(const wchar_t* text, uint32_t textLength,
+        float x, float y, float width, float height,
+        const float* deviceTransform,
+        float clipX, float clipY, float clipWidth, float clipHeight,
+        float r, float g, float b, float a,
+        std::vector<uint8_t>& pixels, uint32_t& pixelWidth,
+        uint32_t& pixelHeight, float& deviceX, float& deviceY,
+        const uint32_t* ranges, uint32_t rangeCount, int32_t visibility,
+        const MetalScissorPixels* visibilityClip) const;
     uint64_t CacheIdentity() const;
 private:
     struct Impl;

@@ -212,9 +212,16 @@ public sealed class DevToolsBindingsTemplateTests
         {
             var optionalState = typeof(DependencyObject).GetField("_optionalState", fields); Assert.NotNull(optionalState);
             var state = optionalState.GetValue(item); if (state == null) return 0;
-            owner = state; field = state.GetType().GetField("PropertyChanged", fields); Assert.NotNull(field);
+            owner = state; field = state.GetType().GetField("_propertyChanged", fields); Assert.NotNull(field);
         }
-        return (field.GetValue(owner) as Delegate)?.GetInvocationList().Count(handler => handler.Method.DeclaringType?.FullName?.Contains(nameof(DevToolsBindingFlow), StringComparison.Ordinal) == true) ?? 0;
+        IEnumerable<Delegate> handlers = field.GetValue(owner) switch
+        {
+            Delegate { Target: IEnumerable<Delegate> callbacks }
+                when callbacks.GetType().DeclaringType == typeof(DependencyObject) => callbacks,
+            Delegate callback => callback.GetInvocationList(),
+            _ => [],
+        };
+        return handlers.Count(handler => handler.Method.DeclaringType?.FullName?.Contains(nameof(DevToolsBindingFlow), StringComparison.Ordinal) == true);
     }
     private static T Part<T>(FrameworkElement owner, string name) where T : class => Assert.IsAssignableFrom<T>(owner.FindName(name));
     private static void Layout(UIElement control, double width = 1040, double height = 760)

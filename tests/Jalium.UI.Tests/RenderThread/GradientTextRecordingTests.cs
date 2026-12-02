@@ -26,6 +26,54 @@ public sealed class GradientTextRecordingTests : IDisposable
     private static FormattedText Text(GradientBrush brush) => new("A\u0301 中文 office", "Test Sans", 18)
     { Foreground = brush, MaxTextWidth = 180, MaxTextHeight = 80 };
 
+    [Fact]
+    public void GradientTextCapturesPlatformShapingOnce()
+    {
+        var shaping = new CountingTextLine();
+        var text = new FormattedText("shaped text", "Test Sans", 18)
+        {
+            Foreground = Brush(radial: false),
+            PlatformTextLine = shaping,
+        };
+
+        var captured = Assert.IsType<FormattedText>(Assert.Single(Record(text).Commands).A);
+
+        Assert.Equal(1, shaping.CaptureCount);
+        Assert.Same(shaping, captured.PlatformTextLine);
+        Assert.True(captured.Foreground!.IsFrozen);
+    }
+
+    [Fact]
+    public void IdenticalGradientAndFontCanHaveDifferentMeasuredExtents()
+    {
+        var brush = Brush(radial: false);
+        var first = Text(brush);
+        first.IsMeasured = true;
+        first.Width = 100;
+        var second = Text(brush);
+        second.IsMeasured = true;
+        second.Width = 140;
+
+        var firstCapture = Assert.IsType<FormattedText>(Assert.Single(Record(first).Commands).A);
+        var secondCapture = Assert.IsType<FormattedText>(Assert.Single(Record(second).Commands).A);
+
+        Assert.Same(firstCapture.Foreground, secondCapture.Foreground);
+        Assert.Equal(100, firstCapture.Width);
+        Assert.Equal(140, secondCapture.Width);
+        Assert.Same(secondCapture, Assert.Single(Record(second).Commands).A);
+    }
+
+    private sealed class CountingTextLine : IPlatformTextLine
+    {
+        public int CaptureCount { get; private set; }
+
+        public object CreateRenderSnapshot()
+        {
+            CaptureCount++;
+            return this;
+        }
+    }
+
     [Theory]
     [InlineData(false, false)] [InlineData(true, false)]
     [InlineData(false, true)] [InlineData(true, true)]

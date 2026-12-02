@@ -339,13 +339,30 @@ public partial class ItemsControl : Control, Jalium.UI.Markup.IAddChild, IContai
         if (element is not (ContentPresenter or ContentControl)) return;
         var template = ResolveItemTemplate(item);
 
+        // An empty container can install the template before its first item arrives.
+        // This avoids building a fallback text visual that would be discarded immediately.
+        var applyTemplateFirst = template != null && item is not UIElement;
         if (element is ContentPresenter presenter)
         {
+            if (applyTemplateFirst && presenter.Content == null)
+            {
+                presenter.ContentTemplate = template;
+                presenter.Content = item;
+                return;
+            }
+
             presenter.Content = item;
             presenter.ContentTemplate = template;
         }
         else if (element is ContentControl contentControl)
         {
+            if (applyTemplateFirst && contentControl.Content == null)
+            {
+                contentControl.ContentTemplate = template;
+                contentControl.Content = item;
+                return;
+            }
+
             contentControl.Content = item;
             contentControl.ContentTemplate = template;
         }
@@ -644,13 +661,13 @@ public partial class ItemsControl : Control, Jalium.UI.Markup.IAddChild, IContai
             // Unsubscribe from old collection
             if (e.OldValue is INotifyCollectionChanged oldCollection)
             {
-                oldCollection.CollectionChanged -= itemsControl.OnSourceCollectionChanged;
+                CollectionChangedEventManager.RemoveHandler(oldCollection, itemsControl.OnSourceCollectionChanged);
             }
 
             // Subscribe to new collection
             if (e.NewValue is INotifyCollectionChanged newCollection)
             {
-                newCollection.CollectionChanged += itemsControl.OnSourceCollectionChanged;
+                CollectionChangedEventManager.AddHandler(newCollection, itemsControl.OnSourceCollectionChanged);
             }
 
             itemsControl.UpdateGroupingViewSubscription((IEnumerable?)e.NewValue);
@@ -1587,14 +1604,16 @@ public partial class ItemsControl : Control, Jalium.UI.Markup.IAddChild, IContai
     {
         if (_observedGroupingView != null)
         {
-            _observedGroupingView.GroupDescriptions.CollectionChanged -= OnGroupingDescriptionChanged;
+            CollectionChangedEventManager.RemoveHandler(
+                _observedGroupingView.GroupDescriptions, OnGroupingDescriptionChanged);
             _observedGroupingView = null;
         }
 
         if (source != null)
         {
             _observedGroupingView = source as ICollectionView ?? CollectionViewSource.GetDefaultView(source);
-            _observedGroupingView.GroupDescriptions.CollectionChanged += OnGroupingDescriptionChanged;
+            CollectionChangedEventManager.AddHandler(
+                _observedGroupingView.GroupDescriptions, OnGroupingDescriptionChanged);
         }
     }
 
@@ -1723,12 +1742,13 @@ public partial class ItemsControl : Control, Jalium.UI.Markup.IAddChild, IContai
 
     private void UpdateAlternationIndices()
     {
-        var count = GetEffectiveItemCount();
-        for (var index = 0; index < count; index++)
+        if (_itemContainerGenerator is { HasRealizedContainers: true } generator)
         {
-            if (_itemContainerGenerator?.ContainerFromIndex(index) is DependencyObject generated)
+            var count = GetEffectiveItemCount();
+            for (var index = 0; index < count; index++)
             {
-                SetAlternationIndex(generated, index);
+                if (generator.ContainerFromIndex(index) is DependencyObject generated)
+                    SetAlternationIndex(generated, index);
             }
         }
 

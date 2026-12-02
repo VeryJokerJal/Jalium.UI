@@ -168,6 +168,7 @@ public static partial class TextMeasurement
 
     private readonly struct MeasureKey : IEquatable<MeasureKey>
     {
+        public readonly int ContextGeneration;
         public readonly string Text;
         public readonly string FontFamily;
         public readonly float FontSize;
@@ -177,8 +178,10 @@ public static partial class TextMeasurement
         public readonly float MaxHeight;
         public readonly bool NoWrap;
 
-        public MeasureKey(string text, string fontFamily, float fontSize, int fontWeight, int fontStyle, float maxWidth, float maxHeight, bool noWrap)
+        public MeasureKey(int contextGeneration, string text, string fontFamily, float fontSize, int fontWeight, int fontStyle,
+            float maxWidth, float maxHeight, bool noWrap)
         {
+            ContextGeneration = contextGeneration;
             Text = text;
             FontFamily = fontFamily;
             FontSize = fontSize;
@@ -190,7 +193,8 @@ public static partial class TextMeasurement
         }
 
         public bool Equals(MeasureKey other) =>
-            FontSize == other.FontSize
+            ContextGeneration == other.ContextGeneration
+            && FontSize == other.FontSize
             && FontWeight == other.FontWeight
             && FontStyle == other.FontStyle
             && MaxWidth == other.MaxWidth
@@ -203,6 +207,7 @@ public static partial class TextMeasurement
         public override int GetHashCode()
         {
             var hash = new HashCode();
+            hash.Add(ContextGeneration);
             hash.Add(Text, StringComparer.Ordinal);
             hash.Add(FontFamily, StringComparer.Ordinal);
             hash.Add(FontSize);
@@ -278,16 +283,10 @@ public static partial class TextMeasurement
         bool noWrap = IsMacOSUnboundedWidth((float)maxWidth) || OperatingSystem.IsMacOS() && maxWidth <= 0;
         if (!float.IsFinite((float)maxWidth) || maxWidth <= 0) maxWidth = 100000;
         if (!float.IsFinite((float)maxHeight) || maxHeight <= 0) maxHeight = 100000;
-        var format = GetOrCreateFormat(context, fontFamily, (float)formattedText.FontSize,
-            formattedText.FontWeight, formattedText.FontStyle, noWrap);
-        if (format == null)
-        {
-            ApproximateMeasurement(formattedText);
-            return false;
-        }
-
-        // 先查测量结果缓存：命中即免去一次 DirectWrite CreateTextLayout + 整形（虚拟化滚动的主成本）。
+        // A measured result belongs to the render context that produced it.
+        // Warm hits can be applied without looking up a native font handle.
         var measureKey = new MeasureKey(
+            context.Generation,
             formattedText.Text,
             fontFamily,
             (float)formattedText.FontSize,
@@ -327,7 +326,9 @@ public static partial class TextMeasurement
         // Only misses need an epoch. Warm result hits above keep their existing
         // lock-free path and allocation profile.
         var capturedMeasureEpoch = Volatile.Read(ref _measureCacheEpoch);
-        if (!TryInvokeFormatWithDisposedRetry(
+        var format = GetOrCreateFormat(context, fontFamily, (float)formattedText.FontSize,
+            formattedText.FontWeight, formattedText.FontStyle, noWrap);
+        if (format == null || !TryInvokeFormatWithDisposedRetry(
                 context,
                 fontFamily,
                 (float)formattedText.FontSize,
@@ -565,9 +566,10 @@ public static partial class TextMeasurement
     /// <param name="fontStyle">The font style (0 = normal, 1 = italic, 2 = oblique).</param>
     /// <returns>The natural line height in DIPs.</returns>
     public static double GetLineHeight(string fontFamily, double fontSize, int fontWeight = 400, int fontStyle = 0)
-    {
-        var metrics = GetFontMetrics(fontFamily, fontSize, fontWeight, fontStyle);
+        => GetLineHeight(GetFontMetrics(fontFamily, fontSize, fontWeight, fontStyle));
 
+    internal static double GetLineHeight(in TextMetrics metrics)
+    {
         // 墨迹底边 = 基线到盒顶的距离 + 基线以下的降部。
         var inkBottom = metrics.Baseline + metrics.Descent;
         return metrics.LineHeight >= inkBottom ? metrics.LineHeight : inkBottom;

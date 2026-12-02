@@ -22,6 +22,9 @@ public partial class Window
         if (active) _macOSNativeKeyWindow = new(this);
         else if (_macOSNativeKeyWindow?.TryGetTarget(out var keyWindow) == true && ReferenceEquals(keyWindow, this))
             _macOSNativeKeyWindow = null;
+        if (active && IsCurrent())
+            UpdateRefreshRateForCurrentMonitor(force: true);
+
         var owner = MacOSInputOwner;
         if (IsMacOSPopupHost)
         {

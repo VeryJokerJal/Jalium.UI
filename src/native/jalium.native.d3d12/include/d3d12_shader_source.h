@@ -542,8 +542,8 @@ cbuffer LiquidGlassParams : register(b1)
     float  shadowOpacity;
     float  blurTexW;             // blur texture width (for UV mapping)
 
-    // Register 5: screen size + shape
-    float  scrW, scrH;
+    // Register 5: blur origin in DIPs + shape
+    float2 blurOrigin;
     float  shapeType;            // 0 = RoundedRect, 1 = SuperEllipse
     float  shapeN;               // SuperEllipse exponent
 
@@ -558,6 +558,9 @@ cbuffer LiquidGlassParams : register(b1)
 
     // Register 11: neighbor corner radii
     float4 neighborRadii;
+
+    // Register 12: last valid texel center in the scratch allocation
+    float2 blurMaxUV;
 };
 
 struct PsInput
@@ -703,6 +706,11 @@ float3 SrgbToLinear(float3 s)
     return s;
 })HLSL" R"HLSL(
 
+float4 sampleGlass(float2 uv)
+{
+    return blurredTex.Sample(linearSamp, min(uv, blurMaxUV));
+}
+
 float4 main(PsInput input) : SV_Target
 {
     float2 pixelCoord = input.screenPos;
@@ -785,7 +793,7 @@ float4 main(PsInput input) : SV_Target
 
     // === REFRACTION ===
     float4 refracted;
-    float2 baseUV = pixelCoord * blurInvSize;
+    float2 baseUV = (pixelCoord - blurOrigin) * blurInvSize;
 
     if (-sd < refractionHeight) {
         // Near edge: apply refraction displacement
@@ -817,40 +825,40 @@ float4 main(PsInput input) : SV_Target
 
             refracted = float4(0, 0, 0, 0);
 
-            float4 red    = blurredTex.Sample(linearSamp, refractedUV + dispersedUV);
+            float4 red    = sampleGlass(refractedUV + dispersedUV);
             red.rgb = SrgbToLinear(red.rgb);
             refracted.r += red.r / 3.5; refracted.a += red.a / 7.0;
 
-            float4 orange = blurredTex.Sample(linearSamp, refractedUV + dispersedUV * (2.0 / 3.0));
+            float4 orange = sampleGlass(refractedUV + dispersedUV * (2.0 / 3.0));
             orange.rgb = SrgbToLinear(orange.rgb);
             refracted.r += orange.r / 3.5; refracted.g += orange.g / 7.0; refracted.a += orange.a / 7.0;
 
-            float4 yellow = blurredTex.Sample(linearSamp, refractedUV + dispersedUV * (1.0 / 3.0));
+            float4 yellow = sampleGlass(refractedUV + dispersedUV * (1.0 / 3.0));
             yellow.rgb = SrgbToLinear(yellow.rgb);
             refracted.r += yellow.r / 3.5; refracted.g += yellow.g / 3.5; refracted.a += yellow.a / 7.0;
 
-            float4 green  = blurredTex.Sample(linearSamp, refractedUV);
+            float4 green  = sampleGlass(refractedUV);
             green.rgb = SrgbToLinear(green.rgb);
             refracted.g += green.g / 3.5; refracted.a += green.a / 7.0;
 
-            float4 cyan   = blurredTex.Sample(linearSamp, refractedUV - dispersedUV * (1.0 / 3.0));
+            float4 cyan   = sampleGlass(refractedUV - dispersedUV * (1.0 / 3.0));
             cyan.rgb = SrgbToLinear(cyan.rgb);
             refracted.g += cyan.g / 3.5; refracted.b += cyan.b / 3.0; refracted.a += cyan.a / 7.0;
 
-            float4 blue   = blurredTex.Sample(linearSamp, refractedUV - dispersedUV * (2.0 / 3.0));
+            float4 blue   = sampleGlass(refractedUV - dispersedUV * (2.0 / 3.0));
             blue.rgb = SrgbToLinear(blue.rgb);
             refracted.b += blue.b / 3.0; refracted.a += blue.a / 7.0;
 
-            float4 purple = blurredTex.Sample(linearSamp, refractedUV - dispersedUV);
+            float4 purple = sampleGlass(refractedUV - dispersedUV);
             purple.rgb = SrgbToLinear(purple.rgb);
             refracted.r += purple.r / 7.0; refracted.b += purple.b / 3.0; refracted.a += purple.a / 7.0;
         } else {
-            refracted = blurredTex.Sample(linearSamp, refractedUV);
+            refracted = sampleGlass(refractedUV);
             refracted.rgb = SrgbToLinear(refracted.rgb);
         }
     } else {
         // Deep inside: sample blurred background directly
-        refracted = blurredTex.Sample(linearSamp, baseUV);
+        refracted = sampleGlass(baseUV);
         refracted.rgb = SrgbToLinear(refracted.rgb);
     }
 

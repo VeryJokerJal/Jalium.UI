@@ -100,8 +100,17 @@ public partial class ScrollViewer
         InvalidateMeasure();
     }
 
-    private void InvalidateScrollArrange()
+    private void InvalidateScrollArrange(bool fromScrolling = false)
     {
+        // Offset-only layout can wait for the next frame in an established
+        // precise wheel gesture. Other pending layout still takes priority.
+        if (fromScrolling)
+        {
+            _scrollLayoutPanel?.InvalidateArrangeFromScroll();
+            InvalidateArrangeFromScroll();
+            return;
+        }
+
         _scrollLayoutPanel?.InvalidateArrange();
         InvalidateArrange();
     }

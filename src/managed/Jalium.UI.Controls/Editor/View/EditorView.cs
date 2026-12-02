@@ -1,3 +1,4 @@
+using System.Globalization;
 using Jalium.UI;
 using Jalium.UI.Interop;
 using Jalium.UI.Media;
@@ -39,6 +40,7 @@ internal sealed class EditorView
     private double _lineHeight;
     private double _charWidth;
     private double _gutterWidth;
+    private (int LineCount, int ContextGeneration, long FontEpoch, CultureInfo? Culture) _gutterMeasurement;
     private double _leadingGutterInset;
     private string? _cachedFontFamily;
     private double _cachedFontSize;
@@ -173,6 +175,7 @@ internal sealed class EditorView
         _measurementWeight = fontWeight;
         _measurementStyle = fontStyle;
         _measurementFontEpoch = TextMeasurement.FontCacheEpoch;
+        _gutterMeasurement = default;
 
         if (_lineCache.Count > 0)
         {
@@ -281,22 +284,33 @@ internal sealed class EditorView
         if (Document == null || _cachedFontSize <= 0)
         {
             _gutterWidth = 0;
+            _gutterMeasurement = default;
             return;
         }
 
-        int digits = Math.Max(2, Document.LineCount.ToString().Length);
+        var context = RenderContext.Current;
+        int generation = context is { IsValid: true } ? context.Generation : 0;
+        var culture = CultureInfo.CurrentCulture;
+        int lineCount = Document.LineCount;
+        var measurement = (lineCount, generation, TextMeasurement.FontCacheEpoch, culture);
+        if (_gutterMeasurement == measurement)
+            return;
+
+        int digits = Math.Max(2, lineCount.ToString(culture).Length);
         double estimatedWidth = digits * Math.Max(1, _charWidth);
         double measuredWidth = estimatedWidth;
+        bool reusable = true;
 
-        if (!string.IsNullOrEmpty(_cachedFontFamily) && _cachedFontSize > 0)
+        if (!string.IsNullOrEmpty(_cachedFontFamily))
         {
             var sample = new FormattedText(new string('9', digits), _cachedFontFamily, _cachedFontSize);
-            TextMeasurement.MeasureText(sample);
+            reusable = TextMeasurement.MeasureText(sample) || generation == 0;
             if (sample.Width > 0)
                 measuredWidth = Math.Max(measuredWidth, Math.Ceiling(sample.Width));
         }
 
         _gutterWidth = Math.Ceiling(measuredWidth + GutterInnerPadding + LineNumberRightPadding);
+        _gutterMeasurement = reusable ? measurement : default;
     }
 
     private void EnsureLineMap()
@@ -492,7 +506,7 @@ internal sealed class EditorView
     /// <summary>
     /// Renders the entire editor view into the given DrawingContext.
     /// </summary>
-    public void Render(DrawingContext dc, Size renderSize, CaretManager caret, SelectionManager selection,
+    public int Render(DrawingContext dc, Size renderSize, CaretManager caret, SelectionManager selection,
         bool showLineNumbers, bool highlightCurrentLine,
         Brush foreground, Brush selectionBrush, Brush caretBrush,
         Brush lineNumberForeground, Brush currentLineBackground, Brush gutterBackground,
@@ -502,7 +516,7 @@ internal sealed class EditorView
         CssCaretShape caretShape = CssCaretShape.Auto,
         UIElement? writingToolsOwner = null, bool textOnly = false)
     {
-        if (Document == null || _lineHeight <= 0) return;
+        if (Document == null || _lineHeight <= 0) return 0;
 
         double previousViewportWidth = ViewportWidth;
         double previousViewportHeight = ViewportHeight;
@@ -529,6 +543,7 @@ internal sealed class EditorView
             int firstVisibleLineNumber = GetDocumentLineFromVisibleIndex(firstVisibleIndex);
             int lastVisibleLineNumber = GetDocumentLineFromVisibleIndex(lastVisibleIndex);
             TrimLineCache(firstVisibleLineNumber, lastVisibleLineNumber);
+            (firstVisibleIndex, lastVisibleIndex) = ClipPaintLineRange(dc, firstVisibleIndex, lastVisibleIndex);
             var (caretLineRaw, caretColumnRaw) = caret.GetLineColumn(Document);
             int caretLine = GetVisibleAnchorLineNumber(caretLineRaw);
             int caretColumn = caretColumnRaw;
@@ -538,12 +553,14 @@ internal sealed class EditorView
                 caretColumn = anchorLine.Length;
             }
 
+            int renderedLines = 0;
             for (int visibleIndex = firstVisibleIndex; visibleIndex <= lastVisibleIndex; visibleIndex++)
             {
                 int lineNum = GetDocumentLineFromVisibleIndex(visibleIndex);
                 double y = visibleIndex * _lineHeight - VerticalOffset;
                 if (y + _lineHeight < 0 || y > renderSize.Height)
                     continue;
+                renderedLines++;
 
                 var docLine = Document.GetLineByNumber(lineNum);
                 var cachedLine = GetOrCreateLineCacheEntry(lineNum, docLine);
@@ -577,20 +594,7 @@ internal sealed class EditorView
                 if (!textOnly && showLineNumbers && renderLineNumbers)
                 {
                     var lineNumBrush = lineNum == caretLine ? foreground : lineNumberForeground;
-                    var lineNumText = new FormattedText(lineNum.ToString(), fontFamily, fontSize)
-                    {
-                        Foreground = lineNumBrush
-                    };
-                    TextMeasurement.MeasureText(lineNumText);
-
-                    var lineNumberClip = new Rect(LineNumberAreaLeft, y, Math.Max(0, _gutterWidth), _lineHeight);
-                    if (lineNumberClip.Width > 0)
-                    {
-                        dc.PushClip(new RectangleGeometry(lineNumberClip));
-                        double lineNumberX = LineNumberAreaLeft + Math.Max(0, _gutterWidth - lineNumText.Width - LineNumberRightPadding);
-                        dc.DrawText(lineNumText, new Point(lineNumberX, y));
-                        dc.Pop();
-                    }
+                    DrawLineNumber(dc, cachedLine, y, fontFamily, fontSize, lineNumBrush);
                 }
 
                 // Line text with syntax highlighting
@@ -627,12 +631,33 @@ internal sealed class EditorView
                     }
                 }
             }
+            return renderedLines;
         }
         finally
         {
             ViewportWidth = previousViewportWidth;
             ViewportHeight = previousViewportHeight;
         }
+    }
+
+    private (int First, int Last) ClipPaintLineRange(DrawingContext dc, int first, int last)
+    {
+        if (dc is not IClipBoundsDrawingContext { CurrentClipBounds: Rect clip } ||
+            dc is not IOffsetDrawingContext offsetContext)
+            return (first, last);
+
+        double top = clip.Top - offsetContext.Offset.Y;
+        double bottom = clip.Bottom - offsetContext.Offset.Y;
+        if (clip.Width <= 0 || clip.Height <= 0 || bottom <= 0 || top >= ViewportHeight)
+            return (0, -1);
+        if (!double.IsFinite(top) || !double.IsFinite(bottom))
+            return (first, last);
+
+        // Keep the rows bordering the clipped band for glyph ink overhang.
+        // The viewport and layout caches still represent the full editor.
+        first = Math.Max(first, GetVisibleLineIndexFromVerticalOffset(VerticalOffset + Math.Max(0, top - _lineHeight)));
+        last = Math.Min(last, GetVisibleLineIndexFromVerticalOffset(VerticalOffset + Math.Min(ViewportHeight, bottom + _lineHeight)));
+        return (first, last);
     }
 
     /// <summary>
@@ -650,6 +675,8 @@ internal sealed class EditorView
 
         int firstVisibleIndex = GetVisibleLineIndexFromVerticalOffset(VerticalOffset);
         int lastVisibleIndex = GetVisibleLineIndexFromVerticalOffset(VerticalOffset + Math.Max(0, ViewportHeight - 1));
+        TrimLineCache(GetDocumentLineFromVisibleIndex(firstVisibleIndex), GetDocumentLineFromVisibleIndex(lastVisibleIndex));
+        (firstVisibleIndex, lastVisibleIndex) = ClipPaintLineRange(dc, firstVisibleIndex, lastVisibleIndex);
         var (caretLineRaw, _) = caret.GetLineColumn(Document);
         int caretLine = GetVisibleAnchorLineNumber(caretLineRaw);
 
@@ -661,20 +688,27 @@ internal sealed class EditorView
                 continue;
 
             var lineNumBrush = lineNum == caretLine ? foreground : lineNumberForeground;
-            var lineNumText = new FormattedText(lineNum.ToString(), fontFamily, fontSize)
-            {
-                Foreground = lineNumBrush
-            };
-            TextMeasurement.MeasureText(lineNumText);
+            var cachedLine = GetOrCreateLineCacheEntry(lineNum, Document.GetLineByNumber(lineNum));
+            DrawLineNumber(dc, cachedLine, y, fontFamily, fontSize, lineNumBrush);
+        }
+    }
 
-            var lineNumberClip = new Rect(LineNumberAreaLeft, y, Math.Max(0, _gutterWidth), _lineHeight);
-            if (lineNumberClip.Width > 0)
-            {
-                dc.PushClip(new RectangleGeometry(lineNumberClip));
-                double lineNumberX = LineNumberAreaLeft + Math.Max(0, _gutterWidth - lineNumText.Width - LineNumberRightPadding);
-                dc.DrawText(lineNumText, new Point(lineNumberX, y));
-                dc.Pop();
-            }
+    private void DrawLineNumber(DrawingContext dc, EditorViewLine line, double y, string fontFamily, double fontSize, Brush foreground)
+    {
+        if (_gutterWidth <= 0)
+            return;
+
+        var text = line.GetLineNumberText(fontFamily, fontSize, foreground);
+        double left = LineNumberAreaLeft;
+        double x = left + Math.Max(0, _gutterWidth - text.Width - LineNumberRightPadding);
+        dc.PushRectangleClip(new Rect(left, y, _gutterWidth, _lineHeight));
+        try
+        {
+            dc.DrawText(text, new Point(x, y));
+        }
+        finally
+        {
+            dc.Pop();
         }
     }
 
@@ -694,12 +728,16 @@ internal sealed class EditorView
         if (visibleColumnLimit <= 0)
             return;
 
+        int weight = fontWeight.ToOpenTypeWeight();
+        int style = fontStyle.ToOpenTypeStyle();
         if (Highlighter != null)
         {
             var highlighted = GetOrComputeHighlightedLine(cachedLine, lineNum, lineText);
+            var runs = cachedLine.PrepareTextRuns(highlighted.Tokens.Length);
 
-            foreach (var token in highlighted.Tokens)
+            for (int i = 0; i < highlighted.Tokens.Length; i++)
             {
+                var token = highlighted.Tokens[i];
                 if (token.Length == 0) continue;
                 if (token.StartOffset >= visibleColumnLimit)
                     break;
@@ -710,25 +748,47 @@ internal sealed class EditorView
                 if (tokenLength <= 0)
                     continue;
 
-                var tokenText = lineText.Substring(tokenStart, tokenLength);
-
                 var brush = ResolveBrushForClassification(token.Classification, defaultForeground);
-                var formatted = new FormattedText(tokenText, fontFamily, fontSize)
-                { Foreground = brush, FontWeight = fontWeight.ToOpenTypeWeight(), FontStyle = fontStyle.ToOpenTypeStyle() };
+                var formatted = GetTextRun(i < runs.Length ? runs[i] : null,
+                    lineText, tokenStart, tokenLength, fontFamily, fontSize, weight, style, brush);
+                if (i < runs.Length) runs[i] = formatted;
+
                 double tokenX = GetColumnX(cachedLine, lineText, tokenStart, textAreaLeft);
-                if (writingToolsOwner is not null) MacOSWritingToolsPresentation.ApplyGlyphRanges(writingToolsOwner, formatted, docLine.Offset + tokenStart);
+                if (writingToolsOwner is not null)
+                    formatted = MacOSWritingToolsPresentation.WithGlyphRanges(writingToolsOwner, formatted, docLine.Offset + tokenStart);
                 dc.DrawText(formatted, new Point(tokenX, y));
             }
         }
         else
         {
-            // Plain text rendering
-            string text = visibleColumnLimit < lineText.Length ? lineText[..visibleColumnLimit] : lineText;
-            var formatted = new FormattedText(text, fontFamily, fontSize)
-            { Foreground = defaultForeground, FontWeight = fontWeight.ToOpenTypeWeight(), FontStyle = fontStyle.ToOpenTypeStyle() };
-            if (writingToolsOwner is not null) MacOSWritingToolsPresentation.ApplyGlyphRanges(writingToolsOwner, formatted, docLine.Offset);
+            var runs = cachedLine.PrepareTextRuns(1);
+            var formatted = GetTextRun(runs[0], lineText, 0, visibleColumnLimit, fontFamily, fontSize, weight, style, defaultForeground);
+            runs[0] = formatted;
+            if (writingToolsOwner is not null)
+                formatted = MacOSWritingToolsPresentation.WithGlyphRanges(writingToolsOwner, formatted, docLine.Offset);
             dc.DrawText(formatted, new Point(textAreaLeft - HorizontalOffset, y));
         }
+    }
+
+    private static FormattedText GetTextRun(FormattedText? cached, string text, int start, int length,
+        string fontFamily, double fontSize, int weight, int style, Brush foreground)
+    {
+        if (cached is not null && cached.HasSimpleRenderFormatting &&
+            cached.FontFamily == fontFamily && cached.FontSize == fontSize &&
+            cached.FontWeight == weight && cached.FontStyle == style && cached.FontStretch == 5 &&
+            cached.MaxTextWidth == 0 && cached.MaxTextHeight == double.MaxValue && cached.Trimming == TextTrimming.None &&
+            ReferenceEquals(cached.Foreground, foreground) && cached.Text.AsSpan().SequenceEqual(text.AsSpan(start, length)))
+        {
+            return cached;
+        }
+
+        // An earlier draw may still reference the previous input.
+        return new FormattedText(text.Substring(start, length), fontFamily, fontSize)
+        {
+            Foreground = foreground,
+            FontWeight = weight,
+            FontStyle = style,
+        };
     }
 
     internal void RenderSyntaxHighlightedPreviewLine(
@@ -1182,9 +1242,21 @@ internal sealed class EditorView
         {
             bool trailing = (backward || clampedColumn == lineText.Length) && clampedColumn > 0;
             int position = trailing ? GraphemeClusters.PreviousBoundary(lineText, clampedColumn) : clampedColumn;
-            if (TextMeasurement.HitTestTextPositionWrapped(lineText, GetMeasurementFontFamily(), GetMeasurementFontSize(),
+            var fontFamily = GetMeasurementFontFamily();
+            var fontSize = GetMeasurementFontSize();
+            cachedLine.EnsureGeometryContext(lineText, fontFamily, fontSize, TextMeasurement.FontCacheEpoch);
+            var advances = cachedLine.NativeCaretAdvances;
+            var key = (position, trailing);
+            if (advances.TryGetValue(key, out double advance))
+                return textAreaLeft + advance - HorizontalOffset;
+
+            if (TextMeasurement.HitTestTextPositionWrapped(lineText, fontFamily, fontSize,
                 _measurementWeight, _measurementStyle, float.PositiveInfinity, (uint)position, trailing, out var hit) &&
-                double.IsFinite(hit.CaretX)) return textAreaLeft + hit.CaretX - HorizontalOffset;
+                double.IsFinite(hit.CaretX))
+            {
+                advances[key] = hit.CaretX;
+                return textAreaLeft + hit.CaretX - HorizontalOffset;
+            }
         }
         double prefixWidth = GetPrefixWidth(cachedLine, lineText, clampedColumn);
         return textAreaLeft + prefixWidth - HorizontalOffset;
@@ -1245,7 +1317,7 @@ internal sealed class EditorView
 
         string fontFamily = GetMeasurementFontFamily();
         double fontSize = GetMeasurementFontSize();
-        cachedLine.EnsureGeometryContext(lineText, fontFamily, fontSize);
+        cachedLine.EnsureGeometryContext(lineText, fontFamily, fontSize, TextMeasurement.FontCacheEpoch);
         if (cachedLine.PrefixWidths.TryGetValue(clampedColumn, out double cachedWidth))
             return cachedWidth;
 

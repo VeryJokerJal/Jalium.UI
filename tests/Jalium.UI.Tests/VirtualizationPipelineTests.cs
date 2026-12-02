@@ -3,8 +3,10 @@ using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel.Design.Serialization;
 using System.Globalization;
+using System.Reflection;
 using Jalium.UI.Controls;
 using Jalium.UI.Controls.Primitives;
+using Jalium.UI.Input;
 
 namespace Jalium.UI.Tests;
 
@@ -434,8 +436,264 @@ public class VirtualizationPipelineTests
         Assert.True(host.Children.Count < 100);
     }
 
+    [Theory]
+    [InlineData(Orientation.Vertical, 28)]
+    [InlineData(Orientation.Horizontal, 28)]
+    [InlineData(Orientation.Vertical, 0)]
+    [InlineData(Orientation.Horizontal, 0)]
+    [InlineData(Orientation.Vertical, 56)]
+    [InlineData(Orientation.Horizontal, 56)]
+    public void RapidScroll_RealizesViewportBeforeRefillingCache(Orientation orientation, int distantRowLength)
+    {
+        using var inputHost = new CountingInputHost();
+        var window = inputHost.Self;
+        var viewportSize = new Size(120, 120);
+        var viewport = new Rect(0, 0, viewportSize.Width, viewportSize.Height);
+        bool vertical = orientation == Orientation.Vertical;
+        var items = Enumerable.Range(0, 240).Select(index =>
+        {
+            double length = distantRowLength == 0
+                ? (index % 4) switch { 0 => 10, 1 => 29, 2 => 15, _ => 41 }
+                : index < 16 ? 28 : distantRowLength;
+            return new Border { Width = vertical ? 40 : length, Height = vertical ? length : 40 };
+        }).ToArray();
+        var list = new ItemsControl
+        {
+            ItemsPanel = new ItemsPanelTemplate { PanelType = typeof(VirtualizingStackPanel) },
+            ItemsSource = items
+        };
+        VirtualizingPanel.SetCacheLength(list, new VirtualizationCacheLength(0.75));
+        VirtualizingPanel.SetCacheLengthUnit(list, VirtualizationCacheLengthUnit.Page);
+        VirtualizingPanel.SetIsContainerVirtualizable(items[0], false);
+        window.Content = list;
+        window.SetLoadedState(true);
+
+        try
+        {
+            list.Measure(viewportSize);
+            list.Arrange(viewport);
+            var panel = Assert.IsType<VirtualizingStackPanel>(list.ItemsHostInternal);
+            panel.Orientation = orientation;
+            panel.Measure(viewportSize);
+            panel.Arrange(viewport);
+            Assert.True(panel.IsLoaded);
+
+            if (vertical)
+                panel.SetVerticalOffset(1200);
+            else
+                panel.SetHorizontalOffset(1200);
+            panel.Measure(viewportSize);
+            panel.Arrange(viewport);
+
+            double Start(Border row) => vertical ? row.VisualBounds.Top : row.VisualBounds.Left;
+            double End(Border row) => vertical ? row.VisualBounds.Bottom : row.VisualBounds.Right;
+            Border[] GetRealizedRows() => items.Where(row => ReferenceEquals(row.VisualParent, panel)).ToArray();
+            Border[] VerifyViewportCoverage(IEnumerable<Border> rows)
+            {
+                Assert.Equal(1200, vertical ? panel.VerticalOffset : panel.HorizontalOffset);
+                var visibleRows = rows.Where(row => Start(row) < 120 && End(row) > 0).ToArray();
+                Assert.NotEmpty(visibleRows);
+                Assert.True(Start(visibleRows[0]) <= 0);
+                Assert.True(End(visibleRows[^1]) >= 120);
+                for (int i = 1; i < visibleRows.Length; i++)
+                    Assert.Equal(End(visibleRows[i - 1]), Start(visibleRows[i]), 4);
+                return visibleRows;
+            }
+
+            var realized = GetRealizedRows();
+            var visible = VerifyViewportCoverage(realized);
+
+            Assert.Same(items[0], list.ItemContainerGenerator.ContainerFromIndex(0));
+            // The first tall row can move the estimated viewport start back.
+            // Reaching the corrected start should still leave the leading cache for idle.
+            if (distantRowLength != 0)
+                Assert.DoesNotContain(realized, row => row != items[0] && End(row) <= 0);
+            // The row whose measurement changed the estimate can stay in the trailing cache.
+            Assert.InRange(realized.Count(row => Start(row) > 120), 0, distantRowLength > 28 ? 1 : 0);
+            Assert.True(panel.IsMeasureValid);
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                window.Dispatcher.ProcessQueue();
+                return !panel.IsMeasureValid;
+            }, TimeSpan.FromSeconds(2)), "The cache was not scheduled for refill.");
+
+            panel.Measure(viewportSize);
+            panel.Arrange(viewport);
+            Assert.Contains(items, row => row != items[0] && ReferenceEquals(row.VisualParent, panel) && Start(row) <= -90);
+            Assert.Contains(items, row => ReferenceEquals(row.VisualParent, panel) && End(row) >= 210);
+            VerifyViewportCoverage(GetRealizedRows());
+            if (distantRowLength <= 28)
+                Assert.All(visible, row => Assert.Same(panel, row.VisualParent));
+        }
+        finally
+        {
+            window.SetLoadedState(false);
+        }
+    }
+
+
     [Fact]
-    public void ViewportRecycling_RebindsExistingTemplateSubtrees()
+    public void ContinuousScroll_SecondMeasureAtTheSameOffsetLeavesCacheForIdle()
+    {
+        using var inputHost = new CountingInputHost();
+        var window = inputHost.Self;
+        var size = new Size(120, 120);
+        var slot = new Rect(0, 0, size.Width, size.Height);
+        var items = Enumerable.Range(0, 300).Select(_ => new Border { Height = 28 }).ToArray();
+        var list = new ItemsControl
+        {
+            ItemsPanel = new ItemsPanelTemplate { PanelType = typeof(VirtualizingStackPanel) },
+            ItemsSource = items
+        };
+        VirtualizingPanel.SetCacheLength(list, new VirtualizationCacheLength(0.75));
+        VirtualizingPanel.SetCacheLengthUnit(list, VirtualizationCacheLengthUnit.Page);
+        window.Content = list;
+        window.SetLoadedState(true);
+
+        try
+        {
+            list.Measure(size);
+            list.Arrange(slot);
+            var panel = Assert.IsType<VirtualizingStackPanel>(list.ItemsHostInternal);
+            panel.ScrollOwner = new ScrollViewer();
+            panel.Measure(size);
+            panel.Arrange(slot);
+
+            panel.SetVerticalOffset(1200);
+            panel.SetVerticalOffset(1440);
+            panel.Measure(size);
+            panel.Arrange(slot);
+            int visibleCount = panel.Children.Count;
+            Assert.InRange(visibleCount, 4, 6);
+
+            // Scroll metrics can requeue layout before the next input packet.
+            panel.InvalidateMeasure();
+            panel.Measure(size);
+            panel.Arrange(slot);
+            Assert.Equal(visibleCount, panel.Children.Count);
+            Assert.Equal(1440, panel.VerticalOffset);
+            Assert.True(panel.Children[0].VisualBounds.Top <= 0);
+            Assert.True(panel.Children[visibleCount - 1].VisualBounds.Bottom >= size.Height);
+
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                window.Dispatcher.ProcessQueue();
+                return !panel.IsMeasureValid;
+            }, TimeSpan.FromSeconds(2)), "The cache was not scheduled for refill.");
+            panel.Measure(size);
+            panel.Arrange(slot);
+            Assert.True(panel.Children.Count > visibleCount);
+        }
+        finally
+        {
+            window.SetLoadedState(false);
+        }
+    }
+
+    [Theory]
+    [InlineData(Orientation.Vertical, false)]
+    [InlineData(Orientation.Horizontal, false)]
+    [InlineData(Orientation.Vertical, true)]
+    [InlineData(Orientation.Horizontal, true)]
+    public void PixelScroll_MovesVisibleRowsBeforeRefillingTheCache(Orientation orientation, bool continuous)
+    {
+        using var inputHost = new CountingInputHost();
+        var window = inputHost.Self;
+        bool vertical = orientation == Orientation.Vertical;
+        var size = vertical ? new Size(320, 120) : new Size(120, 320);
+        var bounds = new Rect(0, 0, size.Width, size.Height);
+        var hitPoint = vertical ? new Point(size.Width / 2, 5) : new Point(5, size.Height / 2);
+        var rows = Enumerable.Range(0, 200).Select(_ => new Border
+        {
+            Width = vertical ? 40 : 24,
+            Height = vertical ? 24 : 40,
+            Background = Brushes.Transparent,
+        }).ToArray();
+        var panelTemplate = new ItemsPanelTemplate();
+        panelTemplate.SetVisualTree(() => new VirtualizingStackPanel { Orientation = orientation });
+        var list = new ItemsControl { ItemsPanel = panelTemplate, ItemsSource = rows };
+        VirtualizingPanel.SetCacheLength(list, new VirtualizationCacheLength(0.5));
+        VirtualizingPanel.SetCacheLengthUnit(list, VirtualizationCacheLengthUnit.Page);
+        window.Content = list;
+        window.SetLoadedState(true);
+
+        try
+        {
+            list.Measure(size);
+            list.Arrange(bounds);
+            var panel = Assert.IsType<VirtualizingStackPanel>(list.ItemsHostInternal);
+            panel.ScrollOwner = new ScrollViewer();
+            Assert.Equal(120, vertical ? panel.ViewportHeight : panel.ViewportWidth);
+            Assert.True(panel.IsLoaded);
+            Assert.True(panel.CanTranslateArrangedSlot);
+            Assert.Same(panel, rows[7].VisualParent);
+            Assert.Null(rows[8].VisualParent);
+
+            void SetOffset(double offset)
+            {
+                if (vertical)
+                    panel.SetVerticalOffset(offset);
+                else
+                    panel.SetHorizontalOffset(offset);
+            }
+
+            if (continuous)
+                SetOffset(12);
+            SetOffset(24);
+
+            Assert.True(panel.IsMeasureValid && panel.IsArrangeValid);
+            Assert.Equal(-24, vertical ? rows[0].VisualBounds.Top : rows[0].VisualBounds.Left);
+            Assert.Equal(0, vertical ? rows[1].VisualBounds.Top : rows[1].VisualBounds.Left);
+            Assert.Same(rows[1], panel.HitTest(hitPoint)?.VisualHit);
+            Assert.Null(rows[8].VisualParent);
+
+            // A headless window has no render target. Run its pre-render cache queue directly.
+            var applyCacheRefills = typeof(Window).GetMethod("ApplyScrollCacheRefills", BindingFlags.NonPublic | BindingFlags.Instance);
+            Assert.NotNull(applyCacheRefills);
+            applyCacheRefills.Invoke(window, null);
+
+            if (continuous)
+            {
+                Assert.True(panel.IsMeasureValid);
+                SetOffset(48);
+                SetOffset(73);
+                Assert.False(panel.IsMeasureValid);
+                panel.Measure(size);
+                panel.Arrange(bounds);
+
+                Assert.Same(rows[3], panel.HitTest(hitPoint)?.VisualHit);
+                Assert.Same(panel, rows[8].VisualParent);
+                Assert.Null(rows[9].VisualParent);
+                Assert.True(SpinWait.SpinUntil(() =>
+                {
+                    window.Dispatcher.ProcessQueue();
+                    return !panel.IsMeasureValid;
+                }, TimeSpan.FromSeconds(2)), "The cache was not scheduled for refill.");
+            }
+            else
+            {
+                Assert.False(panel.IsMeasureValid);
+            }
+
+            panel.Measure(size);
+            panel.Arrange(bounds);
+            Assert.Same(panel, rows[8].VisualParent);
+            Assert.Same(rows[continuous ? 3 : 1], panel.HitTest(hitPoint)?.VisualHit);
+            if (continuous)
+                Assert.Same(panel, rows[9].VisualParent);
+        }
+        finally
+        {
+            window.SetLoadedState(false);
+        }
+    }
+
+    [Theory]
+    [InlineData(24, false)]
+    [InlineData(900, false)]
+    [InlineData(24, true)]
+    [InlineData(900, true)]
+    public void ViewportRecycling_RebindsExistingTemplateSubtrees(double offset, bool mouseOver)
     {
         var templateBuildCount = 0;
         var template = new DataTemplate();
@@ -459,22 +717,218 @@ public class VirtualizationPipelineTests
         var host = Assert.IsType<VirtualizingStackPanel>(listBox.Host);
         Assert.True(listBox.PrepareCount > 0);
 
-        // First jump creates a second viewport, then leaves the first viewport's
-        // detached containers in the recycle pool.
-        host.SetVerticalOffset(900);
+        var generator = listBox.ItemContainerGenerator;
+        var outgoing = Assert.IsType<ContentPresenter>(generator.ContainerFromIndex(0));
+        if (mouseOver)
+            outgoing.SetIsMouseOver(true);
+        var initialBuildCount = templateBuildCount;
+        Assert.True(initialBuildCount > 0);
+        host.SetVerticalOffset(offset);
         host.Measure(new Size(320, 120));
         host.Arrange(new Rect(0, 0, 320, 120));
-        var buildsAfterFirstJump = templateBuildCount;
-        Assert.True(buildsAfterFirstJump > 0);
+
         Assert.True(listBox.ClearCount > 0);
+        Assert.Null(generator.ContainerFromIndex(0));
+        if (mouseOver)
+        {
+            Assert.Same(DependencyProperty.UnsetValue, generator.ItemFromContainer(outgoing));
+            Assert.Null(outgoing.VisualParent);
+            // Only the row holding input needs to stay out of the reuse pool.
+            Assert.InRange(templateBuildCount - Math.Max(initialBuildCount, host.Children.Count), 0, 1);
+        }
+        else
+        {
+            Assert.Equal(Math.Max(initialBuildCount, host.Children.Count), templateBuildCount);
+        }
+    }
 
-        // The next jump consumes that pool. Content changes directly from the old
-        // item to the new item under the same template, so no visual root is rebuilt.
-        host.SetVerticalOffset(1800);
-        host.Measure(new Size(320, 120));
-        host.Arrange(new Rect(0, 0, 320, 120));
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    public void RapidReverseScroll_ReusesTemplatesAndHonorsInputAndCleanup(
+        bool mouseOver, bool preciseGesture, bool mouseOverDuringCleanup)
+    {
+        using var inputHost = new CountingInputHost();
+        var window = inputHost.Self;
+        var viewport = new Size(320, 168);
+        var bounds = new Rect(0, 0, viewport.Width, viewport.Height);
+        var builds = 0;
+        var template = new DataTemplate();
+        template.SetVisualTree(() =>
+        {
+            builds++;
+            return new TextBlock();
+        });
+        var list = new TemplatePresenterVirtualizingItemsControl
+        {
+            ItemTemplate = template,
+            ItemsSource = Enumerable.Range(0, 200).Select(i => $"Item {i}").ToArray(),
+        };
+        VirtualizingPanel.SetCacheLength(list, new VirtualizationCacheLength(0.25));
+        VirtualizingPanel.SetCacheLengthUnit(list, VirtualizationCacheLengthUnit.Page);
+        window.Content = list;
+        window.SetLoadedState(true);
 
-        Assert.Equal(buildsAfterFirstJump, templateBuildCount);
+        try
+        {
+            list.Measure(viewport);
+            list.Arrange(bounds);
+            var panel = Assert.IsType<VirtualizingStackPanel>(list.Host);
+            var generator = list.ItemContainerGenerator;
+            panel.SetVerticalOffset(2400);
+            panel.Measure(viewport);
+            panel.Arrange(bounds);
+
+            var outgoing = Assert.IsType<ContentPresenter>(generator.ContainerFromIndex(100));
+            if (mouseOver)
+                outgoing.SetIsMouseOver(true);
+            if (preciseGesture)
+            {
+                const BindingFlags instanceFields = BindingFlags.Instance | BindingFlags.NonPublic;
+                var input = Assert.IsType<WindowInputDispatcher>(
+                    typeof(Window).GetField("_inputDispatcher", instanceFields)!.GetValue(window));
+                var routing = Assert.IsType<MouseWheelGestureRouting>(
+                    typeof(WindowInputDispatcher).GetField("_wheelGestureRouting", instanceFields)!.GetValue(input));
+                Assert.Same(outgoing, routing.ResolveTarget(outgoing, window, MouseWheelPhase.Began, MouseWheelPhase.None));
+                Assert.True(window.HasInputStateInSubtree(outgoing));
+            }
+            var kept = Assert.IsType<ContentPresenter>(generator.ContainerFromIndex(101));
+            var keptCleanupCalls = 0;
+            var outgoingCleanupCalls = 0;
+            VirtualizingStackPanel.AddCleanUpVirtualizedItemHandler(list, (_, args) =>
+            {
+                if (ReferenceEquals(args.UIElement, outgoing))
+                    outgoingCleanupCalls++;
+                if (ReferenceEquals(args.UIElement, kept))
+                {
+                    keptCleanupCalls++;
+                    args.Cancel = true;
+                    if (mouseOverDuringCleanup)
+                        outgoing.SetIsMouseOver(true);
+                }
+            });
+            int buildsBeforeReverse = builds;
+
+            panel.SetVerticalOffset(1200);
+            panel.Measure(viewport);
+            panel.Arrange(bounds);
+
+            Assert.Same(kept, generator.ContainerFromIndex(101));
+            Assert.Equal(1, keptCleanupCalls);
+            Assert.Equal(1, outgoingCleanupCalls);
+            for (int index = 50; index < 57; index++)
+            {
+                var row = Assert.IsType<ContentPresenter>(generator.ContainerFromIndex(index));
+                Assert.Equal($"Item {index}", row.Content);
+                Assert.Equal((index - 50) * 24, row.VisualBounds.Top);
+            }
+            if (mouseOver || preciseGesture || mouseOverDuringCleanup)
+            {
+                Assert.Same(DependencyProperty.UnsetValue, generator.ItemFromContainer(outgoing));
+                Assert.Null(outgoing.VisualParent);
+                Assert.InRange(builds - buildsBeforeReverse, 0, 1);
+            }
+            else
+            {
+                Assert.Equal(buildsBeforeReverse, builds);
+            }
+        }
+        finally
+        {
+            window.SetLoadedState(false);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FirstItemWithTemplate_SkipsFallbackContent(bool useContentControl)
+    {
+        FrameworkElement container = new ContentPresenter();
+        if (useContentControl)
+        {
+            var controlTemplate = new ControlTemplate(typeof(ContentControl));
+            controlTemplate.SetVisualTree(() => new ContentPresenter());
+            container = new ContentControl { Template = controlTemplate };
+        }
+
+        var item = new ItemWithFallbackText();
+        var text = new TextBlock { Text = "From the item template" };
+        var builds = 0;
+        var itemTemplate = new DataTemplate();
+        itemTemplate.SetVisualTree(() =>
+        {
+            builds++;
+            return text;
+        });
+        var itemsControl = new SingleContainerItemsControl(container)
+        {
+            ItemsPanel = new ItemsPanelTemplate { PanelType = typeof(VirtualizingStackPanel) },
+            ItemTemplate = itemTemplate,
+            ItemsSource = new[] { item }
+        };
+
+        itemsControl.Measure(new Size(320, 120));
+        itemsControl.Arrange(new Rect(0, 0, 320, 120));
+
+        Assert.Same(container, itemsControl.ItemContainerGenerator.ContainerFromIndex(0));
+        Assert.Same(item, text.DataContext);
+        Assert.Equal(1, builds);
+        Assert.Equal(0, item.FallbackTextRequests);
+    }
+
+    private sealed class SingleContainerItemsControl(FrameworkElement container) : ItemsControl
+    {
+        protected override FrameworkElement GetContainerForItem(object item) => container;
+    }
+
+    private sealed class ItemWithFallbackText
+    {
+        public int FallbackTextRequests { get; private set; }
+
+        public override string ToString()
+        {
+            FallbackTextRequests++;
+            return "Fallback";
+        }
+    }
+
+    [Fact]
+    public void ForwardScroll_CleanupMutationRebuildsTheWindowFromCurrentItems()
+    {
+        var items = new ObservableCollection<string>(Enumerable.Range(0, 200).Select(i => $"Item {i}"));
+        var control = new TemplatePresenterVirtualizingItemsControl { ItemsSource = items };
+        VirtualizingPanel.SetCacheLength(control, new VirtualizationCacheLength(0));
+        var viewport = new Size(320, 120);
+        control.Measure(viewport);
+        control.Arrange(new Rect(0, 0, viewport.Width, viewport.Height));
+        var host = Assert.IsType<VirtualizingStackPanel>(control.Host);
+        var generator = control.ItemContainerGenerator;
+        var mutationCount = 0;
+        VirtualizingStackPanel.AddCleanUpVirtualizedItemHandler(control, (_, _) =>
+        {
+            if (mutationCount == 0)
+            {
+                mutationCount++;
+                items.Insert(0, "Inserted during cleanup");
+            }
+        });
+
+        host.SetVerticalOffset(24);
+        host.Measure(viewport);
+        host.Arrange(new Rect(0, 0, viewport.Width, viewport.Height));
+
+        Assert.Equal(1, mutationCount);
+        var firstOriginal = Assert.IsType<ContentPresenter>(generator.ContainerFromIndex(1));
+        Assert.Equal("Item 0", firstOriginal.Content);
+        foreach (var presenter in host.Children.OfType<ContentPresenter>())
+        {
+            var index = generator.IndexFromContainer(presenter);
+            Assert.InRange(index, 0, items.Count - 1);
+            Assert.Equal(items[index], presenter.Content);
+        }
     }
 
     [Fact]
@@ -495,16 +949,15 @@ public class VirtualizationPipelineTests
         control.Arrange(new Rect(0, 0, 320, 120));
         var host = Assert.IsType<VirtualizingStackPanel>(control.Host);
         var firstViewport = host.Children.OfType<ContentPresenter>().ToArray();
-        Assert.NotEmpty(firstViewport);
-
-        host.SetVerticalOffset(900);
-        host.Measure(new Size(320, 120));
-        host.Arrange(new Rect(0, 0, 320, 120));
-        Assert.All(firstViewport, presenter => Assert.NotNull(presenter.Content));
+        host.Measure(new Size(320, 48));
+        host.Arrange(new Rect(0, 0, 320, 48));
+        var pooled = firstViewport.Where(presenter => presenter.VisualParent == null).ToArray();
+        Assert.NotEmpty(pooled);
+        Assert.All(pooled, presenter => Assert.NotNull(presenter.Content));
 
         control.ItemsSource = Array.Empty<string>();
 
-        Assert.All(firstViewport, presenter =>
+        Assert.All(pooled, presenter =>
         {
             Assert.Null(presenter.Content);
             Assert.Null(presenter.ContentTemplate);
@@ -560,8 +1013,7 @@ public class VirtualizationPipelineTests
         var host = Assert.IsType<VirtualizingStackPanel>(control.Host);
         Assert.All(host.Children.OfType<ContentPresenter>(), presenter => Assert.Same(styleA, presenter.Style));
 
-        // The first jump creates B containers and pools the A viewport. The second jump consumes
-        // those A containers; their old selected style must have been cleared before B is applied.
+        // Moving to the B items must replace the style chosen for the previous item.
         host.SetVerticalOffset(2400);
         host.Measure(new Size(320, 120));
         host.Arrange(new Rect(0, 0, 320, 120));
@@ -604,9 +1056,7 @@ public class VirtualizationPipelineTests
             firstViewport,
             presenter => Assert.Equal(1, presenter.ProbeChangeCount));
 
-        // The first disjoint jump pools the initial viewport and the second
-        // consumes it for different items. A fixed container style should stay
-        // attached throughout instead of being cleared and fully applied again.
+        // A fixed container style should stay attached across viewport changes.
         host.SetVerticalOffset(2400);
         host.Measure(new Size(320, 120));
         host.Arrange(new Rect(0, 0, 320, 120));

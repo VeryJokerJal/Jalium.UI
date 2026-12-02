@@ -230,8 +230,7 @@ public:
     /// (layoutKey, dpiScale, aaMode, hintingMode) so repeat frames skip
     /// layout->Draw + the per-glyph atlas walk — the dominant DrawText cost
     /// once the layout itself is cached. Entries are tagged with the atlas
-    /// generation and ignored after any Reset()/GrowAtlas() so stale atlas
-    /// UVs are never served.
+    /// generation and ignored when their atlas pixels cannot be retained.
     ///
     /// `aaMode` (JALIUM_TEXT_AA_*) and `hintingMode` (0=Auto, 1=Fixed,
     /// 2=Animated) come from the source TextFormat's per-element TextOptions
@@ -297,7 +296,10 @@ public:
     /// Must be called before rendering text in a frame. Returns true only when
     /// a CopyTextureRegion was recorded, allowing the renderer to distinguish
     /// read-only atlas sampling from an actual GPU mutation.
-    bool FlushToGpu(ID3D12GraphicsCommandList* cmdList);
+    /// The caller may supply a reusable upload buffer for the first copy of a
+    /// frame after waiting for the fence that protects that buffer.
+    bool FlushToGpu(ID3D12GraphicsCommandList* cmdList,
+                    ComPtr<ID3D12Resource>* frameUpload = nullptr);
 
     /// Moves upload allocations referenced by the currently open command list
     /// into the caller's frame-fence keepalive collection. FlushToGpu keeps the
@@ -369,8 +371,8 @@ public:
     /// Bytes of atlas texture memory currently packed (approximate: rows packed
     /// + current row partial column).
     int64_t GetPackedBytes() const {
-        int64_t wholeRows = static_cast<int64_t>(packY_) * atlasW_;
-        int64_t currentRowPartial = static_cast<int64_t>(packX_) * rowHeight_;
+        int64_t wholeRows = static_cast<int64_t>(packer_.y) * atlasW_;
+        int64_t currentRowPartial = static_cast<int64_t>(packer_.x) * packer_.height;
         return (wholeRows + currentRowPartial) * 4;  // RGBA8
     }
 
@@ -410,34 +412,19 @@ private:
 
     bool RasterizeGlyph(const GlyphKey& key, GlyphEntry& entry);
     bool AllocateAtlasRect(uint16_t w, uint16_t h, uint16_t& outX, uint16_t& outY);
-    bool EnsureUploadBuffer(uint32_t rowCount);
+    void ResetPacking();
+    bool EnsureUploadBuffer(UINT64 bytes, ComPtr<ID3D12Resource>& buffer);
     void QueueUploadBufferKeepaliveAfterCopy();
-    // Grow atlasTexture_/atlasBitmap_ to at least (reqW, reqH),
-    // capped at kMaxAtlasDim.  Preserves all already-packed glyph pixels.
-    // Safe to call only between frames or during batch-collect (before any
-    // SRV referencing atlasTexture_ has been recorded onto the open command
-    // list), so AllocateAtlasRect is the natural caller.
+    // Grow to fit the requested extent, up to kMaxAtlasDim on each
+    // axis. Preserves packed glyph pixels and runs only at a frame boundary.
     bool GrowAtlas(uint32_t reqW, uint32_t reqH);
 
-    // Re-packs the strikes used within the last kCompactKeepFrames frames into
-    // the front of the atlas (tallest first, which is what makes shelf packing
-    // efficient) and drops everything older. Pixels are memcpy'd from their old
-    // slot, so nothing is re-rasterized. Bumps the generation like Reset does —
-    // the caller must be at a frame boundary.
-    //
-    // This is what a zoom gesture needs: each zoom step interns a whole new set
-    // of (glyph, ppem) strikes, so the atlas fills with dozens of dead size
-    // buckets. Reset() reclaims them by throwing away the LIVE set too, so the
-    // frames right after it draw with half their glyphs missing — the flicker.
-    // Compaction reclaims exactly the dead ones.
-    //
-    // Returns false when the live set alone cannot be re-packed (nothing worth
-    // reclaiming), leaving the atlas untouched so the caller can Reset instead.
-    bool CompactAtlas();
+    // Re-packs individual strikes at a frame boundary. Whole-run masks
+    // return to the atlas on their next draw.
+    bool CompactAtlas(bool preserveAllStrikes = false);
 
     // Sums the packed area of strikes used within kCompactKeepFrames (live) and
-    // of everything older (dead). Drives both the growth target and the
-    // decision to compact.
+    // of everything older (dead).
     void MeasurePackedArea(uint64_t& liveArea, uint64_t& deadArea) const;
 
     // Frames whose strikes survive a compaction. 2 keeps the previous frame's
@@ -453,8 +440,8 @@ private:
     IDWriteFactory* dwriteFactory_;
     D3D12Backend* backend_;  // optional: when set, GrowAtlas retires old atlas/upload buffers through the backend's fence-tracked graveyard instead of dropping them via ComPtr operator= (which triggers D3D12 ERROR #921).
 
-    // Atlas texture — starts at kInitialAtlasDim and grows ×2 up to kMaxAtlasDim
-    // on overflow.  Sized lazily so an idle UI keeps a 1 MB atlas instead of 64 MB.
+    // Each texture dimension can double from kInitialAtlasDim to kMaxAtlasDim
+    // as glyphs are packed.
     static constexpr uint32_t kInitialAtlasDim = 256;
     static constexpr uint32_t kMaxAtlasDim = 4096;
     uint32_t atlasW_ = kInitialAtlasDim;
@@ -482,12 +469,8 @@ private:
     // Glyph cache (GlyphCacheValue holds a ComPtr to prevent dangling fontFace pointers)
     std::unordered_map<GlyphKey, GlyphCacheValue, GlyphKeyHash> cache_;
 
-    // Atlas generation: bumped on every Reset()/GrowAtlas() (anything that
-    // moves slots or changes atlas dimensions, invalidating cached UVs).
-    // The resolved-glyph cache tags entries with the generation they were
-    // built under and treats a mismatch as a miss — content-addressed key
-    // (no raw pointers) + generation guard makes stale-UV garbled text
-    // impossible by construction.
+    // Atlas mutations advance the generation. Only memos whose UVs have been
+    // updated to reference preserved pixels can move to the new generation.
     uint32_t atlasGeneration_ = 0;
 
     // Resolved-glyph memo: colour-neutral, origin-relative quads + decorations
@@ -496,16 +479,35 @@ private:
     // the screen-space origin, so the same shaped run hits across every
     // origin it appears at (scrolling, drag, animation) and across every
     // foreground colour.
+    struct AtlasTile {
+        uint16_t x, y, w, h;
+        uint64_t PaddedArea() const { return static_cast<uint64_t>(w + 2) * (h + 2); }
+    };
+    struct WholeRunMask {
+        AtlasTile tile;
+        std::vector<uint8_t> coverage;
+    };
     struct CachedGlyphRun {
         std::vector<GlyphQuadInstance> instances;  // posX/posY = layout-local; colour unset
         std::vector<TextDecorationRect> decos;     // x/y = layout-local; colour unset
+        // One mask per quad for fully covered layouts. Retaining the grayscale
+        // bytes lets these quads regain slots without another DirectWrite call.
+        std::vector<WholeRunMask> masks;
+        size_t maskBytes = 0;
+        uint32_t uvWidth = 0, uvHeight = 0;
         bool requiresSmoothSampling = false;
         uint32_t gen = 0;
     };
+    void WriteWholeRunMask(const AtlasTile& tile, const uint8_t* coverage);
+    bool RestoreWholeRunMasks(CachedGlyphRun& run);
+
     struct InstNode { uint64_t key; CachedGlyphRun run; };
+    void EraseCachedRun(std::list<InstNode>::iterator node);
     std::list<InstNode> instLru_;
     std::unordered_map<uint64_t, std::list<InstNode>::iterator> instMap_;
+    size_t instMaskBytes_ = 0;
     static constexpr size_t kInstCacheCap = 4096;
+    static constexpr size_t kInstMaskByteCap = static_cast<size_t>(kMaxAtlasDim) * kMaxAtlasDim;
 
     static uint64_t HashInstanceKey(uint64_t layoutKey,
                                     float dpiScale,
@@ -521,15 +523,22 @@ private:
                                     // leaves the hash exactly as it was.
                                     const int16_t* xformQ = nullptr) noexcept;
 
-    // Simple row-based atlas packer
-    uint16_t packX_ = 0;
-    uint16_t packY_ = 0;
-    uint16_t rowHeight_ = 0;
+    struct AtlasPacker {
+        uint16_t x = 0, y = 0, height = 0;
+        uint32_t UsedRows() const { return y + height; }
+        bool Allocate(uint32_t atlasW, uint32_t atlasH, AtlasTile& tile);
+    };
+    AtlasPacker packer_;
+    // Physical area occupied by whole-run masks, including masks whose memo
+    // was evicted or whose layout was incomplete.
+    uint64_t wholeRunArea_ = 0;
 
     // Dirty tracking for upload
     bool dirty_ = false;
     uint16_t dirtyMinY_ = UINT16_MAX;
     uint16_t dirtyMaxY_ = 0;
+    uint16_t preservedWidth_ = 0;
+    uint16_t preservedRows_ = 0;
 
     // Current resource state for barrier tracking
     D3D12_RESOURCE_STATES atlasState_ = D3D12_RESOURCE_STATE_COMMON;

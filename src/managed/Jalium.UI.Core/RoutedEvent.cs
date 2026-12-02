@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+
 namespace Jalium.UI;
 
 /// <summary>
@@ -27,6 +29,21 @@ public enum RoutingStrategy
 public sealed class RoutedEvent
 {
     private static int _globalIndex;
+    private bool _hasClassHandlers;
+    private ConcurrentDictionary<Type, bool>? _mouseButtonHandlerCache;
+
+    internal bool HasClassHandlers => Volatile.Read(ref _hasClassHandlers);
+
+    internal ConcurrentDictionary<Type, bool> GetMouseButtonHandlerCache() =>
+        LazyInitializer.EnsureInitialized(ref _mouseButtonHandlerCache, static () => new ConcurrentDictionary<Type, bool>());
+
+    internal void NotifyClassHandlerRegistered()
+    {
+        Volatile.Write(ref _hasClassHandlers, true);
+        // Replace the cache after publishing the registration so any lookup
+        // using the new cache can see the handlers.
+        Volatile.Write(ref _mouseButtonHandlerCache, null);
+    }
 
     /// <summary>
     /// Gets the name of the routed event.

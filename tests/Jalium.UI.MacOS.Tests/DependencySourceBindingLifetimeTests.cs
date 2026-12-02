@@ -1,4 +1,3 @@
-using System.Reflection;
 using System.Runtime.CompilerServices;
 using Jalium.UI.Controls;
 using Jalium.UI.Data;
@@ -73,13 +72,8 @@ public sealed class DependencySourceBindingLifetimeTests
         return new(target);
     }
 
-    private static int Subscribers(DependencyObject source)
-    {
-        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
-        var state = typeof(DependencyObject).GetField("_optionalState", flags)!.GetValue(source);
-        return state is null ? 0 : (state.GetType().GetField("PropertyChanged", flags)!.GetValue(state)
-            as Delegate)?.GetInvocationList().Length ?? 0;
-    }
+    private static int Subscribers(DependencyObject source) =>
+        DependencyObjectSubscriptionProbe.Count(source, "PropertyChangedInternal");
     private static void Collect() { GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); }
 
     private sealed class Node : DependencyObject

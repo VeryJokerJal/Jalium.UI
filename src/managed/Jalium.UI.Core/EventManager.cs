@@ -109,6 +109,7 @@ public static class EventManager
             // queried. Registration is rare, so invalidating the small cache is
             // cheaper and simpler than finding every assignable target key.
             _resolvedClassHandlers.Clear();
+            routedEvent.NotifyClassHandlerRegistered();
         }
     }
 
@@ -117,6 +118,9 @@ public static class EventManager
     /// </summary>
     internal static ClassHandlerInfo[] GetClassHandlers(RoutedEvent routedEvent, Type targetType)
     {
+        if (!routedEvent.HasClassHandlers)
+            return Array.Empty<ClassHandlerInfo>();
+
         var key = (routedEvent, targetType);
         if (_resolvedClassHandlers.TryGetValue(key, out var cached))
         {
@@ -131,13 +135,7 @@ public static class EventManager
                 return cached;
             }
 
-            if (!_classHandlers.TryGetValue(routedEvent, out var handlers))
-            {
-                return _resolvedClassHandlers.GetOrAdd(
-                    key,
-                    static _ => Array.Empty<ClassHandlerInfo>());
-            }
-
+            var handlers = _classHandlers[routedEvent];
             int matchingCount = 0;
             foreach (var handler in handlers)
             {

@@ -167,6 +167,9 @@ public static class CssMotionPath
     }
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<UIElement, MotionTransformState> s_transforms = new();
 
+    internal static bool HasActivePose(DependencyObject owner) =>
+        owner is UIElement element && s_transforms.TryGetValue(element, out var state) && state.Pose is not null;
+
     internal static object? CoerceRenderTransform(DependencyObject owner, object? value)
     {
         if (owner is not UIElement element || !s_transforms.TryGetValue(element, out var state) || state.Pose is null)

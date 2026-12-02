@@ -18,6 +18,10 @@ internal sealed record CssRenderingFace(string? Family, int Weight, CssUnicodeRa
 internal sealed record CssFontRenderingPlan(long RequestId, int MetricsFace, CssRenderingFace[] Faces)
 {
     private const string Prefix = "\u0002css-font-plan:";
+
+    // A plan can be nested inside font features or a width adjustment.
+    internal static bool MayContainPlan(string source) => source.Contains(Prefix, StringComparison.Ordinal);
+
     internal string Encode()
     {
         using var stream = new MemoryStream();
@@ -42,7 +46,10 @@ internal sealed record CssFontRenderingPlan(long RequestId, int MetricsFace, Css
 
     internal static bool TryDecode(string source, out CssFontRenderingPlan plan)
     {
-        plan = null!; source = CssFontFaces.Unblock(source);
+        plan = null!;
+        if (!MayContainPlan(source)) return false;
+
+        source = CssFontFaces.Unblock(source);
         if (FontFeatureRenderingSource.TryUnwrap(source, out _, out var featureFamily)) source = featureFamily;
         if (FontWidthRenderingSource.TryUnwrap(source, out _, out var familySource)) source = familySource;
         if (!source.StartsWith(Prefix, StringComparison.Ordinal) || source.Length > 4 * 1024 * 1024) return false;

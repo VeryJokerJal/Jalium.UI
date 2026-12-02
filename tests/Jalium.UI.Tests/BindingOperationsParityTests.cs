@@ -28,6 +28,30 @@ public sealed class BindingOperationsParityTests
     }
 
     [Fact]
+    public void UpdatingBoundPropertyHonorsNewAccessorAndPath()
+    {
+        var target = new BindingTarget();
+        var source = new ReboundReadModel();
+        var binding = new Binding(nameof(ReboundReadModel.Label)) { Source = source };
+        var expression = BindingOperations.SetBinding(target, BindingTarget.ValueProperty, binding);
+        Assert.Equal("label", target.Value);
+
+        PropertyAccessorRegistry.Register(typeof(ReboundReadModel), nameof(ReboundReadModel.Label), _ => "registered");
+        expression.UpdateTarget();
+        Assert.Equal("registered", target.Value);
+
+        binding.Path = new PropertyPath(nameof(ReboundReadModel.Alternate));
+        expression.UpdateTarget();
+        Assert.Equal("alternate", target.Value);
+    }
+
+    private sealed class ReboundReadModel
+    {
+        public string Label => "label";
+        public string Alternate => "alternate";
+    }
+
+    [Fact]
     public void CollectionSynchronizationUsesTheRegisteredContextAndCallback()
     {
         IEnumerable collection = new List<int> { 1, 2 };

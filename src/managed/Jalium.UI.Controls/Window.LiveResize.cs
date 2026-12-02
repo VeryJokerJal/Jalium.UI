@@ -18,7 +18,7 @@ public partial class Window
         if (edge is < 1 or > 8 || Handle == 0 ||
             (_nativeResizeEdgeHintPublished && _nativeResizeEdge == edge))
             return;
-        if (SetLiveResizeEdgeProperty(Handle, LiveResizeEdgeProperty, edge))
+        if (SetWin32WindowProperty(Handle, LiveResizeEdgeProperty, edge))
         {
             _nativeResizeEdge = edge;
             _nativeResizeEdgeHintPublished = true;
@@ -28,17 +28,17 @@ public partial class Window
     private void ClearLiveResizeEdge()
     {
         if (_nativeResizeEdgeHintPublished && Handle != 0)
-            _ = RemoveLiveResizeEdgeProperty(Handle, LiveResizeEdgeProperty);
+            _ = RemoveWin32WindowProperty(Handle, LiveResizeEdgeProperty);
         _nativeResizeEdge = 0;
         _nativeResizeEdgeHintPublished = false;
     }
 
     [LibraryImport("user32.dll", EntryPoint = "SetPropW", StringMarshalling = StringMarshalling.Utf16)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SetLiveResizeEdgeProperty(nint window, string name, nint edge);
+    private static partial bool SetWin32WindowProperty(nint window, string name, nint value);
 
     [LibraryImport("user32.dll", EntryPoint = "RemovePropW", StringMarshalling = StringMarshalling.Utf16)]
-    private static partial nint RemoveLiveResizeEdgeProperty(nint window, string name);
+    private static partial nint RemoveWin32WindowProperty(nint window, string name);
 
     internal static int ComputeLiveResizePreservation(
         (int left, int top, int right, int bottom) oldClient,

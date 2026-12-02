@@ -525,6 +525,13 @@ public abstract class DrawingContext : DispatcherObject, IDisposable, IClipDrawi
     /// <param name="clipGeometry">The clipping geometry.</param>
     public abstract void PushClip(Geometry clipGeometry);
 
+    internal virtual void PushRectangleClip(Rect bounds)
+    {
+        var geometry = new RectangleGeometry(bounds);
+        geometry.Freeze();
+        PushClip(geometry);
+    }
+
     /// <summary>
     /// Pushes an opacity value onto the opacity stack.
     /// </summary>
@@ -1430,7 +1437,12 @@ public sealed class RectangleGeometry : Geometry
 
     private CornerRadius _cornerRadius;
     private ClipEdges _boundsClipEdges = ClipEdges.All;
-    private Rect _boundsClipRect = Rect.Empty;
+    // Temporary rectangular clips keep their constructor value here until a
+    // dependency-property operation or explicit layout bounds needs this storage.
+    private Rect _rectOrBoundsClipRect;
+    private bool _hasBoundsClipRect;
+
+    internal Rect DeferredRectangleValue => _rectOrBoundsClipRect;
 
     /// <summary>
     /// Identifies which sides of <see cref="Rect"/> act as clip boundaries.
@@ -1454,11 +1466,13 @@ public sealed class RectangleGeometry : Geometry
     /// </summary>
     internal Rect BoundsClipRect
     {
-        get => _boundsClipRect;
+        get => _hasBoundsClipRect ? _rectOrBoundsClipRect : Rect.Empty;
         set
         {
             WritePreamble();
-            _boundsClipRect = value;
+            MaterializeDeferredDrawingValues();
+            _rectOrBoundsClipRect = value;
+            _hasBoundsClipRect = true;
             WritePostscript();
         }
     }
@@ -1468,8 +1482,17 @@ public sealed class RectangleGeometry : Geometry
     /// </summary>
     public Rect Rect
     {
-        get => (Rect)GetValue(RectProperty)!;
+        get => CanReadDeferredDrawingValues ? DeferredRectangleValue : (Rect)GetValue(RectProperty)!;
         set { SetValue(RectProperty, value); WritePostscript(); }
+    }
+
+    /// <inheritdoc />
+    public override object? GetValue(DependencyProperty dp)
+    {
+        if (ReferenceEquals(dp, RectProperty))
+            MaterializeDeferredDrawingValues();
+
+        return base.GetValue(dp);
     }
 
     /// <summary>
@@ -1528,7 +1551,14 @@ public sealed class RectangleGeometry : Geometry
     /// <param name="rect">The rectangle.</param>
     public RectangleGeometry(Rect rect)
     {
-        Rect = rect;
+        InitializeDeferredRectangle(rect);
+        WritePostscript();
+    }
+
+    internal void InitializeDeferredRectangle(Rect rect)
+    {
+        _rectOrBoundsClipRect = rect;
+        InitializeDeferredDrawingValues(RectProperty);
     }
 
     /// <summary>
@@ -1760,7 +1790,8 @@ public sealed class RectangleGeometry : Geometry
         var rectangle = (RectangleGeometry)source;
         _cornerRadius = rectangle._cornerRadius;
         _boundsClipEdges = rectangle._boundsClipEdges;
-        _boundsClipRect = rectangle._boundsClipRect;
+        _rectOrBoundsClipRect = rectangle._rectOrBoundsClipRect;
+        _hasBoundsClipRect = rectangle._hasBoundsClipRect;
     }
 
     protected override void CloneCurrentValueCore(Freezable source)
@@ -1769,7 +1800,8 @@ public sealed class RectangleGeometry : Geometry
         var rectangle = (RectangleGeometry)source;
         _cornerRadius = rectangle._cornerRadius;
         _boundsClipEdges = rectangle._boundsClipEdges;
-        _boundsClipRect = rectangle._boundsClipRect;
+        _rectOrBoundsClipRect = rectangle._rectOrBoundsClipRect;
+        _hasBoundsClipRect = rectangle._hasBoundsClipRect;
     }
 }
 
@@ -2329,6 +2361,12 @@ public enum FillRule
 /// </summary>
 public sealed class PathGeometry : Geometry
 {
+    private bool _canReuseBakedSnapshot;
+    private PathGeometry? _bakedSnapshot;
+    private PathGeometry? _flattenedFillHitPath;
+
+    internal uint RenderRevision { get; private set; }
+
     public static readonly DependencyProperty FiguresProperty =
         DependencyProperty.Register(nameof(Figures), typeof(PathFigureCollection), typeof(PathGeometry),
             new PropertyMetadata(null));
@@ -2365,10 +2403,7 @@ public sealed class PathGeometry : Geometry
         set
         {
             ArgumentNullException.ThrowIfNull(value);
-            PathFigureCollection? old = (PathFigureCollection?)GetValue(FiguresProperty);
-            OnFreezablePropertyChanged(old, value, FiguresProperty);
             SetValue(FiguresProperty, value);
-            WritePostscript();
         }
     }
 
@@ -2378,7 +2413,7 @@ public sealed class PathGeometry : Geometry
     public FillRule FillRule
     {
         get => (FillRule)GetValue(FillRuleProperty)!;
-        set { SetValue(FillRuleProperty, value); WritePostscript(); }
+        set => SetValue(FillRuleProperty, value);
     }
 
     /// <inheritdoc />
@@ -2801,72 +2836,94 @@ public sealed class PathGeometry : Geometry
     /// <inheritdoc />
     public override bool FillContains(Point point)
     {
+        if (!double.IsFinite(point.X) || !double.IsFinite(point.Y)) return false;
+
         // Ray-casting algorithm: cast a horizontal ray from point to the right.
         // Count crossings and track signed winding number for Nonzero fill rule.
-        var flat = MayHaveCurves() ? GetFlattenedPathGeometry() : this;
-        if (!double.IsFinite(point.X) || !double.IsFinite(point.Y)) return false;
+        var flat = GetFillHitPath();
         int crossings = 0;
         int winding = 0;
         bool boundary = false;
 
-        foreach (var figure in flat.Figures)
+        var figures = flat.Figures;
+        for (int figureIndex = 0; figureIndex < figures.Count; figureIndex++)
         {
+            var figure = figures[figureIndex];
             if (!figure.IsFilled) continue;
 
-            var pts = new List<Point> { figure.StartPoint };
-            foreach (var seg in figure.Segments)
+            var first = figure.StartPoint;
+            var previous = first;
+            var segments = figure.Segments;
+            for (int segmentIndex = 0; segmentIndex < segments.Count; segmentIndex++)
             {
-                if (seg is LineSegment ls) pts.Add(ls.Point);
-                else if (seg is PolyLineSegment pls) pts.AddRange(pls.Points);
+                var segment = segments[segmentIndex];
+                if (segment is LineSegment line)
+                {
+                    var end = line.Point;
+                    TestEdge(previous, end);
+                    previous = end;
+                }
+                else if (segment is PolyLineSegment polyLine)
+                {
+                    var points = polyLine.Points;
+                    for (int i = 0; i < points.Count; i++)
+                    {
+                        var end = points[i];
+                        TestEdge(previous, end);
+                        previous = end;
+                    }
+                }
             }
 
             // Filled figures close implicitly. IsClosed controls the stroke's
-            // last edge and must not change fill hit testing.
-            if (pts.Count > 1)
-            {
-                var first = pts[0];
-                var last = pts[^1];
-                if (Math.Abs(first.X - last.X) > 1e-10 || Math.Abs(first.Y - last.Y) > 1e-10)
-                    pts.Add(first);
-            }
-
-            for (int i = 0; i < pts.Count - 1; i++)
-            {
-                var a = pts[i];
-                var b = pts[i + 1];
-                if (point.X >= Math.Min(a.X, b.X) && point.X <= Math.Max(a.X, b.X) &&
-                    point.Y >= Math.Min(a.Y, b.Y) && point.Y <= Math.Max(a.Y, b.Y))
-                {
-                    var cross = (point.X - a.X) * (b.Y - a.Y) - (point.Y - a.Y) * (b.X - a.X);
-                    boundary |= Math.Abs(cross) <= 1e-10 * Distance(a, b);
-                }
-
-                // Check if the ray from point going right crosses edge (a, b)
-                if (a.Y <= point.Y && b.Y > point.Y)
-                {
-                    // Upward crossing (bottom to top in screen coords)
-                    var xIntersect = a.X + (point.Y - a.Y) / (b.Y - a.Y) * (b.X - a.X);
-                    if (point.X < xIntersect)
-                    {
-                        crossings++;
-                        winding++;
-                    }
-                }
-                else if (b.Y <= point.Y && a.Y > point.Y)
-                {
-                    // Downward crossing (top to bottom in screen coords)
-                    var xIntersect = a.X + (point.Y - a.Y) / (b.Y - a.Y) * (b.X - a.X);
-                    if (point.X < xIntersect)
-                    {
-                        crossings++;
-                        winding--;
-                    }
-                }
-            }
+            // last edge.
+            if (Math.Abs(first.X - previous.X) > 1e-10 || Math.Abs(first.Y - previous.Y) > 1e-10)
+                TestEdge(previous, first);
         }
 
         var inside = FillRule == FillRule.EvenOdd ? crossings % 2 != 0 : winding != 0;
         return inside || (boundary && GeometryBoolean.BoundaryContains(flat, point));
+
+        void TestEdge(Point a, Point b)
+        {
+            if (point.X >= Math.Min(a.X, b.X) && point.X <= Math.Max(a.X, b.X) &&
+                point.Y >= Math.Min(a.Y, b.Y) && point.Y <= Math.Max(a.Y, b.Y))
+            {
+                var cross = (point.X - a.X) * (b.Y - a.Y) - (point.Y - a.Y) * (b.X - a.X);
+                boundary |= Math.Abs(cross) <= 1e-10 * Distance(a, b);
+            }
+
+            if (a.Y <= point.Y && b.Y > point.Y)
+            {
+                var xIntersect = a.X + (point.Y - a.Y) / (b.Y - a.Y) * (b.X - a.X);
+                if (point.X < xIntersect)
+                {
+                    crossings++;
+                    winding++;
+                }
+            }
+            else if (b.Y <= point.Y && a.Y > point.Y)
+            {
+                var xIntersect = a.X + (point.Y - a.Y) / (b.Y - a.Y) * (b.X - a.X);
+                if (point.X < xIntersect)
+                {
+                    crossings++;
+                    winding--;
+                }
+            }
+        }
+    }
+
+    private PathGeometry GetFillHitPath()
+    {
+        if (Volatile.Read(ref _flattenedFillHitPath) is { } cached) return cached;
+        if (!MayHaveCurves()) return this;
+
+        // Keep the default-tolerance path private so hit testing can reuse it
+        // for the lifetime of the current geometry, including frozen clips.
+        var flat = GetFlattenedPathGeometry();
+        if (IsFrozen && !flat.TryFreeze()) return flat;
+        return Interlocked.CompareExchange(ref _flattenedFillHitPath, flat, null) ?? flat;
     }
 
     /// <summary>
@@ -2897,6 +2954,7 @@ public sealed class PathGeometry : Geometry
         tolerance = AbsoluteTolerance(tolerance, toleranceType);
         if (tolerance == 0) tolerance = 1e-6;
         var result = new PathGeometry { FillRule = FillRule };
+        List<Point>? curvePoints = null;
 
         foreach (var figure in Figures)
         {
@@ -2924,77 +2982,13 @@ public sealed class PathGeometry : Geometry
                         if (poly.Points.Count > 0) currentPoint = poly.Points[^1];
                         break;
 
-                    case BezierSegment bezier:
-                    {
-                        var pts = new List<Point>();
-                        FlattenCubicBezier(pts, currentPoint, bezier.Point1, bezier.Point2, bezier.Point3, tolerance, 0);
-                        foreach (var pt in pts)
-                            newFigure.Segments.Add(new LineSegment(pt, bezier.IsStroked));
-                        currentPoint = bezier.Point3;
+                    default:
+                        curvePoints ??= new();
+                        curvePoints.Clear();
+                        currentPoint = FlattenSegment(segment, currentPoint, tolerance, curvePoints);
+                        foreach (var point in curvePoints)
+                            newFigure.Segments.Add(new LineSegment(point, segment.IsStroked));
                         break;
-                    }
-
-                    case PolyBezierSegment polyBez:
-                    {
-                        var bpts = polyBez.Points;
-                        for (int i = 0; i + 2 < bpts.Count; i += 3)
-                        {
-                            var pts = new List<Point>();
-                            FlattenCubicBezier(pts, currentPoint, bpts[i], bpts[i + 1], bpts[i + 2], tolerance, 0);
-                            foreach (var pt in pts)
-                                newFigure.Segments.Add(new LineSegment(pt, polyBez.IsStroked));
-                            currentPoint = bpts[i + 2];
-                        }
-                        break;
-                    }
-
-                    case QuadraticBezierSegment quad:
-                    {
-                        // Promote to cubic
-                        var cp1 = new Point(
-                            currentPoint.X + 2.0 / 3.0 * (quad.Point1.X - currentPoint.X),
-                            currentPoint.Y + 2.0 / 3.0 * (quad.Point1.Y - currentPoint.Y));
-                        var cp2 = new Point(
-                            quad.Point2.X + 2.0 / 3.0 * (quad.Point1.X - quad.Point2.X),
-                            quad.Point2.Y + 2.0 / 3.0 * (quad.Point1.Y - quad.Point2.Y));
-                        var pts = new List<Point>();
-                        FlattenCubicBezier(pts, currentPoint, cp1, cp2, quad.Point2, tolerance, 0);
-                        foreach (var pt in pts)
-                            newFigure.Segments.Add(new LineSegment(pt, quad.IsStroked));
-                        currentPoint = quad.Point2;
-                        break;
-                    }
-
-                    case PolyQuadraticBezierSegment polyQuad:
-                    {
-                        var qpts = polyQuad.Points;
-                        for (int i = 0; i + 1 < qpts.Count; i += 2)
-                        {
-                            var ctrl = qpts[i];
-                            var end = qpts[i + 1];
-                            var cp1 = new Point(
-                                currentPoint.X + 2.0 / 3.0 * (ctrl.X - currentPoint.X),
-                                currentPoint.Y + 2.0 / 3.0 * (ctrl.Y - currentPoint.Y));
-                            var cp2 = new Point(
-                                end.X + 2.0 / 3.0 * (ctrl.X - end.X),
-                                end.Y + 2.0 / 3.0 * (ctrl.Y - end.Y));
-                            var pts = new List<Point>();
-                            FlattenCubicBezier(pts, currentPoint, cp1, cp2, end, tolerance, 0);
-                            foreach (var pt in pts)
-                                newFigure.Segments.Add(new LineSegment(pt, polyQuad.IsStroked));
-                            currentPoint = end;
-                        }
-                        break;
-                    }
-
-                    case ArcSegment arc:
-                    {
-                        var pts = FlattenArc(currentPoint, arc, tolerance);
-                        foreach (var pt in pts)
-                            newFigure.Segments.Add(new LineSegment(pt, arc.IsStroked));
-                        currentPoint = arc.Point;
-                        break;
-                    }
                 }
                 for (int index = countBefore; index < newFigure.Segments.Count; ++index)
                     newFigure.Segments[index].IsSmoothJoin = segment.IsSmoothJoin ||
@@ -3005,6 +2999,66 @@ public sealed class PathGeometry : Geometry
         }
 
         return result;
+    }
+
+    internal static Point FlattenSegment(PathSegment segment, Point start, double tolerance, List<Point> points)
+    {
+        switch (segment)
+        {
+            case LineSegment line:
+                points.Add(line.Point);
+                return line.Point;
+
+            case PolyLineSegment poly:
+                points.AddRange(poly.Points);
+                return poly.Points.Count > 0 ? poly.Points[^1] : start;
+
+            case BezierSegment bezier:
+                FlattenCubicBezier(points, start, bezier.Point1, bezier.Point2, bezier.Point3, tolerance, 0);
+                return bezier.Point3;
+
+            case PolyBezierSegment polyBezier:
+            {
+                var controls = polyBezier.Points;
+                for (int i = 0; i + 2 < controls.Count; i += 3)
+                {
+                    FlattenCubicBezier(points, start, controls[i], controls[i + 1], controls[i + 2], tolerance, 0);
+                    start = controls[i + 2];
+                }
+                return start;
+            }
+
+            case QuadraticBezierSegment quadratic:
+                FlattenQuadraticBezier(points, start, quadratic.Point1, quadratic.Point2, tolerance);
+                return quadratic.Point2;
+
+            case PolyQuadraticBezierSegment polyQuadratic:
+            {
+                var controls = polyQuadratic.Points;
+                for (int i = 0; i + 1 < controls.Count; i += 2)
+                {
+                    FlattenQuadraticBezier(points, start, controls[i], controls[i + 1], tolerance);
+                    start = controls[i + 1];
+                }
+                return start;
+            }
+
+            case ArcSegment arc:
+                FlattenArc(points, start, arc, tolerance);
+                return arc.Point;
+        }
+        return start;
+    }
+
+    private static void FlattenQuadraticBezier(List<Point> points, Point start, Point control, Point end, double tolerance)
+    {
+        var first = new Point(
+            start.X + 2.0 / 3.0 * (control.X - start.X),
+            start.Y + 2.0 / 3.0 * (control.Y - start.Y));
+        var second = new Point(
+            end.X + 2.0 / 3.0 * (control.X - end.X),
+            end.Y + 2.0 / 3.0 * (control.Y - end.Y));
+        FlattenCubicBezier(points, start, first, second, end, tolerance, 0);
     }
 
     private static void FlattenCubicBezier(List<Point> points, Point p0, Point p1, Point p2, Point p3,
@@ -3054,20 +3108,18 @@ public sealed class PathGeometry : Geometry
         FlattenCubicBezier(points, mid, m123, m23, p3, tolerance, depth + 1);
     }
 
-    private static List<Point> FlattenArc(Point start, ArcSegment arc, double tolerance)
+    private static void FlattenArc(List<Point> points, Point start, ArcSegment arc, double tolerance)
     {
-        var points = new List<Point>();
         if (!GeometryArc.TryCreate(start, arc, out var parameters))
         {
             points.Add(arc.Point);
-            return points;
+            return;
         }
         var errorRatio = Math.Clamp(tolerance / Math.Max(parameters.RadiusX, parameters.RadiusY), 1e-300, 2);
         var step = errorRatio < 1e-4 ? 2 * Math.Sqrt(2 * errorRatio) : 2 * Math.Acos(1 - errorRatio);
         var segments = (int)Math.Clamp(Math.Ceiling(Math.Abs(parameters.SweepAngle) / step), 1, 65536);
         for (var index = 1; index <= segments; index++)
             points.Add(index == segments ? arc.Point : parameters.PointAt(index / (double)segments));
-        return points;
     }
 
     public new PathGeometry Clone() => (PathGeometry)base.Clone();
@@ -3078,9 +3130,58 @@ public sealed class PathGeometry : Geometry
 
     protected override Freezable CreateInstanceCore() => new PathGeometry();
 
+    protected override void OnPropertyChanged(DependencyPropertyChangedEventArgs e)
+    {
+        bool figuresChanged = ReferenceEquals(e.Property, FiguresProperty);
+        if (figuresChanged)
+            OnFreezablePropertyChanged(e.OldValue as DependencyObject, e.NewValue as DependencyObject, FiguresProperty);
+
+        base.OnPropertyChanged(e);
+
+        if (figuresChanged || ReferenceEquals(e.Property, FillRuleProperty))
+            WritePostscript();
+    }
+
     protected override void OnChanged()
     {
+        RenderRevision = unchecked(RenderRevision + 1);
+        _canReuseBakedSnapshot = false;
+        _bakedSnapshot = null;
+        Volatile.Write(ref _flattenedFillHitPath, null);
         base.OnChanged();
+    }
+
+    protected override bool FreezeCore(bool isChecking)
+    {
+        if (!base.FreezeCore(isChecking)) return false;
+        if (!isChecking)
+        {
+            // The cached path for a mutable geometry belongs to its UI thread.
+            // A frozen geometry may be read by any thread.
+            Volatile.Write(ref _flattenedFillHitPath, null);
+        }
+        return true;
+    }
+
+    // Only framework-baked paths opt in. An edit to a published RenderedGeometry
+    // may introduce arbitrary values, so that instance resumes ordinary snapshotting.
+    internal void EnableBakedSnapshotReuse() => _canReuseBakedSnapshot = true;
+
+    internal PathGeometry? GetBakedSnapshot()
+    {
+        if (!_canReuseBakedSnapshot)
+            return null;
+
+        if (_bakedSnapshot is null)
+        {
+            var snapshot = CloneCurrentValue();
+            if (!snapshot.TryFreeze())
+                return null;
+
+            _bakedSnapshot = snapshot;
+        }
+
+        return _bakedSnapshot;
     }
 
     /// <inheritdoc />
@@ -3127,7 +3228,7 @@ public sealed class PathFigure : Animatable, IFormattable
     public Point StartPoint
     {
         get => (Point)GetValue(StartPointProperty)!;
-        set { SetValue(StartPointProperty, value); WritePostscript(); }
+        set => SetValue(StartPointProperty, value);
     }
 
     /// <summary>
@@ -3139,10 +3240,7 @@ public sealed class PathFigure : Animatable, IFormattable
         set
         {
             ArgumentNullException.ThrowIfNull(value);
-            PathSegmentCollection? old = (PathSegmentCollection?)GetValue(SegmentsProperty);
-            OnFreezablePropertyChanged(old, value, SegmentsProperty);
             SetValue(SegmentsProperty, value);
-            WritePostscript();
         }
     }
 
@@ -3152,7 +3250,7 @@ public sealed class PathFigure : Animatable, IFormattable
     public bool IsClosed
     {
         get => (bool)GetValue(IsClosedProperty)!;
-        set { SetValue(IsClosedProperty, value); WritePostscript(); }
+        set => SetValue(IsClosedProperty, value);
     }
 
     /// <summary>
@@ -3161,7 +3259,7 @@ public sealed class PathFigure : Animatable, IFormattable
     public bool IsFilled
     {
         get => (bool)GetValue(IsFilledProperty)!;
-        set { SetValue(IsFilledProperty, value); WritePostscript(); }
+        set => SetValue(IsFilledProperty, value);
     }
 
     /// <summary>
@@ -3198,6 +3296,15 @@ public sealed class PathFigure : Animatable, IFormattable
         var geometry = new PathGeometry(new[] { Clone() });
         PathGeometry flattened = geometry.GetFlattenedPathGeometry(tolerance, type);
         return flattened.Figures.Count == 0 ? new PathFigure() : flattened.Figures[0].Clone();
+    }
+
+    protected override void OnPropertyChanged(DependencyPropertyChangedEventArgs e)
+    {
+        if (ReferenceEquals(e.Property, SegmentsProperty))
+            OnFreezablePropertyChanged(e.OldValue as DependencyObject, e.NewValue as DependencyObject, SegmentsProperty);
+
+        base.OnPropertyChanged(e);
+        WritePostscript();
     }
 
     public new PathFigure Clone() => (PathFigure)base.Clone();
@@ -3292,13 +3399,30 @@ public abstract class PathSegment : Animatable
     public bool IsStroked
     {
         get => (bool)GetValue(IsStrokedProperty)!;
-        set { SetValue(IsStrokedProperty, value); WritePostscript(); }
+        set
+        {
+            if (this is not LineSegment line || !line.TrySetDeferredFlag(IsStrokedProperty, value))
+                SetValue(IsStrokedProperty, value);
+        }
     }
 
     public bool IsSmoothJoin
     {
         get => (bool)GetValue(IsSmoothJoinProperty)!;
-        set { SetValue(IsSmoothJoinProperty, value); WritePostscript(); }
+        set
+        {
+            if (this is not LineSegment line || !line.TrySetDeferredFlag(IsSmoothJoinProperty, value))
+                SetValue(IsSmoothJoinProperty, value);
+        }
+    }
+
+    protected override void OnPropertyChanged(DependencyPropertyChangedEventArgs e)
+    {
+        if (e.OldValue is PointCollection || e.NewValue is PointCollection)
+            OnFreezablePropertyChanged(e.OldValue as DependencyObject, e.NewValue as DependencyObject, e.Property);
+
+        base.OnPropertyChanged(e);
+        WritePostscript();
     }
 
     public new PathSegment Clone() => (PathSegment)base.Clone();
@@ -3326,13 +3450,28 @@ public sealed class LineSegment : PathSegment
         DependencyProperty.Register(nameof(Point), typeof(Point), typeof(LineSegment),
             new PropertyMetadata(new Point()));
 
+    [Flags]
+    private enum DeferredFlags : byte
+    {
+        None = 0,
+        StrokedSet = 1,
+        Stroked = 2,
+        SmoothJoinSet = 4,
+        SmoothJoin = 8,
+    }
+
+    private static readonly object s_boxedTrue = true;
+    private static readonly object s_boxedFalse = false;
+    private Point _deferredPoint;
+    private DeferredFlags _deferredFlags;
+
     /// <summary>
     /// Gets or sets the end point of the line segment.
     /// </summary>
     public Point Point
     {
-        get => (Point)GetValue(PointProperty)!;
-        set { SetValue(PointProperty, value); WritePostscript(); }
+        get => CanReadDeferredDrawingValues ? _deferredPoint : (Point)GetValue(PointProperty)!;
+        set => SetValue(PointProperty, value);
     }
 
     /// <summary>
@@ -3349,9 +3488,114 @@ public sealed class LineSegment : PathSegment
     /// <param name="isStroked">Whether the segment is stroked.</param>
     public LineSegment(Point point, bool isStroked = true)
     {
-        Point = point;
-        IsStroked = isStroked;
+        if (UsesDefaultMetadata(IsStrokedProperty))
+        {
+            InitializeDeferredValues(point, DeferredFlags.StrokedSet | (isStroked ? DeferredFlags.Stroked : DeferredFlags.None));
+        }
+        else
+        {
+            Point = point;
+            IsStroked = isStroked;
+        }
     }
+
+    internal static LineSegment FromPathMarkup(Point point)
+    {
+        var segment = new LineSegment();
+        segment.InitializeDeferredValues(point, DeferredFlags.None);
+        return segment;
+    }
+
+    private void InitializeDeferredValues(Point point, DeferredFlags flags)
+    {
+        _deferredPoint = point;
+        _deferredFlags = flags;
+        InitializeDeferredDrawingValues(PointProperty);
+        if ((flags & DeferredFlags.StrokedSet) != 0)
+            NotifyDeferredLocalValue(IsStrokedProperty);
+        if ((flags & DeferredFlags.SmoothJoinSet) != 0)
+            NotifyDeferredLocalValue(IsSmoothJoinProperty);
+    }
+
+    internal bool TryCopyDeferredValuesTo(LineSegment target)
+    {
+        if (((_deferredFlags & DeferredFlags.StrokedSet) != 0 && !UsesDefaultMetadata(IsStrokedProperty)) ||
+            ((_deferredFlags & DeferredFlags.SmoothJoinSet) != 0 && !UsesDefaultMetadata(IsSmoothJoinProperty)))
+            return false;
+
+        target.InitializeDeferredValues(_deferredPoint, _deferredFlags);
+        return true;
+    }
+
+    internal void CopyDeferredValuesTo(DependencyValueStore store)
+    {
+        store.SetLayer(PointProperty, DependencyValueStore.Layer.Local, _deferredPoint);
+        if ((_deferredFlags & DeferredFlags.StrokedSet) != 0)
+            store.SetLayer(IsStrokedProperty, DependencyValueStore.Layer.Local, BoxFlag((_deferredFlags & DeferredFlags.Stroked) != 0));
+        if ((_deferredFlags & DeferredFlags.SmoothJoinSet) != 0)
+            store.SetLayer(IsSmoothJoinProperty, DependencyValueStore.Layer.Local, BoxFlag((_deferredFlags & DeferredFlags.SmoothJoin) != 0));
+    }
+
+    internal bool HasDeferredValue(DependencyProperty property) =>
+        ReferenceEquals(property, PointProperty) || TryGetDeferredFlag(property, out _);
+
+    /// <inheritdoc />
+    public override object? GetValue(DependencyProperty dp)
+    {
+        if (ReferenceEquals(dp, PointProperty))
+        {
+            MaterializeDeferredDrawingValues();
+        }
+        else if (TryGetDeferredFlag(dp, out var value))
+        {
+            if (CanReadDeferredDrawingValues && !dp.MayCoerce)
+                return BoxFlag(value);
+            MaterializeDeferredDrawingValues();
+        }
+        return base.GetValue(dp);
+    }
+
+    internal bool TrySetDeferredFlag(DependencyProperty property, bool value)
+    {
+        // Overridden metadata, animations and expressions use the normal setter.
+        if (!CanReadDeferredDrawingValues || IsFrozen || !UsesDefaultMetadata(property))
+            return false;
+
+        ClearLocalResourceReference(property);
+        bool wasSet = TryGetDeferredFlag(property, out var previous);
+        if (!wasSet)
+            previous = (bool)property.DefaultMetadata.DefaultValue!;
+
+        bool isStrokeProperty = ReferenceEquals(property, IsStrokedProperty);
+        var setFlag = isStrokeProperty ? DeferredFlags.StrokedSet : DeferredFlags.SmoothJoinSet;
+        var valueFlag = isStrokeProperty ? DeferredFlags.Stroked : DeferredFlags.SmoothJoin;
+        _deferredFlags = (_deferredFlags & ~valueFlag) | setFlag | (value ? valueFlag : DeferredFlags.None);
+        NotifyDeferredLocalValue(property);
+        if (previous != value)
+            WritePostscript();
+        return true;
+    }
+
+    private bool TryGetDeferredFlag(DependencyProperty property, out bool value)
+    {
+        if ((_deferredFlags & DeferredFlags.StrokedSet) != 0 && ReferenceEquals(property, IsStrokedProperty))
+        {
+            value = (_deferredFlags & DeferredFlags.Stroked) != 0;
+            return true;
+        }
+        if ((_deferredFlags & DeferredFlags.SmoothJoinSet) != 0 && ReferenceEquals(property, IsSmoothJoinProperty))
+        {
+            value = (_deferredFlags & DeferredFlags.SmoothJoin) != 0;
+            return true;
+        }
+        value = false;
+        return false;
+    }
+
+    private static bool UsesDefaultMetadata(DependencyProperty property) =>
+        ReferenceEquals(property.GetMetadata(typeof(LineSegment)), property.DefaultMetadata);
+
+    private static object BoxFlag(bool value) => value ? s_boxedTrue : s_boxedFalse;
 
     /// <inheritdoc />
     public override IEnumerable<Point> GetPoints()
@@ -3385,10 +3629,7 @@ public sealed class PolyLineSegment : PathSegment
         set
         {
             ArgumentNullException.ThrowIfNull(value);
-            PointCollection? old = (PointCollection?)GetValue(PointsProperty);
-            OnFreezablePropertyChanged(old, value, PointsProperty);
             SetValue(PointsProperty, value);
-            WritePostscript();
         }
     }
 
@@ -3453,7 +3694,7 @@ public sealed class ArcSegment : PathSegment
     public Point Point
     {
         get => (Point)GetValue(PointProperty)!;
-        set { SetValue(PointProperty, value); WritePostscript(); }
+        set => SetValue(PointProperty, value);
     }
 
     /// <summary>
@@ -3462,7 +3703,7 @@ public sealed class ArcSegment : PathSegment
     public Size Size
     {
         get => (Size)GetValue(SizeProperty)!;
-        set { SetValue(SizeProperty, value); WritePostscript(); }
+        set => SetValue(SizeProperty, value);
     }
 
     /// <summary>
@@ -3471,7 +3712,7 @@ public sealed class ArcSegment : PathSegment
     public double RotationAngle
     {
         get => (double)GetValue(RotationAngleProperty)!;
-        set { SetValue(RotationAngleProperty, value); WritePostscript(); }
+        set => SetValue(RotationAngleProperty, value);
     }
 
     /// <summary>
@@ -3480,7 +3721,7 @@ public sealed class ArcSegment : PathSegment
     public bool IsLargeArc
     {
         get => (bool)GetValue(IsLargeArcProperty)!;
-        set { SetValue(IsLargeArcProperty, value); WritePostscript(); }
+        set => SetValue(IsLargeArcProperty, value);
     }
 
     /// <summary>
@@ -3489,7 +3730,7 @@ public sealed class ArcSegment : PathSegment
     public SweepDirection SweepDirection
     {
         get => (SweepDirection)GetValue(SweepDirectionProperty)!;
-        set { SetValue(SweepDirectionProperty, value); WritePostscript(); }
+        set => SetValue(SweepDirectionProperty, value);
     }
 
     /// <summary>
@@ -3560,7 +3801,7 @@ public sealed class BezierSegment : PathSegment
     public Point Point1
     {
         get => (Point)GetValue(Point1Property)!;
-        set { SetValue(Point1Property, value); WritePostscript(); }
+        set => SetValue(Point1Property, value);
     }
 
     /// <summary>
@@ -3569,7 +3810,7 @@ public sealed class BezierSegment : PathSegment
     public Point Point2
     {
         get => (Point)GetValue(Point2Property)!;
-        set { SetValue(Point2Property, value); WritePostscript(); }
+        set => SetValue(Point2Property, value);
     }
 
     /// <summary>
@@ -3578,7 +3819,7 @@ public sealed class BezierSegment : PathSegment
     public Point Point3
     {
         get => (Point)GetValue(Point3Property)!;
-        set { SetValue(Point3Property, value); WritePostscript(); }
+        set => SetValue(Point3Property, value);
     }
 
     /// <summary>
@@ -3633,10 +3874,7 @@ public sealed class PolyBezierSegment : PathSegment
         set
         {
             ArgumentNullException.ThrowIfNull(value);
-            PointCollection? old = (PointCollection?)GetValue(PointsProperty);
-            OnFreezablePropertyChanged(old, value, PointsProperty);
             SetValue(PointsProperty, value);
-            WritePostscript();
         }
     }
 
@@ -3682,7 +3920,7 @@ public sealed class QuadraticBezierSegment : PathSegment
     public Point Point1
     {
         get => (Point)GetValue(Point1Property)!;
-        set { SetValue(Point1Property, value); WritePostscript(); }
+        set => SetValue(Point1Property, value);
     }
 
     /// <summary>
@@ -3691,7 +3929,7 @@ public sealed class QuadraticBezierSegment : PathSegment
     public Point Point2
     {
         get => (Point)GetValue(Point2Property)!;
-        set { SetValue(Point2Property, value); WritePostscript(); }
+        set => SetValue(Point2Property, value);
     }
 
     /// <summary>
@@ -3744,10 +3982,7 @@ public sealed class PolyQuadraticBezierSegment : PathSegment
         set
         {
             ArgumentNullException.ThrowIfNull(value);
-            PointCollection? old = (PointCollection?)GetValue(PointsProperty);
-            OnFreezablePropertyChanged(old, value, PointsProperty);
             SetValue(PointsProperty, value);
-            WritePostscript();
         }
     }
 

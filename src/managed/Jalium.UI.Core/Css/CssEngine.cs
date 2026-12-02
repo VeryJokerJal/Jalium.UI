@@ -27,23 +27,33 @@ internal static partial class CssEngine
     internal static bool IsActive;
     private static bool s_structuralSelectors;
 
-    internal static void InvalidateSelectorDependents(CssNode element)
+    internal static void InvalidateSelectorDependents(CssNode element, bool childListChanged = false)
     {
         if (!IsActive) return;
         CssSelectorDependencies.TreeChanged(element);
+        if (childListChanged && !CssMatcher.IsCssMatchable(element) &&
+            CssMatcher.CssAncestor(element) is { } visibleParent)
+            CssSelectorDependencies.TreeChanged(visibleParent);
         if (!CssFirstLine.IsProjection(element) && !CssSelection.IsProjection(element)) CssCounters.NoteEvaluated(element);
-        var scope = element;
+
+        // The changed child receives its own subtree invalidation. For the
+        // retained children, notify selector dependencies and honor any wider
+        // structural scope instead of recascading the parent by default.
+        CssNode? scope = childListChanged ? null : element;
         if (s_structuralSelectors)
         {
             for (var current = element; current is not null; current = CssMatcher.CssAncestor(current))
                 if (current.CssRuntimeState?.ScopedStyleSheets is { } sheets &&
-                    sheets.Any(sheet => sheet.Rules.Any(rule => rule.HasStructuralDependencies)))
+                    sheets.Any(static sheet => sheet.HasStructuralDependencies))
                     scope = current;
             if (ApplicationStyleSheetsProvider?.Invoke() is { } application &&
-                application.Any(sheet => sheet.Rules.Any(rule => rule.HasStructuralDependencies)))
+                application.Any(static sheet => sheet.HasStructuralDependencies))
                 scope = CssMatcher.Root(element);
         }
-        CssEvaluationScheduler.InvalidateSubtree(scope);
+        if (scope is not null)
+            CssEvaluationScheduler.InvalidateSubtree(scope);
+        else
+            CssEvaluationScheduler.InvalidateElement(element);
     }
 
     /// <summary>Application-level sheets, injected by Jalium.UI.Controls (Core cannot see Application).</summary>
@@ -136,6 +146,8 @@ internal static partial class CssEngine
 
     private struct ScopeInfo
     {
+        private HashSet<string>? _combinedAttributeNames;
+
         public CssPseudoElement GeneratedTargets;
         public int TypographySignature;
         public CssStateMask SelfStates;
@@ -144,7 +156,21 @@ internal static partial class CssEngine
         public bool UsesId;
         public bool Structural;
         public CssLayerOrder? Layers;
-        public HashSet<string>? AttributeNames;
+        public IReadOnlySet<string>? AttributeNames { get; private set; }
+
+        public void IncludeAttributes(IReadOnlySet<string> names)
+        {
+            if (names.Count == 0 || ReferenceEquals(AttributeNames, names)) return;
+            if (AttributeNames is null)
+            {
+                AttributeNames = names;
+                return;
+            }
+
+            _combinedAttributeNames ??= new HashSet<string>(AttributeNames, StringComparer.Ordinal);
+            _combinedAttributeNames.UnionWith(names);
+            AttributeNames = _combinedAttributeNames;
+        }
     }
 
     /// <summary>Re-evaluates one element: match → cascade-sort → merge → apply diff.</summary>
@@ -502,7 +528,8 @@ internal static partial class CssEngine
     {
         List<MatchedRule>? matched = null;
         var scopeRank = 0;
-        MatchSheets(element, CssInitialLetterProperties.LanguageDefaults, int.MinValue, ref matched, ref scopeInfo);
+        MatchSheets(element, CssInitialLetterProperties.LanguageDefaults, int.MinValue, ref matched, ref scopeInfo,
+            requiredSubject: CssInitialLetterProperties.LanguageDeclarationSelector);
 
         var applicationSheets = ApplicationStyleSheetsProvider?.Invoke();
         if (applicationSheets is { Count: > 0 })
@@ -539,16 +566,16 @@ internal static partial class CssEngine
         IReadOnlyList<CssStyleSheet> sheets,
         int scopeRank,
         ref List<MatchedRule>? matched,
-        ref ScopeInfo scopeInfo, CssNode? scopeRoot = null, bool snapshot = false)
+        ref ScopeInfo scopeInfo, CssNode? scopeRoot = null, bool snapshot = false, CssSelector? requiredSubject = null)
     {
         var subject = CssSelection.Origin(element) ?? CssFirstLine.RuleOrigin(element) ?? element;
         CssMatchSession? session = null;
         for (var sheetIndex = 0; sheetIndex < sheets.Count; sheetIndex++)
         {
             var sheet = sheets[sheetIndex];
-            var layerOrder = scopeInfo.Layers ??= new CssLayerOrder();
             foreach (var layer in sheet.Layers)
-                if (layer.Condition is null || layer.Condition.Evaluate(subject)) layerOrder.GetKey(layer.Name);
+                if (layer.Condition is null || layer.Condition.Evaluate(subject))
+                    (scopeInfo.Layers ??= new CssLayerOrder()).GetKey(layer.Name);
             scopeInfo.AncestorStates |= sheet.AncestorStateUnion;
             scopeInfo.AnyStates |= sheet.AnyStateUnion;
             scopeInfo.UsesId |= sheet.UsesId;
@@ -556,23 +583,30 @@ internal static partial class CssEngine
             {
                 scopeInfo.Structural = true;
                 if (!snapshot) s_structuralSelectors = true;
-                if (sheet.StructuralAttributeNames.Length > 0)
-                    (scopeInfo.AttributeNames ??= new(StringComparer.Ordinal)).UnionWith(sheet.StructuralAttributeNames);
+                scopeInfo.IncludeAttributes(sheet.StructuralAttributeNames);
+            }
+            if (requiredSubject is not null)
+            {
+                var requiredContext = new CssMatchContext(scopeRoot, scopeRoot,
+                    Observer: snapshot ? null : CssSelectorDependencies.For(element));
+                if (!CssMatcher.Matches(element, requiredSubject, evaluateStates: false, requiredContext)) continue;
             }
             foreach (var rule in sheet.Rules)
             {
                 var bestSpecificity = -1;
                 var bestFromState = false;
                 var bestProximity = int.MaxValue;
-                if (rule.Scope is not null || rule.Selectors.Any(s => s.ContainsNesting)) session ??= new();
-                var observer = !snapshot && (rule.HasStructuralDependencies || rule.Selectors.Any(s => s.HasAnyState)) ? CssSelectorDependencies.For(element) : null;
+                if (rule.Scope is not null || rule.HasNestedSelectors) session ??= new();
+                var observer = !snapshot && (rule.HasStructuralDependencies || rule.HasStateSelectors) ? CssSelectorDependencies.For(element) : null;
                 var baseContext = new CssMatchContext(scopeRoot, scopeRoot, Session: session, Observer: observer);
                 var scopeStates = rule.Scope?.Selectors().Any(s => s.HasAnyState) == true;
-                IEnumerable<CssMatchContext> contexts = rule.Scope is null ? [baseContext]
-                    : rule.Scope.Bindings(subject, scopeRoot, true, session!, observer).Select(binding => baseContext with { Scope = binding.Root, Bindings = binding });
-                foreach (var context in contexts)
+                var bindings = rule.Scope?.Bindings(subject, scopeRoot, true, session!, observer);
+                int contextCount = bindings?.Count ?? 1;
+                for (int contextIndex = 0; contextIndex < contextCount; contextIndex++)
                 {
-                    var proximity = rule.Scope is null ? int.MaxValue : CssScopeRule.Distance(subject, context.Scope!);
+                    var binding = bindings?[contextIndex];
+                    var context = binding is null ? baseContext : baseContext with { Scope = binding.Root, Bindings = binding };
+                    var proximity = binding is null ? int.MaxValue : CssScopeRule.Distance(subject, binding.Root);
                     foreach (var selector in rule.Selectors)
                     {
                         if (selector.PseudoElement != CssPseudoElement.None && CssGeneratedContent.Kind(element) == CssPseudoElement.None)
@@ -625,8 +659,9 @@ internal static partial class CssEngine
                 {
                     scopeInfo.TypographySignature = HashCode.Combine(scopeInfo.TypographySignature,
                         System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(rule), bestSpecificity, scopeRank, bestProximity);
+                    int[] layerKey = rule.LayerName is null ? [] : (scopeInfo.Layers ??= new CssLayerOrder()).GetKey(rule.LayerName);
                     (matched ??= new List<MatchedRule>()).Add(new MatchedRule(
-                        scopeRank, bestSpecificity, ((long)sheetIndex << 32) | (uint)rule.RuleIndex, rule, bestFromState, layerOrder.GetKey(rule.LayerName), bestProximity));
+                        scopeRank, bestSpecificity, ((long)sheetIndex << 32) | (uint)rule.RuleIndex, rule, bestFromState, layerKey, bestProximity));
                 }
             }
         }

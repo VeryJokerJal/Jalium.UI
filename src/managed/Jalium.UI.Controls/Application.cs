@@ -473,7 +473,7 @@ public partial class Application : Jalium.UI.Threading.DispatcherObject, IQueryA
         // Register application resource lookup callback
         ResourceLookup.ApplicationResourceLookup = LookupApplicationResource;
         ResourceLookup.ApplicationResourceLookupWithSource = LookupApplicationResourceWithSource;
-        ResourceLookup.AncestorRedirectLookup = ResolveResourceAncestorRedirect;
+        ResourceLookup.SetFrameworkAncestorRedirect(ResolveResourceAncestorRedirect);
 
         // Initialize default theme (loads default styles for all controls)
         using (StartupDiagnostics.Begin("Application.ThemeInitialize", blocksUiThread: true))
@@ -1095,7 +1095,7 @@ public partial class Application : Jalium.UI.Threading.DispatcherObject, IQueryA
             HostedLifecycleCleanup.Attempt(FrameworkElement.ClearScopelessResourceThreadCache, ref failure);
             ResourceLookup.ApplicationResourceLookup = null;
             ResourceLookup.ApplicationResourceLookupWithSource = null;
-            ResourceLookup.AncestorRedirectLookup = null;
+            ResourceLookup.SetFrameworkAncestorRedirect(null);
             _current = null;
             HostedLifecycleCleanup.Attempt(() => CurrentChanged?.Invoke(null, EventArgs.Empty), ref failure);
         }

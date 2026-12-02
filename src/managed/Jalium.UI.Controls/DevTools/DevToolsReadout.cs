@@ -66,6 +66,28 @@ public class DevToolsTag : Control
     public string Text { get => (string?)GetValue(TextProperty) ?? string.Empty; set => SetValue(TextProperty, value); }
     public string DisplayText => (string)GetValue(DisplayTextProperty)!;
     public double TintOpacity { get => (double)GetValue(TintOpacityProperty)!; set => SetValue(TintOpacityProperty, value); }
+
+    // Rows often contain tags that start collapsed. Only the theme template can wait
+    // for the first measure, since a supplied template may expect eager application.
+    internal override bool ShouldDeferTemplateApplication()
+    {
+        if (GetType() != typeof(DevToolsTag) ||
+            GetValueSourceInternal(TemplateProperty).BaseValueSource is not (BaseValueSource.Style or BaseValueSource.DefaultStyle) ||
+            ThemeStyleResolver?.Invoke(typeof(DevToolsTag)) is not { } themeStyle)
+        {
+            return false;
+        }
+
+        var setters = themeStyle.Setters;
+        for (int i = setters.Count - 1; i >= 0; i--)
+        {
+            if (setters[i] is Setter setter && setter.Property == TemplateProperty)
+                return ReferenceEquals(Template, setter.Value);
+        }
+
+        return false;
+    }
+
     private static void OnTextChanged(DependencyObject d, DependencyPropertyChangedEventArgs e) =>
         ((DevToolsTag)d).SetValue(DisplayTextPropertyKey, DevToolsUi.Tracked(((string?)e.NewValue ?? string.Empty).ToUpperInvariant()));
 }

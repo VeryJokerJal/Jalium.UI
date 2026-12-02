@@ -59,6 +59,21 @@ const StageDef stages[]={STAGE("pathtag_reduce",b0),STAGE("pathtag_reduce2",b1),
  STAGE("path_tiling",b17),STAGE("fine",b18)};
 #undef STAGE
 
+const auto resourceUsages = [] {
+    std::array<NSUInteger, static_cast<size_t>(Res::Count)> usages{};
+    for (const auto& stage : stages) {
+        for (uint32_t i = 0; i < stage.count; ++i) {
+            const auto& binding = stage.bindings[i];
+            auto& usage = usages[static_cast<size_t>(binding.resource)];
+            if (binding.resource != Res::OutputImage)
+                usage |= MTLResourceUsageRead;
+            if (binding.write)
+                usage |= MTLResourceUsageWrite;
+        }
+    }
+    return usages;
+}();
+
 NSUInteger Bytes(uint32_t count, uint32_t stride)
 {
     uint64_t value=static_cast<uint64_t>(std::max(count,1u))*stride;
@@ -72,6 +87,8 @@ struct MetalVelloPipeline::Impl {
     id<MTLLibrary> library=nil;
     id<MTLComputePipelineState> pipelines[StageCount]={};
     id<MTLArgumentEncoder> argumentEncoders[StageCount]={};
+    std::array<NSUInteger, StageCount> argumentOffsets{};
+    NSUInteger argumentBytes = 0;
     id<MTLSamplerState> sampler=nil;
     id<MTLTexture> output=nil;
     id<MTLTexture> dummy=nil;
@@ -157,11 +174,23 @@ bool MetalVelloPipeline::Initialize()
     if(!path)return false;NSError* error=nil;
     impl_->library=[impl_->device newLibraryWithURL:[NSURL fileURLWithPath:path]
         error:&error];if(!impl_->library)return false;
-    for(uint32_t i=0;i<StageCount;++i){id<MTLFunction> function=[impl_->library
-        newFunctionWithName:[NSString stringWithUTF8String:stages[i].name]];if(!function)return false;
-        impl_->pipelines[i]=[impl_->device newComputePipelineStateWithFunction:function error:&error];
-        impl_->argumentEncoders[i]=[function newArgumentEncoderWithBufferIndex:0];
-        if(!impl_->pipelines[i]||!impl_->argumentEncoders[i])return false;}
+    NSUInteger argumentBytes = 0;
+    for (uint32_t i = 0; i < StageCount; ++i) {
+        id<MTLFunction> function = [impl_->library
+            newFunctionWithName:[NSString stringWithUTF8String:stages[i].name]];
+        if (!function) return false;
+        impl_->pipelines[i] = [impl_->device newComputePipelineStateWithFunction:function error:&error];
+        id<MTLArgumentEncoder> encoder = [function newArgumentEncoderWithBufferIndex:0];
+        if (!impl_->pipelines[i] || !encoder) return false;
+        impl_->argumentEncoders[i] = encoder;
+        // Each stage binds its own constant argument data to the compute pass.
+        // Respect both the encoder's layout and Metal's buffer offset alignment.
+        const NSUInteger alignment = std::max<NSUInteger>(256, encoder.alignment);
+        const NSUInteger offset = (argumentBytes + alignment - 1) / alignment * alignment;
+        impl_->argumentOffsets[i] = offset;
+        argumentBytes = offset + encoder.encodedLength;
+    }
+    impl_->argumentBytes = argumentBytes;
     MTLSamplerDescriptor* sd=[MTLSamplerDescriptor new];sd.minFilter=sd.magFilter=MTLSamplerMinMagFilterNearest;
     sd.sAddressMode=sd.tAddressMode=MTLSamplerAddressModeClampToEdge;
     impl_->sampler=[impl_->device newSamplerStateWithDescriptor:sd];
@@ -209,9 +238,11 @@ bool MetalVelloPipeline::Record(id<MTLCommandBuffer> command,const VelloSubScene
         length:std::max<NSUInteger>(sceneBytes,4) options:MTLResourceStorageModeShared];
     id<MTLBuffer> config=[impl_->device newBufferWithBytes:&ri.config length:sizeof(ri.config)
         options:MTLResourceStorageModeShared];
+    id<MTLBuffer> arguments = [impl_->device newBufferWithLength:impl_->argumentBytes
+        options:MTLResourceStorageModeShared];
     id<MTLTexture> ramp=impl_->Texture(kVelloRampWidth,std::max(sub.rampCount,1u),
         MTLPixelFormatRGBA8Unorm,MTLStorageModeShared);
-    if(!scene||!config||!ramp)return false;
+    if(!scene||!config||!ramp||!arguments)return false;
     if(sub.rampCount&&sub.rampData.size()>=static_cast<size_t>(kVelloRampWidth)*sub.rampCount)
         [ramp replaceRegion:MTLRegionMake2D(0,0,kVelloRampWidth,sub.rampCount) mipmapLevel:0
             withBytes:sub.rampData.data() bytesPerRow:kVelloRampWidth*4];
@@ -223,34 +254,62 @@ bool MetalVelloPipeline::Record(id<MTLCommandBuffer> command,const VelloSubScene
     }
     if(!impl_->output)return false;impl_->region=sub.packed.region;
     [slot.retained addObject:scene];[slot.retained addObject:config];[slot.retained addObject:ramp];
+    [slot.retained addObject:arguments];
 
-    // Ordered GPU clears: multiple sub-scenes may reuse scratch/output before
-    // this command buffer is committed, so CPU memset would race queued reads.
-    id<MTLBlitCommandEncoder> blit=[command blitCommandEncoder];
-    [blit fillBuffer:slot.buffers[(size_t)Res::Bump].object range:NSMakeRange(0,
-        slot.buffers[(size_t)Res::Bump].capacity) value:0];[blit endEncoding];
-    MTLRenderPassDescriptor* clear=[MTLRenderPassDescriptor renderPassDescriptor];
-    clear.colorAttachments[0].texture=impl_->output;clear.colorAttachments[0].loadAction=MTLLoadActionClear;
-    clear.colorAttachments[0].storeAction=MTLStoreActionStore;clear.colorAttachments[0].clearColor=MTLClearColorMake(0,0,0,0);
-    id<MTLRenderCommandEncoder> clearEncoder=[command renderCommandEncoderWithDescriptor:clear];[clearEncoder endEncoding];
+    // Reset the allocator in GPU order because sub-scenes share its buffer.
+    // Fine overwrites its entire logical output, even on allocator overflow.
+    id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+    if (!blit) return false;
+    const auto& bump = slot.buffers[static_cast<size_t>(Res::Bump)];
+    [blit fillBuffer:bump.object range:NSMakeRange(0, bump.capacity) value:0];
+    [blit endEncoding];
 
-    auto dispatch=[&](uint32_t stage,uint32_t x,uint32_t y,uint32_t z,bool indirect){
-        if(x==0||y==0||z==0)return;
-        id<MTLComputeCommandEncoder> encoder=[command computeCommandEncoder];
-        id<MTLArgumentEncoder> argumentEncoder=impl_->argumentEncoders[stage];
-        id<MTLBuffer> args=[impl_->device newBufferWithLength:argumentEncoder.encodedLength
-            options:MTLResourceStorageModeShared];[slot.retained addObject:args];
-        [argumentEncoder setArgumentBuffer:args offset:0];
-        for(uint32_t i=0;i<stages[stage].count;++i){const Binding& binding=stages[stage].bindings[i];
-            if(binding.resource==Res::RampImage){[argumentEncoder setTexture:ramp atIndex:binding.index];[encoder useResource:ramp usage:MTLResourceUsageRead];}
-            else if(binding.resource==Res::DummyImage){[argumentEncoder setTexture:impl_->dummy atIndex:binding.index];[encoder useResource:impl_->dummy usage:MTLResourceUsageRead];}
-            else if(binding.resource==Res::OutputImage){[argumentEncoder setTexture:impl_->output atIndex:binding.index];[encoder useResource:impl_->output usage:MTLResourceUsageWrite];}
-            else{id<MTLBuffer> buffer=impl_->ResourceBuffer(slot,binding.resource,config,scene);[argumentEncoder setBuffer:buffer offset:0 atIndex:binding.index];[encoder useResource:buffer usage:binding.write?(MTLResourceUsageRead|MTLResourceUsageWrite):MTLResourceUsageRead];}}
-        [encoder setComputePipelineState:impl_->pipelines[stage]];[encoder setBuffer:args offset:0 atIndex:0];
-        MTLSize threads=stage==Fine?MTLSizeMake(4,16,1):((stage==PathCountSetup||stage==PathTilingSetup)?MTLSizeMake(1,1,1):MTLSizeMake(256,1,1));
-        if(indirect)[encoder dispatchThreadgroupsWithIndirectBuffer:slot.buffers[(size_t)Res::Indirect].object indirectBufferOffset:0 threadsPerThreadgroup:threads];
-        else [encoder dispatchThreadgroups:MTLSizeMake(x,y,z) threadsPerThreadgroup:threads];
-        [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers|MTLBarrierScopeTextures];[encoder endEncoding];
+    // Metal executes this pass's dispatches serially, including both indirect
+    // dispatches and their setup kernels. Declare each resource once for the pass.
+    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+    if (!encoder) return false;
+    auto textureFor = [&](Res resource) -> id<MTLTexture> {
+        switch (resource) {
+        case Res::RampImage: return ramp;
+        case Res::DummyImage: return impl_->dummy;
+        case Res::OutputImage: return impl_->output;
+        default: return nil;
+        }
+    };
+    for (size_t i = 0; i < resourceUsages.size(); ++i) {
+        if (!resourceUsages[i]) continue;
+        const auto resource = static_cast<Res>(i);
+        id<MTLResource> object = textureFor(resource);
+        if (!object)
+            object = impl_->ResourceBuffer(slot, resource, config, scene);
+        [encoder useResource:object usage:static_cast<MTLResourceUsage>(resourceUsages[i])];
+    }
+
+    auto dispatch = [&](uint32_t stage, uint32_t x, uint32_t y, uint32_t z, bool indirect) {
+        if (x == 0 || y == 0 || z == 0) return;
+        id<MTLArgumentEncoder> argumentEncoder = impl_->argumentEncoders[stage];
+        const NSUInteger offset = impl_->argumentOffsets[stage];
+        [argumentEncoder setArgumentBuffer:arguments offset:offset];
+        for (uint32_t i = 0; i < stages[stage].count; ++i) {
+            const auto& binding = stages[stage].bindings[i];
+            if (id<MTLTexture> texture = textureFor(binding.resource))
+                [argumentEncoder setTexture:texture atIndex:binding.index];
+            else
+                [argumentEncoder setBuffer:impl_->ResourceBuffer(slot, binding.resource, config, scene)
+                    offset:0 atIndex:binding.index];
+        }
+        [encoder setComputePipelineState:impl_->pipelines[stage]];
+        [encoder setBuffer:arguments offset:offset atIndex:0];
+        MTLSize threads = MTLSizeMake(256, 1, 1);
+        if (stage == Fine)
+            threads = MTLSizeMake(4, 16, 1);
+        else if (stage == PathCountSetup || stage == PathTilingSetup)
+            threads = MTLSizeMake(1, 1, 1);
+        if (indirect)
+            [encoder dispatchThreadgroupsWithIndirectBuffer:slot.buffers[static_cast<size_t>(Res::Indirect)].object
+                indirectBufferOffset:0 threadsPerThreadgroup:threads];
+        else
+            [encoder dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:threads];
     };
     dispatch(PathtagReduce,ri.pathtagReduceWgs,1,1,false);dispatch(PathtagReduce2,ri.pathtagReduce2Wgs,1,1,false);
     dispatch(PathtagScan1,ri.pathtagScan1Wgs,1,1,false);dispatch(PathtagScan,ri.pathtagScanWgs,1,1,false);
@@ -263,6 +322,7 @@ bool MetalVelloPipeline::Record(id<MTLCommandBuffer> command,const VelloSubScene
     dispatch(Backdrop,ri.backdropWgs,1,1,false);dispatch(Coarse,ri.widthInBins,ri.heightInBins,1,false);
     dispatch(PathTilingSetup,1,1,1,false);dispatch(PathTiling,1,1,1,true);
     dispatch(Fine,ri.config.width_in_tiles,ri.config.height_in_tiles,1,false);
+    [encoder endEncoding];
     return true;
 }
 

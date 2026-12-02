@@ -278,6 +278,27 @@ public class HitTestVisibilityTests : IDisposable
         Assert.Equal(1, child.HitTestCount);
     }
 
+    [Fact]
+    public void HitTestRechecksAncestorAfterAVisibilityChangeDuringTheWalk()
+    {
+        var root = new Grid();
+        var panel = new Grid();
+        var child = new CountingBorder();
+        panel.Children.Add(child);
+        root.Children.Add(panel);
+        root.Measure(new Size(40, 30));
+        root.Arrange(new Rect(0, 0, 40, 30));
+        var point = new Point(10, 10);
+
+        Assert.Same(child, root.HitTest(point)?.VisualHit);
+        child.BeforeHit = () => root.IsHitTestVisible = false;
+        Assert.Null(root.HitTest(point));
+
+        child.BeforeHit = null;
+        root.IsHitTestVisible = true;
+        Assert.Same(child, root.HitTest(point)?.VisualHit);
+    }
+
     private UIElement? InvokeHitTestElement(Window window, Point point)
     {
         _windows.Add(window);
@@ -307,9 +328,11 @@ public class HitTestVisibilityTests : IDisposable
     private sealed class CountingBorder : Border
     {
         public int HitTestCount { get; private set; }
+        internal Action? BeforeHit { get; set; }
 
         protected override HitTestResult? HitTestCore(Point point)
         {
+            BeforeHit?.Invoke();
             HitTestCount++;
             return base.HitTestCore(point);
         }

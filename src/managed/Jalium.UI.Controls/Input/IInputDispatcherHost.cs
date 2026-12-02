@@ -29,6 +29,8 @@ internal interface IInputDispatcherHost
     // ── Hit Testing ──
 
     UIElement? HitTestElement(Point windowPosition, string tag);
+    UIElement? HitTestWheelElement(Point windowPosition, bool canDeferSlotLayout) =>
+        HitTestElement(windowPosition, "mouse-wheel");
     HitTestResult? HitIgnoringOverlay(Point windowPosition);
 
     // ── Overlay / Popup ──

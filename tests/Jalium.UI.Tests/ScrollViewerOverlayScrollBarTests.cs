@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reflection;
 using Jalium.UI;
 using Jalium.UI.Controls;
@@ -574,7 +575,7 @@ public class ScrollViewerOverlayScrollBarTests : IDisposable
         scrollBar.Arrange(new Rect(0, 0, 40, 220));
 
         scrollBar.StartAutoHideVisualTransition(1.0);
-        SetPrivateField(scrollBar, "_autoHideVisualAnimStartTick", Environment.TickCount64 - 1000);
+        SetPrivateField(scrollBar, "_autoHideVisualAnimStartTimestamp", Stopwatch.GetTimestamp() - Stopwatch.Frequency);
 
         // Mirrors ScrollViewer arranging again while the same fade is active.
         scrollBar.StartAutoHideVisualTransition(1.0);

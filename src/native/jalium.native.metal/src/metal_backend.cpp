@@ -1,6 +1,8 @@
 #include <array>
 #include "metal_backend.h"
 #include "metal_text_paragraph.h"
+#include "metal_text_raster_origin.h"
+#include "metal_scissor.h"
 #ifndef JALIUM_APPLE_TEXT_ONLY
 #include "metal_internal.h"
 #include "metal_shader_compiler.h"
@@ -18,9 +20,11 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <unordered_map>
@@ -63,23 +67,37 @@ uint32_t NormalizeSpread(uint32_t value) noexcept
 CFStringRef CreateCFString(const wchar_t* value, uint32_t length)
 {
     if (!value) return nullptr;
-    std::vector<UniChar> utf16;
-    utf16.reserve(length + 1);
-    for (uint32_t i = 0; i < length; ++i) {
-        uint32_t cp = static_cast<uint32_t>(value[i]);
-        if constexpr (sizeof(wchar_t) == 2) {
-            utf16.push_back(static_cast<UniChar>(cp));
-        } else if (cp <= 0xffffu) {
-            if (cp >= 0xd800u && cp <= 0xdfffu) cp = 0xfffdu;
-            utf16.push_back(static_cast<UniChar>(cp));
-        } else if (cp <= 0x10ffffu) {
-            cp -= 0x10000u;
-            utf16.push_back(static_cast<UniChar>(0xd800u + (cp >> 10)));
-            utf16.push_back(static_cast<UniChar>(0xdc00u + (cp & 0x3ffu)));
-        } else {
-            utf16.push_back(static_cast<UniChar>(0xfffdu));
+    const auto encode = [value, length](auto append) {
+        for (uint32_t i = 0; i < length; ++i) {
+            uint32_t cp = static_cast<uint32_t>(value[i]);
+            if constexpr (sizeof(wchar_t) == 2) {
+                append(static_cast<UniChar>(cp));
+            } else if (cp <= 0xffffu) {
+                if (cp >= 0xd800u && cp <= 0xdfffu) cp = 0xfffdu;
+                append(static_cast<UniChar>(cp));
+            } else if (cp <= 0x10ffffu) {
+                cp -= 0x10000u;
+                append(static_cast<UniChar>(0xd800u + (cp >> 10)));
+                append(static_cast<UniChar>(0xdc00u + (cp & 0x3ffu)));
+            } else {
+                append(static_cast<UniChar>(0xfffdu));
+            }
         }
+    };
+
+    // Short labels need at most two UTF-16 units per input value.
+    constexpr uint32_t kInlineCodePoints = 128;
+    if (length <= kInlineCodePoints) {
+        UniChar units[2 * kInlineCodePoints];
+        auto* end = units;
+        encode([&](UniChar unit) { *end++ = unit; });
+        return CFStringCreateWithCharacters(kCFAllocatorDefault, units,
+            static_cast<CFIndex>(end - units));
     }
+
+    std::vector<UniChar> utf16;
+    utf16.reserve(static_cast<size_t>(length) + 1);
+    encode([&](UniChar unit) { utf16.push_back(unit); });
     return CFStringCreateWithCharacters(kCFAllocatorDefault, utf16.data(),
         static_cast<CFIndex>(utf16.size()));
 }
@@ -127,6 +145,22 @@ void ReleaseCF(const void* object)
 {
     if (object) CFRelease(object);
 }
+
+struct TextRasterLayout {
+    using Owner = std::unique_ptr<const void, decltype(&ReleaseCF)>;
+
+    uint64_t formatId = 0;
+    uint64_t revision = 0;
+    std::wstring text;
+    std::array<float, 5> layoutParameters{};
+    AppleCapsMap caps;
+    Owner attributed{nullptr, ReleaseCF};
+    Owner lines{nullptr, ReleaseCF};
+    std::vector<CGPoint> origins;
+    CGRect bounds = CGRectNull;
+    CGFloat frameHeight = 0;
+    double verticalOffset = 0;
+};
 
 #ifndef JALIUM_APPLE_TEXT_ONLY
 constexpr const char* kInkShaderSource = R"METAL(
@@ -370,8 +404,11 @@ struct MetalTextFormat::Impl {
 
         // CoreText otherwise adds automatic leading beyond CTFont's metrics.
         // Use the same line box reported to managed layout and caret hit tests.
-        CGFloat minLine = lineSpacingMethod != 0 && lineSpacing > 0
-            ? lineSpacing : LineMetrics().ascent + LineMetrics().descent + LineMetrics().leading;
+        CGFloat minLine = lineSpacing;
+        if (!(lineSpacingMethod != 0 && lineSpacing > 0)) {
+            const auto metrics = LineMetrics();
+            minLine = metrics.ascent + metrics.descent + metrics.leading;
+        }
         CGFloat maxLine = minLine;
         CTParagraphStyleSetting settings[] = {
             {kCTParagraphStyleSpecifierAlignment, sizeof(ctAlignment), &ctAlignment},
@@ -452,6 +489,9 @@ struct MetalTextFormat::Impl {
         ReleaseCF(string);
         return result;
     }
+
+    std::unique_ptr<TextRasterLayout> PrepareRasterLayout(std::wstring_view text,
+        float width, float height, float r, float g, float b) const;
 #endif
 };
 
@@ -1130,14 +1170,57 @@ JaliumResult MetalTextFormat::MeasureText(const wchar_t* text,
     AppleCapsMap caps;
     CFAttributedStringRef attributed = impl_->CreateAttributed(text, textLength, nullptr, &caps);
     if (!attributed) return JALIUM_ERROR_RESOURCE_CREATION_FAILED;
-    CTFramesetterRef framesetter = CTFramesetterCreateWithAttributedString(attributed);
-    CGFloat ascent = impl_->LineMetrics().ascent;
-    CGFloat descent = impl_->LineMetrics().descent;
-    CGFloat leading = impl_->LineMetrics().leading;
-    float lineHeight = impl_->lineSpacingMethod != 0 && impl_->lineSpacing > 0
-        ? impl_->lineSpacing : static_cast<float>(ascent + descent + leading);
+    const auto fontMetrics = impl_->LineMetrics();
+    CGFloat ascent = fontMetrics.ascent;
+    CGFloat descent = fontMetrics.descent;
+    CGFloat leading = fontMetrics.leading;
+    const bool customLineSpacing = impl_->lineSpacingMethod != 0 && impl_->lineSpacing > 0;
+    const CGFloat lineBoxHeight = customLineSpacing ? impl_->lineSpacing : ascent + descent + leading;
+    float lineHeight = static_cast<float>(lineBoxHeight);
     const CGFloat width = std::isfinite(maxWidth) && maxWidth > 0 ? maxWidth : 1000000.0;
     const CGFloat height = std::isfinite(maxHeight) && maxHeight > 0 ? maxHeight : 1000000.0;
+    const auto writeMetrics = [&](double measuredWidth, double inclusiveWidth, float measuredHeight,
+        uint32_t lineCount) {
+        metrics->width = static_cast<float>(measuredWidth);
+        metrics->widthIncludingTrailingWhitespace = static_cast<float>(inclusiveWidth);
+        metrics->height = measuredHeight;
+        metrics->lineHeight = lineHeight;
+        metrics->baseline = impl_->lineSpacingBaseline > 0
+            ? impl_->lineSpacingBaseline : static_cast<float>(ascent);
+        metrics->ascent = static_cast<float>(ascent);
+        metrics->descent = static_cast<float>(descent);
+        metrics->lineGap = static_cast<float>(leading);
+        metrics->lineCount = lineCount;
+    };
+
+    // TextBlock measures each logical line without wrapping. Use Core Text's
+    // line layout when it can represent all of the text inside the frame.
+    if (impl_->wrapping == JALIUM_WORD_WRAP_NONE &&
+        impl_->trimming == JALIUM_TEXT_TRIMMING_NONE && impl_->alignment == JALIUM_TEXT_ALIGN_LEADING &&
+        lineBoxHeight <= height && !fontMetrics.overridden && !caps.original && !caps.rebuildLines &&
+        !HasAppleFontLineMetrics(attributed) &&
+        std::none_of(text, text + textLength, [](wchar_t value) {
+            return value < L' ' || value == 0x0085 || value == 0x00ad || value == 0x2028 || value == 0x2029;
+        })) {
+        if (CTLineRef line = CTLineCreateWithAttributedString(attributed)) {
+            CGFloat lineAscent = 0, lineDescent = 0, lineLeading = 0;
+            const double advance = CTLineGetTypographicBounds(line, &lineAscent, &lineDescent, &lineLeading);
+            const CFRange range = CTLineGetStringRange(line);
+            const bool fits = range.location == 0 && range.length == CFAttributedStringGetLength(attributed) &&
+                advance >= 0 && advance <= width && lineAscent + lineDescent + lineLeading <= height;
+            if (fits) {
+                const double trimmed = std::max(0.0, advance - CTLineGetTrailingWhitespaceWidth(line));
+                writeMetrics(trimmed, advance, lineHeight, 1);
+            }
+            ReleaseCF(line);
+            if (fits) {
+                ReleaseCF(attributed);
+                return JALIUM_OK;
+            }
+        }
+    }
+
+    CTFramesetterRef framesetter = CTFramesetterCreateWithAttributedString(attributed);
     CGPathRef path = framesetter ? CGPathCreateWithRect(CGRectMake(0, 0, width, height), nullptr) : nullptr;
     CTFrameRef frame = path ? CTFramesetterCreateFrame(framesetter, CFRangeMake(0, 0), path, nullptr) : nullptr;
     if (!frame) {
@@ -1145,7 +1228,7 @@ JaliumResult MetalTextFormat::MeasureText(const wchar_t* text,
         return JALIUM_ERROR_RESOURCE_CREATION_FAILED;
     }
     AppleCapsLines capsLines(frame, attributed, caps, width, height, impl_->wrapping, impl_->alignment, impl_->font,
-        impl_->lineSpacingMethod != 0 && impl_->lineSpacing > 0 ? impl_->lineSpacing : impl_->LineMetrics().ascent + impl_->LineMetrics().descent + impl_->LineMetrics().leading, true, impl_->LineMetrics());
+        lineBoxHeight, true, fontMetrics);
     CFArrayRef lines = capsLines.Lines();
     CFIndex count = CFArrayGetCount(lines);
     if (impl_->maxLines > 0) count = std::min<CFIndex>(count, impl_->maxLines);
@@ -1159,7 +1242,7 @@ JaliumResult MetalTextFormat::MeasureText(const wchar_t* text,
         measuredWidth = std::max(measuredWidth, advance - CTLineGetTrailingWhitespaceWidth(line));
         if(capsLines.HasMetricOverrides()) {
             CGFloat a=0,d=0,g=0;capsLines.Metrics(line,&a,&d,&g);
-            float rowHeight=impl_->lineSpacingMethod!=0&&impl_->lineSpacing>0?impl_->lineSpacing:static_cast<float>(a+d+g);
+            float rowHeight=customLineSpacing?impl_->lineSpacing:static_cast<float>(a+d+g);
             overriddenHeight+=rowHeight;lineHeight=std::max(lineHeight,rowHeight);
             if(i==0){ascent=a;descent=d;leading=g;}
         }
@@ -1174,16 +1257,10 @@ JaliumResult MetalTextFormat::MeasureText(const wchar_t* text,
         if (last == '\r' || last == '\n' || last == 0x2028 || last == 0x2029) ++count;
     }
     const uint32_t lineCount = std::max(1u, static_cast<uint32_t>(count));
-    metrics->width = static_cast<float>(measuredWidth);
-    metrics->widthIncludingTrailingWhitespace = static_cast<float>(inclusiveWidth);
-    metrics->height = std::min(static_cast<float>(height), capsLines.HasMetricOverrides()?static_cast<float>(overriddenHeight+std::max<CFIndex>(0,lineCount-CFArrayGetCount(lines))*lineHeight):lineHeight * lineCount);
-    metrics->lineHeight = lineHeight;
-    metrics->baseline = impl_->lineSpacingBaseline > 0
-        ? impl_->lineSpacingBaseline : static_cast<float>(ascent);
-    metrics->ascent = static_cast<float>(ascent);
-    metrics->descent = static_cast<float>(descent);
-    metrics->lineGap = static_cast<float>(leading);
-    metrics->lineCount = lineCount;
+    const float measuredHeight = capsLines.HasMetricOverrides()
+        ? static_cast<float>(overriddenHeight + std::max<CFIndex>(0, lineCount - CFArrayGetCount(lines)) * lineHeight)
+        : lineHeight * lineCount;
+    writeMetrics(measuredWidth, inclusiveWidth, std::min(static_cast<float>(height), measuredHeight), lineCount);
     ReleaseCF(frame); ReleaseCF(path); ReleaseCF(framesetter);
     ReleaseCF(attributed);
     return JALIUM_OK;
@@ -1204,16 +1281,14 @@ JaliumResult MetalTextFormat::GetFontMetrics(JaliumTextMetrics* metrics)
     *metrics = {};
 #ifdef __APPLE__
     if (!IsValid()) return JALIUM_ERROR_INVALID_STATE;
-    CGFloat ascent = impl_->LineMetrics().ascent;
-    CGFloat descent = impl_->LineMetrics().descent;
-    CGFloat leading = impl_->LineMetrics().leading;
+    const auto fontMetrics = impl_->LineMetrics();
     metrics->lineHeight = impl_->lineSpacingMethod != 0 && impl_->lineSpacing > 0
-        ? impl_->lineSpacing : static_cast<float>(ascent + descent + leading);
+        ? impl_->lineSpacing : static_cast<float>(fontMetrics.ascent + fontMetrics.descent + fontMetrics.leading);
     metrics->baseline = impl_->lineSpacingBaseline > 0
-        ? impl_->lineSpacingBaseline : static_cast<float>(ascent);
-    metrics->ascent = static_cast<float>(ascent);
-    metrics->descent = static_cast<float>(descent);
-    metrics->lineGap = static_cast<float>(leading);
+        ? impl_->lineSpacingBaseline : static_cast<float>(fontMetrics.ascent);
+    metrics->ascent = static_cast<float>(fontMetrics.ascent);
+    metrics->descent = static_cast<float>(fontMetrics.descent);
+    metrics->lineGap = static_cast<float>(fontMetrics.leading);
     return JALIUM_OK;
 #else
     metrics->lineHeight = impl_->size * 1.2f;
@@ -1762,6 +1837,76 @@ TextParagraph* MetalTextFormat::CreateAdvancedParagraph(const uint16_t* text, ui
     return apple && apple->ApplyAdvances(units, unitCount) ? paragraph.release() : nullptr;
 }
 
+#ifdef __APPLE__
+std::unique_ptr<TextRasterLayout> MetalTextFormat::Impl::PrepareRasterLayout(std::wstring_view text,
+    float width, float height, float r, float g, float b) const
+{
+    // Context alpha applies to both outline and color glyphs. Core Text only
+    // needs the opaque foreground when shaping the runs.
+    const auto color = CGColorCreateGenericRGB(r, g, b, 1);
+    TextRasterLayout::Owner colorOwner(color, ReleaseCF);
+    if (!color) return nullptr;
+
+    auto layout = std::make_unique<TextRasterLayout>();
+    const auto attributed = CreateAttributed(text.data(), static_cast<uint32_t>(text.size()), color, &layout->caps);
+    layout->attributed.reset(attributed);
+    if (!attributed) return nullptr;
+    const auto setter = CTFramesetterCreateWithAttributedString(attributed);
+    TextRasterLayout::Owner setterOwner(setter, ReleaseCF);
+    if (!setter) return nullptr;
+
+    // A rounded editor line box can be just shorter than the native line.
+    // Fit at least the first line and keep its baseline at the same origin.
+    const auto metrics = LineMetrics();
+    const CGFloat naturalLineHeight = lineSpacingMethod != 0 && lineSpacing > 0
+        ? lineSpacing : metrics.ascent + metrics.descent + metrics.leading;
+    layout->frameHeight = std::ceil(std::max<CGFloat>(height, naturalLineHeight));
+    const auto path = CGPathCreateWithRect(CGRectMake(0, 0, width, layout->frameHeight), nullptr);
+    TextRasterLayout::Owner pathOwner(path, ReleaseCF);
+    if (!path) return nullptr;
+    const auto frame = CTFramesetterCreateFrame(setter, CFRangeMake(0, 0), path, nullptr);
+    TextRasterLayout::Owner frameOwner(frame, ReleaseCF);
+    if (!frame) return nullptr;
+
+    AppleCapsLines capsLines(frame, attributed, layout->caps, width, layout->frameHeight,
+        wrapping, alignment, font, naturalLineHeight, true, metrics);
+    const auto lines = capsLines.Lines();
+    if (!lines) return nullptr;
+    CFIndex lineCount = CFArrayGetCount(lines);
+    if (maxLines > 0) lineCount = std::min<CFIndex>(lineCount, maxLines);
+    layout->origins.resize(static_cast<size_t>(lineCount));
+    if (lineCount > 0)
+        capsLines.Origins(CFRangeMake(0, lineCount), layout->origins.data());
+
+    // Compute ink bounds before applying the device transform so the same
+    // shaped lines can be rasterized at any scroll offset.
+    const auto glyphBoundsOptions = static_cast<CTLineBoundsOptions>(
+        kCTLineBoundsUseGlyphPathBounds | kCTLineBoundsIncludeLanguageExtents);
+    for (CFIndex index = 0; index < lineCount; ++index) {
+        const auto line = static_cast<CTLineRef>(CFArrayGetValueAtIndex(lines, index));
+        CGRect bounds = CTLineGetBoundsWithOptions(line, static_cast<CTLineBoundsOptions>(0));
+        const auto glyphBounds = CTLineGetBoundsWithOptions(line, glyphBoundsOptions);
+        if (!CGRectIsNull(glyphBounds) && !CGRectIsInfinite(glyphBounds))
+            bounds = CGRectIsNull(bounds) ? glyphBounds : CGRectUnion(bounds, glyphBounds);
+        if (CGRectIsNull(bounds) || CGRectIsInfinite(bounds)) continue;
+        bounds.origin.x += layout->origins[index].x;
+        bounds.origin.y += layout->origins[index].y;
+        layout->bounds = CGRectIsNull(layout->bounds) ? bounds : CGRectUnion(layout->bounds, bounds);
+    }
+
+    auto& bounds = layout->bounds;
+    if (CGRectIsNull(bounds) || CGRectIsInfinite(bounds) || !(bounds.size.width > 0) || !(bounds.size.height > 0))
+        return nullptr;
+
+    const double availableVertical = std::max(0.0, static_cast<double>(height) - bounds.size.height);
+    if (paragraphAlignment == 1) layout->verticalOffset = -availableVertical;
+    else if (paragraphAlignment == 2) layout->verticalOffset = -availableVertical * 0.5;
+    bounds.origin.y += layout->verticalOffset;
+    layout->lines.reset(CFRetain(lines));
+    return layout;
+}
+#endif
+
 bool MetalTextFormat::Rasterize(const wchar_t* text, uint32_t textLength,
     float x, float y, float width, float height,
     const float* deviceTransform,
@@ -1770,6 +1915,21 @@ bool MetalTextFormat::Rasterize(const wchar_t* text, uint32_t textLength,
     std::vector<uint8_t>& pixels, uint32_t& pixelWidth,
     uint32_t& pixelHeight, float& deviceX, float& deviceY,
     const uint32_t* ranges, uint32_t rangeCount, int32_t visibility) const
+{
+    return Rasterize(text, textLength, x, y, width, height, deviceTransform,
+        clipX, clipY, clipWidth, clipHeight, r, g, b, a, pixels, pixelWidth,
+        pixelHeight, deviceX, deviceY, ranges, rangeCount, visibility, nullptr);
+}
+
+bool MetalTextFormat::Rasterize(const wchar_t* text, uint32_t textLength,
+    float x, float y, float width, float height,
+    const float* deviceTransform,
+    float clipX, float clipY, float clipWidth, float clipHeight,
+    float r, float g, float b, float a,
+    std::vector<uint8_t>& pixels, uint32_t& pixelWidth,
+    uint32_t& pixelHeight, float& deviceX, float& deviceY,
+    const uint32_t* ranges, uint32_t rangeCount, int32_t visibility,
+    const MetalScissorPixels* visibilityClip) const
 {
     pixels.clear(); pixelWidth = pixelHeight = 0; deviceX = deviceY = 0;
 #ifdef __APPLE__
@@ -1786,94 +1946,71 @@ bool MetalTextFormat::Rasterize(const wchar_t* text, uint32_t textLength,
         if (!std::isfinite(deviceTransform[i])) return false;
     }
 
-    // Color glyphs keep their palette and do not use the foreground color's
-    // alpha. Apply brush opacity to the context for both color and outline runs.
-    CGColorRef color = CGColorCreateGenericRGB(r, g, b, 1);
-    AppleCapsMap caps;
-    CFAttributedStringRef attributed = impl_->CreateAttributed(text, textLength, color, &caps);
-    std::vector<uint32_t> mappedRanges;
-    if (caps.Active()) { mappedRanges = caps.PaintRanges(ranges, rangeCount); ranges = mappedRanges.data(); rangeCount = mappedRanges.size() / 2; }
-    CTFramesetterRef setter = attributed
-        ? CTFramesetterCreateWithAttributedString(attributed) : nullptr;
-    // Editors round their line boxes to device-independent pixels. CoreText
-    // rejects a whole line when that box is slightly below the font's natural
-    // height (PingFang 16: 22 DIP versus 22.3999). Fit at least the first line;
-    // the caller's clip still governs visible pixels, and converting through
-    // frameHeight below keeps its baseline at the same drawing origin.
-    const CGFloat naturalLineHeight = impl_->lineSpacingMethod != 0 && impl_->lineSpacing > 0
-        ? impl_->lineSpacing
-        : impl_->LineMetrics().ascent + impl_->LineMetrics().descent + impl_->LineMetrics().leading;
-    const CGFloat frameHeight = std::ceil(std::max<CGFloat>(height, naturalLineHeight));
-    CGPathRef path = setter
-        ? CGPathCreateWithRect(CGRectMake(0, 0, width, frameHeight), nullptr) : nullptr;
-    CTFrameRef frame = path
-        ? CTFramesetterCreateFrame(setter, CFRangeMake(0, 0), path, nullptr) : nullptr;
-    if (!color || !attributed || !setter || !path || !frame) {
-        ReleaseCF(frame); ReleaseCF(path); ReleaseCF(setter);
-        ReleaseCF(attributed); ReleaseCF(color);
-        return false;
+    const std::wstring_view content(text, textLength);
+    const std::array<float, 5> layoutParameters{width, height, r, g, b};
+    const auto revision = impl_->generation.load(std::memory_order_acquire);
+    // Core Text layout objects stay on their creating thread. The cache is
+    // bounded across formats and keeps short labels to limit retained memory.
+    // Two entries per bucket let visible labels with colliding hashes reuse
+    // their layouts across fractional scroll positions.
+    struct LayoutBucket {
+        std::unique_ptr<TextRasterLayout> recent;
+        std::unique_ptr<TextRasterLayout> older;
+    };
+    static thread_local std::array<LayoutBucket, 256> layouts;
+    LayoutBucket* bucket = nullptr;
+    if (content.size() <= 256) {
+        size_t hash = std::hash<std::wstring_view>{}(content);
+        const auto combine = [&hash](size_t value) {
+            hash ^= value + 0x9e3779b9 + (hash << 6) + (hash >> 2);
+        };
+        combine(std::hash<uint64_t>{}(impl_->cacheId));
+        combine(std::hash<uint64_t>{}(revision));
+        for (float value : layoutParameters) combine(std::hash<float>{}(value));
+        bucket = &layouts[hash % layouts.size()];
     }
 
-    // Core Text reports each line's bounds relative to that line's origin and
-    // each origin relative to the frame path.  Union those bounds before
-    // allocating the bitmap: TextBlock deliberately uses a 10000-DIP fallback
-    // layout width for unconstrained lines, and allocating that transparent
-    // tail for every run is both wasteful and especially bad after rotation.
-    CGRect textBounds = CGRectNull;
-    AppleCapsLines capsLines(frame, attributed, caps, width, frameHeight, impl_->wrapping, impl_->alignment, impl_->font, naturalLineHeight, true, impl_->LineMetrics());
-    CFArrayRef lines = capsLines.Lines();
-    CFIndex lineCount = lines ? CFArrayGetCount(lines) : 0;
-    if (impl_->maxLines > 0)
-        lineCount = std::min<CFIndex>(lineCount, impl_->maxLines);
-    std::vector<CGPoint> lineOrigins(static_cast<size_t>(lineCount));
-    if (lineCount > 0) {
-        capsLines.Origins(CFRangeMake(0, lineCount), lineOrigins.data());
-    }
-    for (CFIndex index = 0; index < lineCount; ++index) {
-        auto line = static_cast<CTLineRef>(CFArrayGetValueAtIndex(lines, index));
-        CGRect bounds = CTLineGetBoundsWithOptions(
-            line, static_cast<CTLineBoundsOptions>(0));
-        const auto glyphBoundsOptions = static_cast<CTLineBoundsOptions>(
-            kCTLineBoundsUseGlyphPathBounds | kCTLineBoundsIncludeLanguageExtents);
-        CGRect glyphBounds = CTLineGetBoundsWithOptions(line, glyphBoundsOptions);
-        if (!CGRectIsNull(glyphBounds) && !CGRectIsInfinite(glyphBounds)) {
-            bounds = CGRectIsNull(bounds) ? glyphBounds : CGRectUnion(bounds, glyphBounds);
+    const auto matches = [&](const TextRasterLayout* entry) {
+        return entry && entry->formatId == impl_->cacheId && entry->revision == revision &&
+            entry->text == content && entry->layoutParameters == layoutParameters;
+    };
+    const TextRasterLayout* layout = nullptr;
+    if (bucket) {
+        if (matches(bucket->recent.get())) {
+            layout = bucket->recent.get();
+        } else if (matches(bucket->older.get())) {
+            std::swap(bucket->recent, bucket->older);
+            layout = bucket->recent.get();
         }
-        if (CGRectIsNull(bounds) || CGRectIsInfinite(bounds)) continue;
-        bounds.origin.x += lineOrigins[static_cast<size_t>(index)].x;
-        bounds.origin.y += lineOrigins[static_cast<size_t>(index)].y;
-        textBounds = CGRectIsNull(textBounds) ? bounds : CGRectUnion(textBounds, bounds);
     }
-    if (CGRectIsNull(textBounds) || CGRectIsInfinite(textBounds) ||
-        !(textBounds.size.width > 0) || !(textBounds.size.height > 0)) {
-        ReleaseCF(frame); ReleaseCF(path); ReleaseCF(setter);
-        ReleaseCF(attributed); ReleaseCF(color);
-        return false;
+    std::unique_ptr<TextRasterLayout> transient;
+    if (!layout) {
+        transient = impl_->PrepareRasterLayout(content, width, height, r, g, b);
+        if (!transient) return false;
+        layout = transient.get();
+        if (bucket && CFArrayGetCount(static_cast<CFArrayRef>(layout->lines.get())) <= 8) {
+            transient->formatId = impl_->cacheId;
+            transient->revision = revision;
+            transient->text = content;
+            transient->layoutParameters = layoutParameters;
+            bucket->older = std::move(bucket->recent);
+            bucket->recent = std::move(transient);
+        }
     }
 
-    // CoreText lays frames from the top. DirectWrite paragraph alignment is a
-    // vertical alignment contract (Near/Far/Center), so translate the selected
-    // line set inside the requested layout height before computing device
-    // bounds and drawing it.
-    double verticalOffset = 0.0;
-    double availableVertical = std::max(0.0,
-        static_cast<double>(height) - static_cast<double>(textBounds.size.height));
-    if (impl_->paragraphAlignment == 1) verticalOffset = -availableVertical;
-    else if (impl_->paragraphAlignment == 2) verticalOffset = -availableVertical * 0.5;
-    textBounds.origin.y += verticalOffset;
-
+    const auto lines = static_cast<CFArrayRef>(layout->lines.get());
+    const auto attributed = static_cast<CFAttributedStringRef>(layout->attributed.get());
+    const auto& textBounds = layout->bounds;
+    const auto frameHeight = layout->frameHeight;
     const float m11 = deviceTransform[0], m12 = deviceTransform[1];
     const float m21 = deviceTransform[2], m22 = deviceTransform[3];
-    const float dx = deviceTransform[4], dy = deviceTransform[5];
+    const auto origin = GetTextRasterOrigin(deviceTransform, x, y);
+    // Core Text is y-up inside the frame; Jalium device coordinates are y-down.
+    const double frameX = origin.x + m21 * frameHeight;
+    const double frameY = origin.y + m22 * frameHeight;
     auto mapPoint = [&](double coreTextX, double coreTextY) {
-        // Core Text is y-up inside the frame; Jalium drawing coordinates are
-        // y-down.  Convert through (localY = height - coreTextY), then apply
-        // the complete local-to-device matrix (DPI included).
-        const double localX = static_cast<double>(x) + coreTextX;
-        const double localY = static_cast<double>(y) + frameHeight - coreTextY;
-        return CGPointMake(
-            m11 * localX + m21 * localY + dx,
-            m12 * localX + m22 * localY + dy);
+        return CGPointMake(frameX + m11 * coreTextX - m21 * coreTextY,
+                           frameY + m12 * coreTextX - m22 * coreTextY);
     };
 
     const double left = CGRectGetMinX(textBounds);
@@ -1889,86 +2026,64 @@ bool MetalTextFormat::Rasterize(const wchar_t* text, uint32_t textLength,
         minX = std::min(minX, corners[i].x); maxX = std::max(maxX, corners[i].x);
         minY = std::min(minY, corners[i].y); maxY = std::max(maxY, corners[i].y);
     }
-    if (!std::isfinite(minX) || !std::isfinite(maxX) ||
-        !std::isfinite(minY) || !std::isfinite(maxY)) {
-        ReleaseCF(frame); ReleaseCF(path); ReleaseCF(setter);
-        ReleaseCF(attributed); ReleaseCF(color);
-        return false;
+    const auto raster = GetTextRasterBounds(minX, minY, maxX, maxY,
+        clipX, clipY, clipWidth, clipHeight, visibilityClip);
+    if (!raster) return false;
+
+    std::vector<uint32_t> mappedRanges;
+    if (layout->caps.Active()) {
+        mappedRanges = layout->caps.PaintRanges(ranges, rangeCount);
+        ranges = mappedRanges.data();
+        rangeCount = static_cast<uint32_t>(mappedRanges.size() / 2);
     }
 
-    // Two device pixels cover antialiasing, italic overhang and CoreText's
-    // hinted image bounds.  Crop to the active Metal scissor before allocating
-    // so a long line or a rotated 10000-DIP layout constraint cannot create an
-    // off-screen texture.
-    constexpr double padding = 2.0;
-    double rasterLeft = std::max(std::floor(minX - padding), static_cast<double>(clipX));
-    double rasterTop = std::max(std::floor(minY - padding), static_cast<double>(clipY));
-    double rasterRight = std::min(std::ceil(maxX + padding),
-        static_cast<double>(clipX + clipWidth));
-    double rasterBottom = std::min(std::ceil(maxY + padding),
-        static_cast<double>(clipY + clipHeight));
-    double rasterWidth = rasterRight - rasterLeft;
-    double rasterHeight = rasterBottom - rasterTop;
-    if (!(rasterWidth > 0) || !(rasterHeight > 0) ||
-        rasterWidth > 32768.0 || rasterHeight > 32768.0) {
-        ReleaseCF(frame); ReleaseCF(path); ReleaseCF(setter);
-        ReleaseCF(attributed); ReleaseCF(color);
-        return false;
-    }
-
-    pixelWidth = static_cast<uint32_t>(rasterWidth);
-    pixelHeight = static_cast<uint32_t>(rasterHeight);
+    pixelWidth = static_cast<uint32_t>(raster->Width());
+    pixelHeight = static_cast<uint32_t>(raster->Height());
     const size_t rowBytes = static_cast<size_t>(pixelWidth) * 4;
     if (pixelHeight > std::numeric_limits<size_t>::max() / rowBytes) {
-        ReleaseCF(frame); ReleaseCF(path); ReleaseCF(setter);
-        ReleaseCF(attributed); ReleaseCF(color);
         pixelWidth = pixelHeight = 0;
         return false;
     }
     pixels.assign(rowBytes * pixelHeight, 0);
     CGColorSpaceRef colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    TextRasterLayout::Owner colorSpaceOwner(colorSpace, ReleaseCF);
     CGContextRef context = colorSpace ? CGBitmapContextCreate(
         pixels.data(), pixelWidth, pixelHeight, 8, rowBytes, colorSpace,
         kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little) : nullptr;
+    TextRasterLayout::Owner contextOwner(context, ReleaseCF);
     if (!context) {
-        ReleaseCF(context); ReleaseCF(colorSpace); ReleaseCF(frame);
-        ReleaseCF(path); ReleaseCF(setter); ReleaseCF(attributed); ReleaseCF(color);
         pixels.clear(); pixelWidth = pixelHeight = 0;
         return false;
     }
 
     // Device coordinates and texture rows run downwards, while the bitmap
-    // CGContext runs upwards. Reflect the device Y coordinate in the cropped
+    // CGContext runs upwards. Reflect the device Y coordinate in the
     // bitmap height so glyphs stay upright, including under rotation and DPI.
     CGAffineTransform textToBitmap = CGAffineTransformMake(
         m11, -m12, -m21, m22,
-        m11 * x + m21 * (y + frameHeight) + dx - rasterLeft,
-        pixelHeight - (m12 * x + m22 * (y + frameHeight) + dy - rasterTop));
+        frameX - raster->left, pixelHeight - (frameY - raster->top));
     CGContextConcatCTM(context, textToBitmap);
     CGContextSetTextMatrix(context, CGAffineTransformIdentity);
     CGContextSetAlpha(context, std::clamp(a, 0.0f, 1.0f));
     ConfigureFontPositioning(context, UsesFractionalFontPositioning(*this));
-    for(CFIndex index=0;index<lineCount;++index){
-        CTLineRef line=static_cast<CTLineRef>(const_cast<void*>(
-            CFArrayGetValueAtIndex(lines,index)));
-        CGPoint origin=lineOrigins[static_cast<size_t>(index)];
+    for (size_t index = 0; index < layout->origins.size(); ++index) {
+        const auto line = static_cast<CTLineRef>(CFArrayGetValueAtIndex(lines, index));
+        const auto lineOrigin = layout->origins[index];
         CFArrayRef runs = CTLineGetGlyphRuns(line);
         for (CFIndex runIndex = 0; runIndex < CFArrayGetCount(runs); ++runIndex) {
             auto run = static_cast<CTRunRef>(CFArrayGetValueAtIndex(runs, runIndex));
             if (!IsFontRunInvisible(CTRunGetAttributes(run)))
-                DrawFontRunRanges(run, context, CGPointMake(origin.x, origin.y + verticalOffset),
+                DrawFontRunRanges(run, context, CGPointMake(lineOrigin.x, lineOrigin.y + layout->verticalOffset),
                     CFAttributedStringGetString(attributed), ranges, rangeCount, visibility);
         }
     }
-    deviceX = static_cast<float>(rasterLeft);
-    deviceY = static_cast<float>(rasterTop);
-    ReleaseCF(context); ReleaseCF(colorSpace); ReleaseCF(frame); ReleaseCF(path);
-    ReleaseCF(setter); ReleaseCF(attributed); ReleaseCF(color);
+    deviceX = static_cast<float>(raster->left);
+    deviceY = static_cast<float>(raster->top);
     return true;
 #else
     (void)text; (void)textLength; (void)x; (void)y; (void)width; (void)height;
     (void)deviceTransform; (void)clipX; (void)clipY; (void)clipWidth; (void)clipHeight;
-    (void)r; (void)g; (void)b; (void)a;
+    (void)r; (void)g; (void)b; (void)a; (void)visibilityClip;
     return false;
 #endif
 }

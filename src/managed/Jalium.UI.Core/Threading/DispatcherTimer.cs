@@ -278,7 +278,8 @@ public sealed class DispatcherTimer
     /// </summary>
     private bool ShouldUseCompositionTarget()
     {
-        return ShouldUseCompositionTarget(_interval, CompositionTarget.RefreshRate);
+        // Idle callbacks must wait behind input and rendering, including at frame-rate intervals.
+        return Priority >= DispatcherPriority.Background && ShouldUseCompositionTarget(_interval, CompositionTarget.RefreshRate);
     }
 
     // 高刷屏仍将常见的 60fps 动画接到高精度帧钟，避免反复重启普通定时器时的粗粒度等待。
@@ -464,7 +465,7 @@ public sealed class DispatcherTimer
             try
             {
                 DispatcherOperation operation =
-                    _dispatcher.BeginInvoke(() => RaiseQueuedTick(generation));
+                    _dispatcher.BeginInvoke(Priority, () => RaiseQueuedTick(generation));
                 generation.TrackPendingOperation(operation);
 
                 DispatcherOperation? existing = Interlocked.CompareExchange(

@@ -10,6 +10,27 @@ namespace Jalium.UI.Tests;
 
 public sealed class FormattedGlyphParityTests
 {
+    [Theory]
+    [InlineData(60)]
+    [InlineData(75)]
+    public void BatchedPaintConstraintsMatchSequentialLayout(double width)
+    {
+        var sequential = new FormattedText("first line\nsecond line ", "Test Sans", 12);
+        sequential.SetMaxTextWidths([60, 35]);
+        var batched = new FormattedText(sequential.Text, sequential.FontFamily, sequential.FontSize);
+        batched.SetMaxTextWidths([60, 35]);
+
+        sequential.MaxTextWidth = width;
+        sequential.MaxTextHeight = 24;
+        batched.SetLayoutConstraints(width, 24);
+
+        Assert.Equal(sequential.GetMaxTextWidths(), batched.GetMaxTextWidths());
+        Assert.Equal(sequential.Width, batched.Width);
+        Assert.Equal(sequential.WidthIncludingTrailingWhitespace, batched.WidthIncludingTrailingWhitespace);
+        Assert.Equal(sequential.Height, batched.Height);
+        Assert.Equal(sequential.LineCount, batched.LineCount);
+    }
+
     [Fact]
     public void FormattedTextRenderSnapshotReusesComputedStateAndDetachesRangeWrites()
     {

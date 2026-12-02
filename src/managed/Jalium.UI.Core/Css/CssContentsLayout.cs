@@ -29,7 +29,15 @@ internal static class CssContentsLayout
     {
         if (!s_active) return null;
         var raw = new CssPanelChildren(owner, includeInactive, expandContents: false);
-        if (!raw.Enumerate().Any(IsSpecified)) return null;
+        bool hasContents = false;
+        foreach (var child in raw)
+        {
+            if (!IsSpecified(child)) continue;
+            hasContents = true;
+            break;
+        }
+        if (!hasContents) return null;
+
         var result = new List<UIElement>();
         foreach (var child in raw) Append(child);
         return result.ToArray();
