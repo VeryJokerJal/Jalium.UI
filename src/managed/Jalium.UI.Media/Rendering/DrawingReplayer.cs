@@ -200,6 +200,10 @@ internal static class DrawingReplayer
                     target.PushClip((Geometry)c.A!);
                     break;
 
+                case DrawCommandKind.PushRectangleClip:
+                    target.PushRectangleClip(c.RectangleClipBounds);
+                    break;
+
                 case DrawCommandKind.PushOpacity:
                     target.PushOpacity(c.V0);
                     break;

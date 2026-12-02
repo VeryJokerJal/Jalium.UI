@@ -77,7 +77,8 @@ internal static class CssBorderRadiusProperties
         // SetCurrentValue and native coercion can change the projection without
         // creating a local value. They must not leave an older CSS shape active.
         var size = target is FrameworkElement element ? element.RenderSize : default;
-        return value is not null && Equals(target.GetValue(dp), value.Horizontal(size)) ? value : null;
+        return value is not null && target.GetValue(dp) is CornerRadius projected && projected.Equals(value.Horizontal(size))
+            ? value : null;
     }
 
     internal static bool IsTemplateRadiusBinding(DependencyProperty? source, DependencyProperty target)

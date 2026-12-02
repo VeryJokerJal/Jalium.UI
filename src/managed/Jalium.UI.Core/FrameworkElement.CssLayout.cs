@@ -12,7 +12,20 @@ public partial class FrameworkElement
     /// the CSS engine's apply diff (which also calls InvalidateMeasure).
     /// </summary>
     internal CssLayoutState? CssLayout;
-    internal CssDisplayMode CssDisplayMode;
+    private CssDisplayMode _cssDisplayMode;
+    internal CssDisplayMode CssDisplayMode
+    {
+        get => _cssDisplayMode;
+        set
+        {
+            if (value is CssDisplayMode.TableColumn or CssDisplayMode.TableColumnGroup)
+                CssTableLayout.ObserveColumnDefinition();
+            _cssDisplayMode = value;
+        }
+    }
+
+    // A conservative prefilter. The table allocation still checks the current parent.
+    internal bool MayHaveCollapsedCssTableTrack;
     internal bool CssInlineOuter;
     internal CssParentBoxContext? CssParentBox, LastCssMeasureBox, LastCssArrangeBox;
     // These parents supply a percentage basis while leaving margins to the child.

@@ -16,6 +16,9 @@ namespace Jalium.UI;
 /// </summary>
 public class FrameworkContentElement : ContentElement, IFrameworkInputElement, ISupportInitialize, IQueryAmbient
 {
+    internal Styling.CssXmlIdentity.Metadata? CssMarkupMetadata;
+    internal Styling.CssNode? CssStyleNode;
+
     internal override void OnEffectiveValueSourceChanged(DependencyProperty property)
     {
         base.OnEffectiveValueSourceChanged(property);
@@ -267,7 +270,7 @@ public class FrameworkContentElement : ContentElement, IFrameworkInputElement, I
     internal override (object? value, BaseValueSource source) GetUncoercedBaseValueInternal(DependencyProperty property)
     {
         var local = base.GetUncoercedBaseValueInternal(property);
-        if (local.source != BaseValueSource.Default ||
+        if (local.source != BaseValueSource.Default || property.InheritanceVersion == 0 ||
             !property.GetMetadata(GetType()).Inherits || Parent is not DependencyObject parent)
             return local;
 

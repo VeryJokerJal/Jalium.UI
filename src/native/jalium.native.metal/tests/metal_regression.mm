@@ -1,22 +1,31 @@
 #include "jalium_api.h"
 #include "jalium_platform.h"
 #include "jalium_media.h"
+#include "metal_backend.h"
+#include "../src/metal_present_gate.h"
+#include "../src/metal_presentation.h"
+#include "../src/metal_shaders.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #import <AppKit/AppKit.h>
 #import <ImageIO/ImageIO.h>
+#import <QuartzCore/CAMetalLayer.h>
 #import <objc/runtime.h>
+#include <dispatch/dispatch.h>
 
 extern "C" void jalium_metal_init();
 extern "C" void jalium_fill_path(JaliumRenderTarget*, float, float,
@@ -25,6 +34,358 @@ extern "C" void jalium_fill_path(JaliumRenderTarget*, float, float,
 static void Check(bool condition, const char* message)
 {
     if (!condition) throw std::runtime_error(message);
+}
+
+static void TestPresentationCopy()
+{
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    Check(device != nil, "Metal device for presentation copy");
+    NSError* error = nil;
+    id<MTLLibrary> library = [device newLibraryWithSource:
+        [NSString stringWithUTF8String:jalium::kMetalCoreShaderSource] options:nil error:&error];
+    if (!library) throw std::runtime_error(error ? error.localizedDescription.UTF8String : "Presentation shader library");
+    auto pipeline = jalium::CreatePresentationPipeline(device, library, &error);
+    if (!pipeline) throw std::runtime_error(error ? error.localizedDescription.UTF8String : "Presentation pipeline");
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+
+    constexpr NSUInteger width = 6, height = 4;
+    constexpr NSUInteger bytesPerPixel = 4, readbackStride = 256;
+    std::array<uint8_t, width * height * bytesPerPixel> pixels{};
+    for (NSUInteger y = 0; y < height; ++y) {
+        for (NSUInteger x = 0; x < width; ++x) {
+            const NSUInteger i = (y * width + x) * bytesPerPixel;
+            pixels[i] = 15 * x;
+            pixels[i + 1] = 20 * y;
+            pixels[i + 2] = 9 * (x + y);
+            pixels[i + 3] = 25 * (x + y);
+        }
+    }
+    auto textureDescriptor = [](NSUInteger w, NSUInteger h, MTLStorageMode storage, MTLTextureUsage usage) {
+        auto* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+            width:w height:h mipmapped:NO];
+        descriptor.storageMode = storage;
+        descriptor.usage = usage;
+        return descriptor;
+    };
+    auto source = [device newTextureWithDescriptor:textureDescriptor(width, height,
+        device.hasUnifiedMemory ? MTLStorageModeShared : MTLStorageModeManaged, MTLTextureUsageShaderRead)];
+    Check(source != nil, "Presentation source texture");
+    [source replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0
+        withBytes:pixels.data() bytesPerRow:width * bytesPerPixel];
+
+    for (NSUInteger scale : {1u, 2u}) {
+        const NSUInteger w = width / scale, h = height / scale;
+        auto result = [device newTextureWithDescriptor:
+            textureDescriptor(w, h, MTLStorageModePrivate, MTLTextureUsageRenderTarget)];
+        auto buffer = [device newBufferWithLength:readbackStride * h options:MTLResourceStorageModeShared];
+        auto command = [queue commandBuffer];
+        Check(result && buffer && command, "Presentation output resources");
+        Check(jalium::EncodePresentationCopy(command, result, source, pipeline), "Presentation encoder");
+        auto blit = [command blitCommandEncoder];
+        [blit copyFromTexture:result sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+            sourceSize:MTLSizeMake(w, h, 1) toBuffer:buffer destinationOffset:0
+            destinationBytesPerRow:readbackStride destinationBytesPerImage:readbackStride * h];
+        [blit endEncoding];
+        [command commit];
+        [command waitUntilCompleted];
+        Check(command.status == MTLCommandBufferStatusCompleted, "Presentation command completed");
+
+        const auto* actual = static_cast<const uint8_t*>(buffer.contents);
+        for (NSUInteger y = 0; y < h; ++y) for (NSUInteger x = 0; x < w; ++x) {
+            for (NSUInteger c = 0; c < bytesPerPixel; ++c) {
+                unsigned sum = 0;
+                for (NSUInteger dy = 0; dy < scale; ++dy) for (NSUInteger dx = 0; dx < scale; ++dx)
+                    sum += pixels[((y * scale + dy) * width + x * scale + dx) * bytesPerPixel + c];
+                const auto count = scale * scale;
+                const int expected = static_cast<int>((sum + count / 2) / count);
+                const int value = actual[y * readbackStride + x * bytesPerPixel + c];
+                Check(std::abs(value - expected) <= (scale == 1 ? 0 : 1),
+                    scale == 1 ? "Presentation must copy BGRA texels exactly" :
+                        "Presentation must still filter when drawable size differs");
+            }
+        }
+    }
+}
+
+static void TestAsyncPresentGate()
+{
+    jalium::MetalPresentGate<int, int> gate;
+    int submittedFrame = 0;
+    auto submit = [&](int texture, int frame) {
+        return gate.SubmitScene(texture, [&] { submittedFrame = frame; }).startWorker;
+    };
+    Check(submit(1, 1), "first scene must wake the drawable worker");
+    const auto first = gate.TakeRequest();
+    Check(first && first->scene == 1, "worker must acquire the submitted scene");
+
+    std::promise<void> drawableAvailable;
+    auto worker = std::async(std::launch::async, [&gate, &submittedFrame, generation = first->generation,
+            ready = drawableAvailable.get_future()] {
+        ready.wait();
+        int presented = 0;
+        gate.TryPresent(generation, [&] { presented = submittedFrame; });
+        return presented;
+    });
+    const bool secondWorker = submit(1, 2);
+    drawableAvailable.set_value();
+    Check(worker.get() == 2 && !secondWorker, "one drawable must present the latest committed scene");
+    Check(!gate.TakeRequest(), "a successful read must consume pending writes to the same scene");
+
+    Check(submit(1, 3), "next scene must wake an idle worker");
+    const auto old = gate.TakeRequest();
+    Check(old && gate.IsCurrent(old->generation), "worker must see the old scene before resize");
+    gate.Invalidate();
+    Check(!submit(2, 4), "resizing must retain the in-flight acquisition's slot");
+    Check(!gate.TryPresent(old->generation, [] {}), "resize must prevent a stale scene from presenting");
+    const auto resized = gate.TakeRequest();
+    Check(resized && resized->scene == 2, "the worker must take the resized scene next");
+
+    // Simulate a drawable timeout followed by a newer submission, then a
+    // submission arriving after a successful present was already queued.
+    Check(!submit(2, 5), "the existing worker must serve a frame after a timeout");
+    const auto retry = gate.TakeRequest();
+    Check(retry && gate.TryPresent(retry->generation, [&] {
+        Check(submittedFrame == 5, "retry must use the updated scene");
+    }), "the newer submission must survive the failed acquisition");
+    Check(!submit(2, 6), "submit while the worker is finishing a present");
+    const auto final = gate.TakeRequest();
+    Check(final && gate.TryPresent(final->generation, [&] {
+        Check(submittedFrame == 6, "the last scene must be presented at idle");
+    }), "a write after presentation commit must get its own drawable");
+    Check(!gate.TakeRequest(), "the worker must return to idle");
+
+    gate.RecordError(4);
+    gate.RecordError(0);
+    Check(gate.TakeError() == 4 && gate.TakeError() == 0, "report a worker failure once");
+}
+
+static void TestDrawableTimeoutRetainsFinalScene()
+{
+    jalium::MetalPresentGate<int, int> gate;
+
+    Check(gate.SubmitScene(1, [] {}).startWorker, "the first scene needs a worker");
+    auto request = gate.TakeRequest();
+    Check(request && request->scene == 1, "the worker must see the pending scene");
+    gate.RetryPresentation(*request);
+    request = gate.TakeRequest();
+    Check(request && request->scene == 1, "a timeout must retain the final scene");
+    request->drawable = 10;
+    Check(gate.PreparePresentation(*request) && request->scene == 1 &&
+        gate.TryPresent(request->generation, [] {}), "the final scene must present without further input");
+    Check(!gate.TakeRequest(), "a successful retry should leave the worker idle");
+
+    Check(gate.SubmitScene(2, [] {}).startWorker, "a new scene must get its own retry");
+    request = gate.TakeRequest();
+    Check(request.has_value(), "the second scene must have a request");
+    gate.RetryPresentation(*request);
+    request = gate.TakeRequest();
+    Check(request && request->scene == 2, "the second scene should be retried once");
+    gate.RetryPresentation(*request);
+    Check(!gate.TakeRequest(), "a permanently unavailable drawable must not spin the worker");
+
+    Check(gate.SubmitScene(3, [] {}).startWorker, "a later frame must wake the worker");
+    request = gate.TakeRequest();
+    Check(request.has_value() && !gate.SubmitScene(4, [] {}).startWorker,
+        "keep one worker while recording a newer scene");
+    gate.RetryPresentation(*request);
+    request = gate.TakeRequest();
+    Check(request && request->scene == 4, "the newer scene must replace the timed-out scene");
+    gate.Invalidate();
+    gate.RetryPresentation(*request);
+    Check(!gate.TakeRequest(), "a resize or close must discard the old scene");
+
+    Check(gate.PrefetchDrawable(), "a new prefetch must wake the worker");
+    request = gate.TakeRequest();
+    Check(request.has_value() && !request->scene, "prefetch has no scene to retry");
+    gate.RetryPresentation(*request);
+    Check(!gate.TakeRequest(), "an empty prefetch must return to idle after a timeout");
+}
+
+static void TestRejectedDrawableRetainsSelectedScene()
+{
+    jalium::MetalPresentGate<int, int> gate;
+    Check(gate.PrefetchDrawable(), "start acquiring before the first scene");
+    auto request = gate.TakeRequest();
+    Check(request && !request->scene && !gate.SubmitScene(1, [] {}).startWorker,
+        "commit a scene while the worker is acquiring");
+    request->drawable = 5;
+    Check(gate.PreparePresentation(*request) && request->scene == 1,
+        "prepare the scene committed during acquisition");
+
+    gate.RetryPresentation(*request);
+    request = gate.TakeRequest();
+    Check(request && request->scene == 1 && request->sceneWasRetried && !request->drawable,
+        "rejecting the acquired drawable must retain the selected scene for a fresh drawable");
+    Check(!gate.SubmitScene(2, [] {}).startWorker, "commit a newer scene during the retry");
+    request->drawable = 6;
+    Check(gate.PreparePresentation(*request) && request->scene == 2 && !request->sceneWasRetried,
+        "the newer scene must keep its own retry when it replaces a retrying scene");
+
+    gate.RetryPresentation(*request);
+    request = gate.TakeRequest();
+    Check(request && request->scene == 2 && request->sceneWasRetried && !request->drawable,
+        "an encoding failure must keep the latest scene even after input stops");
+    request->drawable = 7;
+    Check(gate.PreparePresentation(*request) && request->scene == 2 &&
+        gate.TryPresent(request->generation, [] {}), "present the retained scene");
+    Check(!gate.TakeRequest(), "drain the worker after presenting the retained scene");
+}
+
+static void TestDrawablePrefetch()
+{
+    jalium::MetalPresentGate<int, int> gate;
+    Check(gate.PrefetchDrawable() && !gate.PrefetchDrawable(), "allow a single early drawable request");
+    auto request = gate.TakeRequest();
+    Check(request && !request->scene && !request->drawable, "drawable acquisition must start before scene submission");
+    request->drawable = 5;
+    Check(!gate.PreparePresentation(*request), "hold a ready drawable while the producer is drawing");
+    Check(!gate.TakeRequest(), "the worker can exit with a ready drawable");
+    int sceneCommits = 0;
+    auto commit = [&] { ++sceneCommits; };
+    auto submission = gate.SubmitScene(0, commit);
+    Check(submission.drawable == 5 && !submission.startWorker && sceneCommits == 0 && !gate.TakeRequest(),
+        "the producer can present with its own command buffer and leave no copy queued");
+
+    Check(gate.PrefetchDrawable(), "prefetch the next frame");
+    request = gate.TakeRequest();
+    Check(request.has_value(), "the second request must exist");
+    Check(!gate.SubmitScene(1, [] {}).startWorker && !gate.SubmitScene(2, [] {}).startWorker,
+        "one in-flight acquisition must serve all pending writes");
+    request->drawable = 6;
+    Check(gate.PreparePresentation(*request) && request->scene == 2 && request->drawable == 6,
+        "if the scene committed first, the worker must present the latest scene");
+    Check(gate.TryPresent(request->generation, [] {}) && !gate.TakeRequest(),
+        "a late drawable should leave the worker idle after presentation");
+
+    Check(gate.PrefetchDrawable(), "prefetch for a submission race");
+    request = gate.TakeRequest();
+    Check(request && !request->drawable, "the producer starts finalizing while acquisition is in progress");
+    request->drawable = 7;
+    Check(!gate.PreparePresentation(*request), "the drawable arrives while the producer finalizes the frame");
+    submission = gate.SubmitScene(3, commit);
+    Check(submission.drawable == 7 && !submission.startWorker && sceneCommits == 0,
+        "submission must take the late drawable before committing the scene");
+    Check(!gate.TakeRequest(), "no second command buffer is queued while the drawable is held by the producer");
+
+    submission = gate.SubmitScene(3, commit);
+    Check(!submission.drawable && submission.startWorker && sceneCommits == 1,
+        "rejecting the late drawable must commit the scene once and resume acquisition");
+    request = gate.TakeRequest();
+    Check(request && request->scene == 3 && !request->drawable, "the worker must acquire a fresh drawable");
+    Check(gate.TryPresent(request->generation, [] {}) && !gate.TakeRequest(), "the worker must finish the fallback");
+
+    Check(gate.PrefetchDrawable(), "prefetch before resize");
+    request = gate.TakeRequest();
+    Check(request.has_value(), "the resize fixture must have an acquisition in flight");
+    gate.Invalidate();
+    request->drawable = 8;
+    Check(!gate.PreparePresentation(*request) && !gate.TakeRequest(),
+        "an acquisition from the previous size must not enter the new generation");
+
+    Check(gate.PrefetchDrawable(), "prefetch a drawable already ready at resize");
+    request = gate.TakeRequest();
+    Check(request.has_value(), "the resize fixture must have a drawable request");
+    request->drawable = 9;
+    Check(!gate.PreparePresentation(*request), "park the ready drawable");
+    gate.Invalidate();
+    Check(!gate.TakeRequest(), "resize must drain the worker after parking a drawable");
+    submission = gate.SubmitScene(4, commit);
+    Check(!submission.drawable && submission.startWorker, "resize must discard a parked drawable");
+}
+
+@interface DelayedDrawableLayer : CAMetalLayer {
+@public
+    dispatch_semaphore_t requested;
+    dispatch_semaphore_t releaseDrawable;
+    std::atomic<bool> calledOnMain;
+    std::atomic<bool> finished;
+}
+@end
+
+@implementation DelayedDrawableLayer
+- (id<CAMetalDrawable>)nextDrawable
+{
+    finished.store(false);
+    calledOnMain.store([NSThread isMainThread]);
+    dispatch_semaphore_signal(requested);
+    if (!calledOnMain.load())
+        dispatch_semaphore_wait(releaseDrawable, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    finished.store(true);
+    return nil;
+}
+@end
+
+static void TestPendingDrawableDoesNotBlockScene()
+{
+    constexpr int size = 32;
+    constexpr int resizedSize = 48;
+    NSRect bounds = NSMakeRect(0, 0, size, size);
+    auto* window = [[NSWindow alloc] initWithContentRect:bounds
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    auto* view = [[NSView alloc] initWithFrame:bounds];
+    auto* layer = [DelayedDrawableLayer layer];
+    layer->requested = dispatch_semaphore_create(0);
+    layer->releaseDrawable = dispatch_semaphore_create(0);
+    layer->calledOnMain.store(false);
+    layer->finished.store(false);
+    window.contentView = view;
+    view.wantsLayer = YES;
+    view.layer = layer;
+    Check(view.window != nil, "a detached view would bypass drawable acquisition");
+    std::unique_ptr<JaliumContext, decltype(&jalium_context_destroy)> context(
+        jalium_context_create(JALIUM_BACKEND_METAL), jalium_context_destroy);
+    Check(context != nullptr, "Metal context creation failed");
+    JaliumSurfaceDescriptor descriptor{};
+    descriptor.platform = JALIUM_PLATFORM_MACOS;
+    descriptor.kind = JALIUM_SURFACE_KIND_NATIVE_WINDOW;
+    descriptor.handle0 = reinterpret_cast<intptr_t>((__bridge void*)view);
+    const char* setting = std::getenv("JALIUM_MACOS_ASYNC_PRESENT");
+    const bool hadOverride = setting != nullptr;
+    const std::string overrideValue = hadOverride ? setting : "";
+    unsetenv("JALIUM_MACOS_ASYNC_PRESENT");
+    std::unique_ptr<JaliumRenderTarget, decltype(&jalium_render_target_destroy)> target(
+        jalium_render_target_create_for_surface(context.get(), &descriptor, size, size),
+        jalium_render_target_destroy);
+    if (hadOverride) setenv("JALIUM_MACOS_ASYNC_PRESENT", overrideValue.c_str(), 1);
+    Check(target != nullptr, "Metal target creation failed");
+
+    Check(jalium_render_target_request_readback(target.get()) == JALIUM_OK, "readback request failed");
+    Check(jalium_render_target_begin_draw(target.get()) == JALIUM_OK, "BeginDraw failed");
+    Check(dispatch_semaphore_wait(layer->requested, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
+        "the attached target must request a drawable before encoding the scene");
+    Check(!layer->calledOnMain.load(), "drawable acquisition must stay off AppKit's main thread");
+    jalium_render_target_clear(target.get(), 0, 0, 1, 1);
+    Check(jalium_render_target_end_draw(target.get()) == JALIUM_OK, "EndDraw failed");
+
+    std::array<uint8_t, size * size * 4> pixels{};
+    int32_t width = 0, height = 0;
+    Check(jalium_render_target_fetch_readback(target.get(), pixels.data(), size * 4, &width, &height)
+        == JALIUM_OK && width == size && height == size && pixels[0] == 255 && pixels[2] == 0,
+        "scene rendering and readback must complete while the drawable is unavailable");
+
+    Check(jalium_render_target_request_readback(target.get()) == JALIUM_OK, "new readback request failed");
+    Check(jalium_render_target_begin_draw(target.get()) == JALIUM_OK,
+        "an in-flight drawable request must leave the GPU credits available for scene updates");
+    jalium_render_target_clear(target.get(), 0, 1, 0, 1);
+    Check(jalium_render_target_end_draw(target.get()) == JALIUM_OK, "updated scene EndDraw failed");
+    Check(jalium_render_target_fetch_readback(target.get(), pixels.data(), size * 4, &width, &height)
+        == JALIUM_OK && pixels[0] == 0 && pixels[1] == 255 && pixels[2] == 0 && !layer->finished.load(),
+        "a newer scene must reach the GPU while the first drawable is still unavailable");
+    Check(jalium_render_target_resize(target.get(), resizedSize, resizedSize) == JALIUM_OK,
+        "resize must remain available during acquisition");
+
+    Check(jalium_render_target_begin_draw(target.get()) == JALIUM_OK,
+        "the resized scene must also draw during acquisition");
+    jalium_render_target_clear(target.get(), 1, 0, 0, 1);
+    Check(jalium_render_target_end_draw(target.get()) == JALIUM_OK, "resized scene EndDraw failed");
+    dispatch_semaphore_signal(layer->releaseDrawable);
+    Check(dispatch_semaphore_wait(layer->requested, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
+        "after the unavailable drawable, the worker must request one for the resized scene");
+
+    target.reset();
+    const bool couldCloseWhilePending = !layer->finished.load();
+    dispatch_semaphore_signal(layer->releaseDrawable);
+    Check(couldCloseWhilePending, "the target destructor must not wait for the drawable");
 }
 
 struct Surface {
@@ -250,6 +611,58 @@ static void TestCompoundPathWinding(float scale, uint32_t msaa)
     }
 }
 
+static void TestBackdropPassOrder(float scale, uint32_t msaa)
+{
+    Surface surface(128, 96, scale, msaa);
+    auto* target = surface.target.get();
+    auto red = Solid(surface, 1, 0, 0);
+    auto green = Solid(surface, 0, 1, 0);
+    constexpr float identity[] = {
+        1, 0, 0, 0, 0,
+        0, 1, 0, 0, 0,
+        0, 0, 1, 0, 0,
+        0, 0, 0, 1, 0,
+    };
+    JaliumBackdropMaterialDesc material{};
+    material.structSize = sizeof(material);
+    material.x = 24;
+    material.y = 24;
+    material.width = 80;
+    material.height = 48;
+    material.brightness = material.contrast = material.saturation = 1;
+    material.luminosity = material.opacity = material.invert = 1;
+
+    for (float radius : {0.0f, 6.0f}) {
+        material.blurRadius = radius;
+        for (bool capture : {false, true}) {
+            surface.Begin();
+            jalium_render_target_clear(target, 0, 0, 0, 0);
+            if (capture) jalium_effect_begin_capture(target, 16, 16, 96, 64);
+            jalium_draw_fill_rectangle(target, 16, 16, 96, 64, red.get());
+            jalium_draw_backdrop_material(target, &material);
+
+            jalium_draw_fill_rectangle(target, 51, 35, 26, 26, green.get());
+            jalium_draw_backdrop_material(target, &material);
+            if (capture) {
+                jalium_effect_end_capture(target);
+                jalium_draw_color_matrix_effect(target, 16, 16, 96, 64, identity);
+            }
+
+            auto pixels = surface.End();
+            auto pixel = [&](int x, int y) {
+                return pixels.data() + (std::lround(y * scale) * surface.width + std::lround(x * scale)) * 4;
+            };
+            const auto* center = pixel(64, 48);
+            Check(center[0] >= 253 && center[1] <= 2 && center[2] >= 253 && center[3] >= 253,
+                "backdrop missed the drawing between passes");
+            const auto* twiceInverted = pixel(36, 48);
+            Check(twiceInverted[0] <= 2 && twiceInverted[1] <= 2 &&
+                twiceInverted[2] >= 253 && twiceInverted[3] >= 253,
+                "backdrop did not sample the previous composite");
+        }
+    }
+}
+
 static void TestDirtyRendering(float scale, uint32_t msaa)
 {
     Surface surface(128, 96, scale, msaa);
@@ -298,6 +711,107 @@ static void TestDirtyRendering(float scale, uint32_t msaa)
         "Changing damage bounds rerasterized and cached identical text");
 }
 
+static void TestSingleSampleColorPass()
+{
+    Surface updated(128, 96, 2, 4);
+    Surface reference(128, 96, 2, 4);
+    auto samples = [](Surface& surface) {
+        auto* target = reinterpret_cast<jalium::RenderTarget*>(surface.target.get());
+        return static_cast<jalium::MetalRenderTarget*>(target)->DebugActiveColorSampleCount();
+    };
+    auto paint = [](Surface& surface) {
+        auto accent = Solid(surface, .2f, .7f, .9f, .6f);
+        auto ink = Solid(surface, .1f, .1f, .1f);
+        auto* target = surface.target.get();
+        jalium_push_clip(target, 18.4f, 12.3f, 98.2f, 72.6f);
+        jalium_draw_fill_rounded_rectangle(target, 21.3f, 17.6f, 90.2f, 68.3f,
+            8, 8, accent.get());
+        std::unique_ptr<JaliumTextFormat, decltype(&jalium_text_format_destroy)> font(
+            jalium_text_format_create(surface.context.get(), reinterpret_cast<const wchar_t*>(u"Helvetica"),
+                14, 400, 0), jalium_text_format_destroy);
+        Check(font != nullptr, "Single-sample color pass font");
+        constexpr char16_t label[] = u"Scroll resources";
+        jalium_draw_text(target, reinterpret_cast<const wchar_t*>(label), std::size(label) - 1,
+            font.get(), 26.25f, 34.4f, 80, 36, ink.get());
+        jalium_draw_line(target, 26, 29.5f, 92, 29.5f, ink.get(), 1);
+        jalium_draw_line(target, 23.5f, 23, 23.5f, 62, ink.get(), 1);
+        jalium_pop_clip(target);
+    };
+    auto paintLine = [](Surface& surface) {
+        auto red = Solid(surface, .8f, .1f, .2f, .75f);
+        jalium_draw_line(surface.target.get(), 27.2f, 3, 49.6f, 11.8f, red.get(), 1.25f);
+    };
+    auto clear = [](Surface& surface) {
+        jalium_render_target_clear(surface.target.get(), .8f, .85f, .9f, 1);
+    };
+    auto equal = [](const auto& first, const auto& second) {
+        Check(std::equal(first.begin(), first.end(), second.begin(), second.end(),
+            [](uint8_t a, uint8_t b) { return std::abs(int(a) - b) <= 1; }),
+            "Changing color sample count modified rendered pixels");
+    };
+
+    updated.Begin();
+    clear(updated);
+    paint(updated);
+    Check(samples(updated) == 1, "Retina rectangles, text and aligned lines must share one single-sample pass");
+    paintLine(updated);
+    Check(samples(updated) > 1, "A fractional line must promote the color pass to MSAA");
+    auto actual = updated.End();
+
+    reference.Begin();
+    clear(reference);
+    paintLine(reference);
+    paint(reference);
+    Check(samples(reference) > 1, "Reference content must draw over a multisampled surface");
+    equal(actual, reference.End());
+
+    auto repaintSide = [&](Surface& surface, float x, bool forceMsaa) {
+        auto* target = surface.target.get();
+        jalium_render_target_add_dirty_rect(target, x, 2, 23, 88);
+        surface.Begin();
+        if (forceMsaa) {
+            auto transparent = Solid(surface, 0, 0, 0, 0);
+            jalium_draw_line(target, x + 2.2f, 4, x + 6.6f, 8.8f, transparent.get(), 1.25f);
+        }
+        auto tint = Solid(surface, .2f, .3f, .8f, .4f);
+        jalium_draw_fill_rectangle(target, x, 2, 23, 88, tint.get());
+        Check((samples(surface) > 1) == forceMsaa,
+            "Damage outside the existing antialiased line should only need a single color sample");
+        return surface.End();
+    };
+    // The bounding box of these two updates crosses the line. Switching
+    // back to MSAA must restore both sides without flattening its samples.
+    for (float x : {2.f, 54.f}) {
+        actual = repaintSide(updated, x, false);
+        equal(actual, repaintSide(reference, x, true));
+    }
+
+    auto repaint = [&](Surface& surface) {
+        auto* target = surface.target.get();
+        jalium_render_target_add_dirty_rect(target, 26, 1, 25, 15);
+        surface.Begin();
+        auto tint = Solid(surface, 1, 1, 1, .25f);
+        jalium_draw_fill_rectangle(target, 26, 0, 25, 28, tint.get());
+        Check(samples(surface) > 1, "Partial redraw must preserve the existing line coverage");
+        paintLine(surface);
+        return surface.End();
+    };
+    actual = repaint(updated);
+    equal(actual, repaint(reference));
+
+    jalium_render_target_set_full_invalidation(updated.target.get());
+    updated.Begin();
+    clear(updated);
+    paint(updated);
+    updated.End();
+    jalium_render_target_add_dirty_rect(updated.target.get(), 20, 16, 94, 70);
+    updated.Begin();
+    clear(updated);
+    paint(updated);
+    Check(samples(updated) == 1, "A full repaint must allow later updates to return to single sampling");
+    updated.End();
+}
+
 static void TestChangingDamage(float scale, uint32_t msaa)
 {
     Surface incremental(128, 96, scale, msaa);
@@ -334,6 +848,68 @@ static void TestChangingDamage(float scale, uint32_t msaa)
     }
 }
 
+static void TestDirtyClearRetiresColorSamples()
+{
+    Surface updated(128, 96, 2, 4);
+    Surface reference(128, 96, 2, 4);
+    auto activeSamples = [](Surface& surface) {
+        auto* target = reinterpret_cast<jalium::RenderTarget*>(surface.target.get());
+        return static_cast<jalium::MetalRenderTarget*>(target)->DebugActiveColorSampleCount();
+    };
+    auto line = [](Surface& surface, float x) {
+        auto ink = Solid(surface, .12f, .21f, .70f, .7f);
+        jalium_draw_line(surface.target.get(), x + .2f, 22.1f, x + 10.6f, 37.4f, ink.get(), 1.25f);
+    };
+    auto compare = [](const auto& a, const auto& b) {
+        Check(a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
+            [](uint8_t x, uint8_t y) { return std::abs(int(x) - int(y)) <= 1; }),
+            "Partial single-sample painting altered the resolved scene");
+    };
+
+    for (Surface* surface : {&updated, &reference}) {
+        surface->Begin();
+        jalium_render_target_clear(surface->target.get(), .82f, .88f, .9f, 1);
+        line(*surface, 6);
+        line(*surface, 108);
+        Check(activeSamples(*surface) > 1, "Seed the scene with two separate multisampled regions");
+        surface->End();
+    }
+
+    auto repaint = [&](Surface& surface, int frame, bool forceMsaa) {
+        auto* target = surface.target.get();
+        jalium_render_target_add_dirty_rect(target, 32, 8, 64, 74);
+        surface.Begin();
+        if (forceMsaa) line(surface, 54);
+        jalium_render_target_clear(target, .65f, .78f, .86f, .75f);
+        const bool hadSampledLine = frame == 1 || frame >= 4;
+        Check((activeSamples(surface) > 1) == (forceMsaa || hadSampledLine),
+            "Partial clears should reuse live samples and retire overwritten regions for later frames");
+        auto fill = Solid(surface, .85f, .25f, .24f, .6f);
+        jalium_draw_fill_rectangle(target, 48, 46, 28, 18, fill.get());
+        if (frame == 0 || frame >= 3) {
+            line(surface, 54.f + frame);
+            Check(activeSamples(surface) > 1, "Redrawing a sampled edge must restore previously cleared pixels");
+        }
+        return surface.End();
+    };
+    for (int frame = 0; frame < 6; ++frame) {
+        auto actual = repaint(updated, frame, false);
+        compare(actual, repaint(reference, frame, true));
+    }
+
+    auto shadeSidebar = [&](Surface& surface) {
+        auto* target = surface.target.get();
+        jalium_render_target_add_dirty_rect(target, 2, 12, 24, 40);
+        surface.Begin();
+        auto overlay = Solid(surface, 1, .6f, .2f, .55f);
+        jalium_draw_fill_rectangle(target, 2, 12, 24, 40, overlay.get());
+        Check(activeSamples(surface) > 1, "Samples outside the scroll clip must still participate in blending");
+        return surface.End();
+    };
+    auto sidebar = shadeSidebar(updated);
+    compare(sidebar, shadeSidebar(reference));
+}
+
 static void TestClipChanges(float scale, uint32_t msaa)
 {
     Surface surface(128, 96, scale, msaa);
@@ -358,6 +934,12 @@ static void TestClipChanges(float scale, uint32_t msaa)
         jalium_draw_fill_rectangle(target, 0, 0, 128, 96, brush.get());
         jalium_pop_clip(target); jalium_pop_clip(target);
         jalium_draw_fill_rectangle(target, 110, 82, 8, 8, brush.get());
+        jalium_push_clip_aliased(target, 102, 18, 10, 14);
+        jalium_draw_fill_rectangle(target, 98, 14, 18, 22, brush.get());
+        jalium_pop_clip(target);
+        jalium_push_clip_aliased(target, 102.875f, 42, 9.125f, 14);
+        jalium_draw_fill_rectangle(target, 98, 38, 18, 22, brush.get());
+        jalium_pop_clip(target);
         return surface.End();
     };
     auto simple = paint(0);
@@ -368,6 +950,131 @@ static void TestClipChanges(float scale, uint32_t msaa)
         std::lround(x * scale)) * 4; };
     Check(pixel(40,38)[0] > 250 && pixel(20,38)[0] < 250 && pixel(116,86)[0] < 250,
         "Clip exclusion or restoring the scissor after PopClip failed");
+    Check(pixel(101,24)[0] > 250 && pixel(102,24)[0] < 250 && pixel(112,24)[0] > 250 &&
+        pixel(102,48)[0] > 250 && pixel(103,48)[0] < 250,
+        "Aligned and fractional aliased clips must keep their exact pixel edges");
+}
+
+static void TestGradientBindings(float scale, uint32_t msaa)
+{
+    Surface surface(64, 32, scale, msaa);
+    const JaliumGradientStop redStops[]{{0, 1, 0, 0, 1}, {1, 1, 0, 0, 1}};
+    const JaliumGradientStop blueStops[]{{0, 0, 0, 1, 1}, {1, 0, 0, 1, 1}};
+    const Brush red(jalium_brush_create_linear_gradient(surface.context.get(),
+        0, 0, 64, 0, redStops, 2, 0), jalium_brush_destroy);
+    const Brush blue(jalium_brush_create_linear_gradient(surface.context.get(),
+        0, 0, 64, 0, blueStops, 2, 0), jalium_brush_destroy);
+    Check(red && blue, "Gradient brush creation failed");
+
+    auto* target = surface.target.get();
+    for (int frame = 0; frame < 2; ++frame) {
+        surface.Begin();
+        jalium_render_target_clear(target, 1, 1, 1, 1);
+        jalium_draw_fill_rectangle(target, 0, 0, 16, 32, red.get());
+        jalium_draw_fill_rectangle(target, 16, 0, 16, 32, red.get());
+        for (int i = 0; i < 20; ++i) jalium_push_clip(target, 0, 0, 64, 32);
+        jalium_draw_fill_rectangle(target, 32, 0, 16, 32, red.get());
+        for (int i = 0; i < 20; ++i) jalium_pop_clip(target);
+        jalium_draw_fill_rectangle(target, 48, 0, 16, 16, blue.get());
+        jalium_draw_fill_rectangle(target, 48, 16, 16, 16, red.get());
+
+        auto pixels = surface.End();
+        auto pixel = [&](int x, int y) {
+            return pixels.data() + (std::lround(y * scale) * surface.width + std::lround(x * scale)) * 4;
+        };
+        for (int x : {8, 24, 40})
+            Check(pixel(x, 8)[2] > 250 && pixel(x, 8)[0] < 5,
+                "Repeated gradients must stay bound through stencil encoder changes");
+        Check(pixel(56, 8)[0] > 250 && pixel(56, 8)[2] < 5 &&
+            pixel(56, 24)[2] > 250 && pixel(56, 24)[0] < 5,
+            "Changing gradient buffers must update the encoded draw");
+    }
+}
+
+static void TestTransformChanges(float scale, uint32_t msaa)
+{
+    Surface surface(128, 96, scale, msaa);
+    auto* target = surface.target.get();
+    auto red = Solid(surface, 1, 0, 0);
+    auto green = Solid(surface, 0, 1, 0);
+    auto blue = Solid(surface, 0, 0, 1);
+
+    surface.Begin();
+    jalium_render_target_clear(target, 1, 1, 1, 1);
+    jalium_draw_fill_rectangle(target, 4, 4, 12, 12, red.get());
+
+    const float translate[] = {1, 0, 0, 1, 30, 14};
+    jalium_push_transform(target, translate);
+    jalium_push_rounded_rect_clip(target, 4, 4, 20, 20, 7, 7);
+    jalium_draw_fill_rectangle(target, 0, 0, 40, 40, blue.get());
+    jalium_pop_clip(target);
+    jalium_pop_transform(target);
+    jalium_draw_fill_rectangle(target, 4, 44, 14, 14, green.get());
+
+    jalium_render_target_set_dpi(target, 120 * scale, 120 * scale);
+    jalium_draw_fill_rectangle(target, 56, 52, 16, 16, red.get());
+
+    const auto pixels = surface.End();
+    auto expect = [&](int x, int y, int expectedBlue, int expectedGreen, int expectedRed) {
+        const auto* pixel = pixels.data() + (std::lround(y * scale) * surface.width +
+            std::lround(x * scale)) * 4;
+        Check(std::abs(pixel[0] - expectedBlue) <= 1 && std::abs(pixel[1] - expectedGreen) <= 1 &&
+            std::abs(pixel[2] - expectedRed) <= 1, "A draw used a stale transform after a stack or DPI change");
+    };
+    expect(10, 10, 0, 0, 255);
+    expect(44, 28, 255, 0, 0);
+    expect(34, 18, 255, 255, 255);
+    expect(10, 50, 0, 255, 0);
+    expect(82, 78, 0, 0, 255);
+    expect(64, 60, 255, 255, 255);
+}
+
+static void TestPathClipBinding(float scale, uint32_t msaa)
+{
+    Surface surface(128, 96, scale, msaa);
+    auto* target = surface.target.get();
+    auto red = Solid(surface, 1, 0, 0);
+    auto green = Solid(surface, 0, 1, 0);
+    auto blue = Solid(surface, 0, 0, 1);
+    const float outer[] = {2, 12, 12, 0, 116, 12, 0, 12, 84, 5};
+    // The intersection updates the path texture while keeping the same scissor.
+    const float inner[] = {2, 12, 12, 0, 116, 12, 0, 116, 84, 5};
+
+    for (int depth : {0, 20}) {
+        jalium_render_target_set_full_invalidation(target);
+        surface.Begin();
+        jalium_render_target_clear(target, 1, 1, 1, 1);
+        for (int i = 0; i < depth; ++i)
+            jalium_push_clip(target, 0, 0, 128, 96);
+
+        Check(jalium_push_path_clip(target, 0, 0, outer, static_cast<uint32_t>(std::size(outer)), 1) == JALIUM_OK,
+            "Could not bind the outer path clip");
+        jalium_draw_fill_rectangle(target, 0, 16, 128, 14, red.get());
+        Check(jalium_push_path_clip(target, 0, 0, inner, static_cast<uint32_t>(std::size(inner)), 1) == JALIUM_OK,
+            "Could not bind the nested path clip");
+        jalium_draw_fill_rectangle(target, 0, 36, 128, 14, green.get());
+        jalium_pop_clip(target);
+        jalium_draw_fill_rectangle(target, 0, 52, 128, 14, blue.get());
+        jalium_pop_clip(target);
+        jalium_draw_fill_rectangle(target, 0, 70, 128, 14, green.get());
+
+        for (int i = 0; i < depth; ++i)
+            jalium_pop_clip(target);
+        const auto pixels = surface.End();
+        auto expect = [&](int x, int y, int expectedBlue, int expectedGreen, int expectedRed) {
+            const auto* pixel = pixels.data() + (std::lround(y * scale) * surface.width +
+                std::lround(x * scale)) * 4;
+            Check(std::abs(pixel[0] - expectedBlue) <= 1 && std::abs(pixel[1] - expectedGreen) <= 1 &&
+                std::abs(pixel[2] - expectedRed) <= 1, "A draw used the wrong path clip texture");
+        };
+        expect(24, 20, 0, 0, 255);
+        expect(110, 24, 255, 255, 255);
+        expect(66, 42, 0, 255, 0);
+        expect(25, 42, 255, 255, 255);
+        expect(25, 58, 255, 0, 0);
+        expect(97, 58, 255, 255, 255);
+        expect(103, 77, 0, 255, 0);
+    }
 }
 
 static void TestRetainedDamage(float scale, uint32_t msaa)
@@ -396,6 +1103,111 @@ static void TestRetainedDamage(float scale, uint32_t msaa)
         std::lround(x * scale)) * 4; };
     Check(pixel(20,20)[2] > 250 && pixel(70,58)[2] > 250,
         "A retained layer was captured through the transient frame damage clip");
+}
+
+static void TestCompactRetainedLayers()
+{
+    Surface surface(1024, 768, 1, 1);
+    auto* target = surface.target.get();
+    auto red = Solid(surface, 1, 0, 0);
+    auto green = Solid(surface, 0, 1, 0);
+    const auto textureBytes = [&] {
+        JaliumGpuStats stats{};
+        Check(jalium_render_target_query_gpu_stats(target, &stats) == JALIUM_OK,
+            "Read retained layer texture usage");
+        return stats.textureBytes;
+    };
+
+    surface.Begin();
+    jalium_render_target_clear(target, 0, 0, 0, 1);
+    surface.End();
+    const int64_t before = textureBytes();
+    const int64_t viewportBytes = int64_t{surface.width} * surface.height * 4;
+
+    std::array<void*, 20> layers{};
+    surface.Begin();
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const float y = 32 + 16 * static_cast<float>(i);
+        layers[i] = jalium_render_target_realize_layer_begin(target, nullptr, 32, y, 256, 12);
+        Check(layers[i] != nullptr, "Create compact retained layer");
+        jalium_draw_fill_rectangle(target, 32, y, 256, 12, red.get());
+        if (i == 0) {
+            void* nested = jalium_render_target_realize_layer_begin(target, nullptr, 64, y + 2, 12, 8);
+            Check(nested != nullptr, "Create nested compact retained layer");
+            jalium_draw_fill_rectangle(target, 64, y + 2, 12, 8, green.get());
+            jalium_render_target_realize_layer_end(target, nested);
+            jalium_render_target_composite_layer(target, nested, 64, y + 2, 12, 8, 1);
+            jalium_render_target_destroy_retained_layer(target, nested);
+        }
+        jalium_render_target_realize_layer_end(target, layers[i]);
+    }
+    surface.End();
+    const int64_t captured = textureBytes();
+    Check(captured - before < 10 * viewportBytes, "Small retained layers used viewport-sized storage");
+    Check(jalium_render_target_reclaim_idle_resources(target) == JALIUM_OK,
+        "Reclaim the shared capture textures at idle");
+    Check(captured - textureBytes() >= 2 * viewportBytes,
+        "Idle reclaim left nested capture textures allocated");
+
+    surface.Begin();
+    jalium_render_target_clear(target, 0, 0, 0, 1);
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const float y = 40 + 16 * static_cast<float>(i);
+        jalium_render_target_composite_layer(target, layers[i], 16, y, 256, 12, 1);
+    }
+    const auto pixels = surface.End();
+    const auto sample = [&](int x, int y) { return pixels.data() + (y * surface.width + x) * 4; };
+    Check(sample(20, 44)[2] > 250 && sample(52, 44)[1] > 250,
+        "Nested capture lost outer or inner pixels after idle reclaim");
+    Check(sample(20, 44 + 16 * 19)[2] > 250 && sample(20, 54)[2] == 0,
+        "A reused capture texture changed the bounds or contents of an earlier layer");
+    for (void* layer : layers)
+        jalium_render_target_destroy_retained_layer(target, layer);
+}
+
+static void TestVelloSubScenes(float scale, uint32_t msaa)
+{
+    Surface surface(320, 160, scale, msaa);
+    auto* target = surface.target.get();
+    Check(jalium_render_target_set_engine(target, JALIUM_ENGINE_VELLO) == JALIUM_OK,
+        "Vello sub-scenes require the built Vello Metal library");
+    auto red = Solid(surface, 1, 0, 0);
+    auto green = Solid(surface, 0, 1, 0);
+    auto blue = Solid(surface, 0, 0, 1);
+    auto fillPathRect = [&](float x, float y, float width, float height, const Brush& brush) {
+        const float path[] = {0, x + width, y, 0, x + width, y + height, 0, x, y + height, 5};
+        jalium_fill_path(target, x, y, path, static_cast<uint32_t>(std::size(path)), brush.get(), 0, -1);
+    };
+
+    for (float right : {60.0f, 43.0f, 60.0f, 47.0f}) {
+        jalium_render_target_set_full_invalidation(target);
+        surface.Begin();
+        jalium_render_target_clear(target, 0, 0, 0, 1);
+        fillPathRect(82, 8, 212, 136, red);
+        // Flush the large red sub-scene on the right. The smaller sub-scene
+        // on the left reuses its scratch texture at a different origin.
+        jalium_draw_fill_rectangle(target, 164, 44, 10, 10, blue.get());
+        fillPathRect(20, 20, 10, 14, green);
+        fillPathRect(right, 20, 8, 14, green);
+        jalium_draw_fill_rectangle(target, 2, 2, 5, 5, red.get());
+        fillPathRect(26, 20, 9, 14, blue);
+        auto pixels = surface.End();
+
+        auto expect = [&](int x, int y, std::array<uint8_t, 4> expected, const char* message) {
+            const auto* pixel = pixels.data() +
+                (static_cast<int>(y * scale) * surface.width + static_cast<int>(x * scale)) * 4;
+            for (size_t i = 0; i < expected.size(); ++i)
+                Check(std::abs(int(pixel[i]) - int(expected[i])) <= 1, message);
+        };
+        expect(4, 4, {0, 0, 255, 255}, "Immediate draw between Vello sub-scenes is missing");
+        expect(22, 26, {0, 255, 0, 255}, "First path lost its arguments or origin");
+        expect(28, 26, {255, 0, 0, 255}, "Overlapping Vello sub-scenes painted out of order");
+        expect(38, 26, {0, 0, 0, 255}, "Reused Vello scratch leaked into an empty tile");
+        expect(static_cast<int>(right) + 4, 26, {0, 255, 0, 255}, "Second path lost its arguments or origin");
+        expect(74, 50, {0, 0, 0, 255}, "Vello sub-scene exceeded its logical region");
+        expect(90, 50, {0, 0, 255, 255}, "Later sub-scenes disturbed the earlier composite");
+        expect(168, 48, {255, 0, 0, 255}, "Large Vello sub-scene painted over an immediate draw");
+    }
 }
 
 static void TestRetainedViewport(float scale, uint32_t msaa, JaliumRenderingEngine engine)
@@ -726,6 +1538,15 @@ int main(int argc, char** argv)
             try { Benchmark(); return 0; }
             catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
         }
+        if (argc > 1 && std::strcmp(argv[1], "--vello-sub-scenes") == 0) {
+            try {
+                for (float scale : {1.0f, 2.0f}) for (uint32_t msaa : {1u, 4u})
+                    TestVelloSubScenes(scale, msaa);
+                std::puts("PASS Vello sub-scene output reuse at 1x/2x DPI and 1x/4x MSAA");
+                return 0;
+            }
+            catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
+        }
         if (argc > 1 && std::strcmp(argv[1], "--retained-viewport") == 0) {
             try {
                 for (auto engine : {JALIUM_ENGINE_IMPELLER, JALIUM_ENGINE_VELLO})
@@ -745,19 +1566,32 @@ int main(int argc, char** argv)
             catch (const std::exception& error) { ++failures; std::fprintf(stderr, "FAIL %s: %s\n", name, error.what()); }
             std::fflush(stdout);
         };
+        run("asynchronous presentation ordering", TestAsyncPresentGate);
+        run("drawable timeout retains the final scene", TestDrawableTimeoutRetainsFinalScene);
+        run("drawable rejection retains the selected scene", TestRejectedDrawableRetainsSelectedScene);
+        run("drawable acquisition overlaps scene encoding", TestDrawablePrefetch);
+        run("drawable pixel copy and resize filtering", TestPresentationCopy);
         for (float scale : {1.0f, 2.0f}) for (uint32_t msaa : {1u, 4u}) {
             std::fprintf(stderr, "METAL_REGRESSION_CONTEXT scale=%g msaa=%u\n", scale, msaa);
             run("bitmap orientation/alpha", [&] { TestBitmap(scale, msaa); });
             run("hollow maximize/restore glyphs", [&] { TestCaptionGlyphs(scale, msaa); });
             run("compound fill rules/winding/islands", [&] { TestCompoundPathWinding(scale, msaa); });
+            run("backdrop pass ordering", [&] { TestBackdropPassOrder(scale, msaa); });
             run("dirty redraw/text cache", [&] { TestDirtyRendering(scale, msaa); });
             run("ordinary text brush alpha", [&] { TestPlainTextBrushAlpha(scale, msaa); });
             run("rounded editor text line heights", [&] { TestRoundedTextLineHeight(scale, msaa); });
             run("changing fractional damage", [&] { TestChangingDamage(scale, msaa); });
             run("rounded/excluded/deep/empty clips", [&] { TestClipChanges(scale, msaa); });
+            run("gradient bindings across encoder changes", [&] { TestGradientBindings(scale, msaa); });
+            run("draw and clip transforms after stack and DPI changes", [&] { TestTransformChanges(scale, msaa); });
+            run("path clip rebinding", [&] { TestPathClipBinding(scale, msaa); });
             run("retained layer damage", [&] { TestRetainedDamage(scale, msaa); });
         }
+        run("compact retained layer storage and nested capture", TestCompactRetainedLayers);
+        run("single-sample color pass, promotion and partial redraw", TestSingleSampleColorPass);
+        run("partial clear retires overwritten color samples", TestDirtyClearRetiresColorSamples);
         run("AppKit cursor balance", TestCursor);
+        run("default async present allows scene updates, readback, resize, and close", TestPendingDrawableDoesNotBlockScene);
         return failures ? 1 : 0;
     }
 }

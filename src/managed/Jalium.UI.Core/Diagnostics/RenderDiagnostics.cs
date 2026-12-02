@@ -288,6 +288,9 @@ public static class RenderDiagnostics
         public double TotalMs => TotalTicks * 1000.0 / Stopwatch.Frequency;
     }
 
+    /// <summary>
+    /// Enables draw-API instrumentation and GPU snapshots from the selected window.
+    /// </summary>
     public static bool ApiStatsEnabled { get; set; }
 
     /// <summary>

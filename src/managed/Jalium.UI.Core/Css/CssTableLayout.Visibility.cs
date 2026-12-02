@@ -4,6 +4,11 @@ namespace Jalium.UI.Styling;
 
 internal sealed partial class CssTableLayout
 {
+    private static volatile bool s_hasColumnDefinitions;
+    private static volatile bool s_hasCollapsedTracks;
+
+    internal static void ObserveColumnDefinition() => s_hasColumnDefinitions = true;
+
     private static CssTableVisibility TrackVisibility(Model model, int columns)
     {
         var visibility = new CssTableVisibility(model.Rows.Count, columns);
@@ -22,10 +27,23 @@ internal sealed partial class CssTableLayout
     internal static Point ContentOrigin(FrameworkElement element) => Assigned(element) is { ClipTracks: true, Cell: true } state &&
         element.FlowDirection == FlowDirection.RightToLeft ? new(state.Bounds.Width - state.ContentSize.Width, 0) : default;
 
-    internal static bool TrackSuppressed(DependencyObject source)
+    internal static bool SuppressesVisibility(DependencyObject source)
     {
+        bool checkColumns = s_hasColumnDefinitions;
+        bool checkTracks = s_hasCollapsedTracks;
+        if (!checkColumns && !checkTracks)
+            return false;
+
         for (var current = source as Visual; current is not null; current = current.VisualParent)
-            if (current is FrameworkElement element && Assigned(element) is { RemovedTrack: true }) return true;
+        {
+            if (current is not FrameworkElement element)
+                continue;
+            if (checkColumns && element.CssDisplayMode is (CssDisplayMode.TableColumn or CssDisplayMode.TableColumnGroup) &&
+                Role(element) is (CssDisplayMode.TableColumn or CssDisplayMode.TableColumnGroup))
+                return true;
+            if (checkTracks && element.MayHaveCollapsedCssTableTrack && Assigned(element) is { RemovedTrack: true })
+                return true;
+        }
         return false;
     }
 
@@ -40,6 +58,11 @@ internal sealed partial class CssTableLayout
     {
         var changed = state.RemovedTrack != removed || state.ClipTracks != clip || state.ContentSize != contentSize;
         state.RemovedTrack = removed; state.ClipTracks = clip; state.ContentSize = contentSize;
+        if (removed)
+        {
+            element.MayHaveCollapsedCssTableTrack = true;
+            if (!s_hasCollapsedTracks) s_hasCollapsedTracks = true;
+        }
         if (!changed) return;
         element.InvalidateVisual(); UIElement.InvalidateHitTestCache();
         element.UpdateIsVisibleFromTree(forceDescendants: true);

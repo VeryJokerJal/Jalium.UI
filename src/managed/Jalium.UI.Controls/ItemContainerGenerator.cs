@@ -18,6 +18,8 @@ public sealed class ItemContainerGenerator : IRecyclingItemContainerGenerator
     private readonly LogicalItemAccessor _itemAccessor;
     private readonly ReadOnlyCollection<object> _items;
     private readonly Dictionary<int, ItemContainerMap> _realizedItems = new();
+
+    internal bool HasRealizedContainers => _realizedItems.Count != 0;
     private readonly Dictionary<DependencyObject, int> _containerToIndex = new(ReferenceEqualityComparer.Instance);
     private readonly ContainerRecyclePool _recyclePool = new();
     private readonly HashSet<DependencyObject> _poolEntriesWithPreservedContent =

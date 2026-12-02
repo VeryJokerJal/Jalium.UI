@@ -32,6 +32,7 @@ internal static class CssFirstLine
     internal static void ContentChanged() { if (s_active) Interlocked.Increment(ref s_revision); }
     internal static void StructureChanged(DependencyObject source, DependencyObject? previousParent = null)
     {
+        if (!s_active && !CssFirstLetter.IsActive) return;
         if (source is ICssStyledBox or ICssAnonymousBox or ICssGeneratedContentBox or CssGeneratedText ||
             source is TextBlock { IsCssTypographyProjection: true }) return;
         ContentChanged();
@@ -40,9 +41,15 @@ internal static class CssFirstLine
         // inheritance while its own properties and measure constraint stay
         // equal. Invalidate consumers under both sides of the tree change.
         var parent = CssNode.Get(source).FrameworkParent?.Target;
-        foreach (var target in new[] { parent, previousParent }.Distinct())
-            if (target is Visual visual && (HasTargetOrAncestor(target) || CssFirstLetter.HasTargetOrAncestor(target)))
-                CssFlowProperties.InvalidateInheritedTextLayout(visual);
+        InvalidateTextLayout(parent);
+        if (!ReferenceEquals(parent, previousParent))
+            InvalidateTextLayout(previousParent);
+    }
+
+    private static void InvalidateTextLayout(DependencyObject? target)
+    {
+        if (target is Visual visual && (HasTargetOrAncestor(visual) || CssFirstLetter.HasTargetOrAncestor(visual)))
+            CssFlowProperties.InvalidateInheritedTextLayout(visual);
     }
     internal static int OriginSignature(CssNode origin, int rules)
     {

@@ -85,9 +85,9 @@ internal sealed class BoundsAccumulator
         _pushKindStack.Push(PushKind.Transform);
     }
 
-    public void PushClip(Geometry clipGeometry)
+    public void PushClip(Rect bounds)
     {
-        var worldClip = TransformBounds(_currentMatrix, clipGeometry.Bounds);
+        var worldClip = TransformBounds(_currentMatrix, bounds);
         var effective = _clipStack.Count > 0
             ? Rect.Intersect(worldClip, _clipStack.Peek())
             : worldClip;

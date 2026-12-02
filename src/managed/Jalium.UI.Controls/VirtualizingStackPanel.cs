@@ -1,7 +1,9 @@
 using System.Collections.Specialized;
+using System.Diagnostics;
 using Jalium.UI.Controls.Primitives;
 using Jalium.UI.Controls.Virtualization;
 using Jalium.UI.Styling;
+using Jalium.UI.Threading;
 
 using Jalium.UI.Media;
 
@@ -74,9 +76,13 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
     /// Returns the scroll-axis offset (including cumulative spacing) for the start of
     /// the item at <paramref name="index"/>.
     /// </summary>
-    private double GetSpacedOffset(int index)
+    private double GetSpacedOffset(int index) => ApplySpacing(_heightIndex.GetOffsetForIndex(index), index);
+
+    private double GetSpacedOffset(int index, ref ItemHeightIndex.OffsetCursor cursor) =>
+        ApplySpacing(_heightIndex.GetOffsetForIndex(index, ref cursor), index);
+
+    private double ApplySpacing(double baseOffset, int index)
     {
-        var baseOffset = _heightIndex.GetOffsetForIndex(index);
         var spacing = EffectiveSpacing;
         if (spacing <= 0 || index <= 0) return baseOffset;
         return baseOffset + index * spacing;
@@ -233,6 +239,13 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
     private readonly SortedList<int, UIElement> _realizedContainers = new();
     private ItemHeightIndex _heightIndex = new(28);
     private RealizationWindow _currentWindow = RealizationWindow.Empty;
+    private double _arrangedOffset = double.NaN;
+    private static readonly TimeSpan s_cacheRefillDelay = TimeSpan.FromMilliseconds(90);
+    private DispatcherTimer? _cacheRefillTimer;
+    private WeakReference<VirtualizingStackPanel>? _scrollCacheRefillTarget;
+    private long _lastCacheDeferral;
+    private long _lastScrollOffsetChange;
+    private bool _isScrollBurst;
 
     // Two-offset model (T7): _requestedOffset is what the IScrollInfo caller asked for (kept sticky,
     // may be +Infinity for scroll-to-end); _computedOffset is the coerced value committed against the
@@ -253,6 +266,7 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
 
     // Reusable buffer to avoid allocations in RecycleOutsideWindow / DetachRealizedRange.
     private readonly List<int> _recycleBuffer = new();
+    private Dictionary<UIElement, bool>? _earlyCleanupDecisions;
 
     // Incremental-collection-change machinery (T6).
     private bool _measureInProgress;
@@ -464,10 +478,12 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
     {
         if (!ShouldVirtualize())
         {
+            _cacheRefillTimer?.Stop();
             return MeasureNonVirtualized(availableSize);
         }
 
         _measureInProgress = true;
+        BeginVisualChildUpdates();
         try
         {
             _itemsChangedDuringMeasure = false;
@@ -497,15 +513,19 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
         }
         finally
         {
+            _earlyCleanupDecisions?.Clear();
             _measureInProgress = false;
+            EndVisualChildUpdates();
         }
     }
 
     private Size MeasureVirtualizedPass(Size availableSize)
     {
+        _earlyCleanupDecisions?.Clear();
         var itemCount = GetItemCount();
         EnsureHeightIndex(itemCount);
 
+        var previousViewport = _viewport;
         SetViewport(CoerceViewport(availableSize));
         var viewportAxisSize = GetAxisSize(_viewport);
         _measuredViewportAxis = viewportAxisSize;
@@ -521,6 +541,7 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
 
         if (itemCount == 0)
         {
+            _cacheRefillTimer?.Stop();
             ClearRealizedContainers(recycle: true);
             _currentWindow = RealizationWindow.Empty;
             _structureDirty = false;
@@ -528,11 +549,7 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
             return FinishMeasurePass(availableSize);
         }
 
-        var owner = GetOwner();
-        var cache = GetCacheLength(owner);
-        var cacheUnit = GetCacheLengthUnit(owner);
-        var cacheBefore = ToCachePixels(cache.CacheBeforeViewport, cacheUnit, viewportAxisSize);
-        var cacheAfter = ToCachePixels(cache.CacheAfterViewport, cacheUnit, viewportAxisSize);
+        var (cacheBefore, cacheAfter) = GetCachePixels(viewportAxisSize);
 
         // A distant item's estimated offset can move while this pass learns row
         // sizes. Measure the requested item first and keep it in the realization
@@ -560,7 +577,8 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
         // the live extent for this pass's window math, then commit it.
         SetComputedOffset(CoerceOffset(_requestedOffset));
         var windowStartOffset = Math.Max(0, _computedOffset - cacheBefore);
-        var windowEndOffset = _computedOffset + viewportAxisSize + cacheAfter;
+        var viewportEndOffset = _computedOffset + viewportAxisSize;
+        var windowEndOffset = viewportEndOffset + cacheAfter;
 
         var startIndex = Math.Max(0, GetIndexAtSpacedOffset(windowStartOffset));
         if (bringIntoViewIndex >= 0) startIndex = Math.Min(startIndex, bringIntoViewIndex);
@@ -610,6 +628,7 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
 
             if (!anyHeightChanged)
             {
+                _cacheRefillTimer?.Stop();
                 return FinishMeasurePass(availableSize);
             }
 
@@ -617,12 +636,85 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
             // so fall through to the full realization path below.
         }
 
-        endIndex = RealizeWindow(startIndex, windowEndOffset, availableSize, bringIntoViewIndex);
-        _currentWindow = endIndex >= startIndex
-            ? new RealizationWindow(startIndex, endIndex)
+        // The start index stays fixed during realization. Release rows before it
+        // so incoming rows can reuse their templates in the same measure pass.
+        // Measuring variable-height rows can still move the end index.
+        if (!_structureDirty && !_currentWindow.IsEmpty &&
+            startIndex > _currentWindow.StartIndex && endIndex > _currentWindow.EndIndex &&
+            VirtualizationMode == VirtualizationMode.Recycling)
+        {
+            RecycleOutsideWindow(new RealizationWindow(startIndex, itemCount - 1), beforeRealization: true);
+            if (_itemsChangedDuringMeasure)
+                return CoerceDesiredSize(availableSize);
+        }
+
+        bool stableCacheViewport = (cacheBefore > 0 || cacheAfter > 0) && IsUsableViewportAxis(viewportAxisSize) &&
+            previousViewport == _viewport && !_structureDirty && !_currentWindow.IsEmpty &&
+            bringIntoViewIndex < 0 && GetType() == typeof(VirtualizingStackPanel) &&
+            IsLoaded && GetWindowHostOrNull() is Window;
+
+        // Fill the viewport before creating new offscreen rows during repeated input or a large move.
+        // A follow-up measure can run at the same offset after the viewport was arranged.
+        // It still belongs to the scroll burst, so leave cache refill to the idle timer.
+        // End-anchored requests need the full window as the extent changes.
+        var scrollDistance = Math.Abs(_computedOffset - _arrangedOffset);
+        bool deferCache = stableCacheViewport && CanDeferScrollCache(viewportEndOffset) &&
+            (scrollDistance >= viewportAxisSize * 0.25 || IsScrollBurstInProgress());
+
+        // Make rows beyond the estimated trailing cache available to earlier
+        // rows in the same pass. Realization can extend the window as sizes change.
+        if (deferCache && cacheAfter > 0 && _computedOffset < _arrangedOffset &&
+            startIndex < _currentWindow.StartIndex && endIndex < _currentWindow.EndIndex &&
+            VirtualizationMode == VirtualizationMode.Recycling)
+        {
+            RecycleOutsideWindow(new RealizationWindow(0, endIndex), beforeRealization: true);
+            if (_itemsChangedDuringMeasure)
+                return CoerceDesiredSize(availableSize);
+        }
+
+        var realizationStart = deferCache && cacheBefore > 0 ? GetViewportRealizationStart(startIndex) : startIndex;
+
+        // Measuring cache rows can also move the estimated first row during refill.
+        bool checkViewportStart = stableCacheViewport && cacheBefore > 0 && double.IsFinite(_requestedOffset);
+        double requiredViewportEnd = deferCache && cacheAfter > 0 ? viewportEndOffset : double.PositiveInfinity;
+        endIndex = RealizeWindow(realizationStart, windowEndOffset, availableSize, bringIntoViewIndex,
+            requiredViewportEnd, out var cacheDeferred, checkViewportStart);
+        if (checkViewportStart && !_itemsChangedDuringMeasure)
+        {
+            var latestOffset = CoerceOffset(_requestedOffset);
+            if (GetSpacedOffset(realizationStart) > latestOffset || latestOffset != _computedOffset)
+            {
+                // Recompute the viewport start with a stable estimate. Leave missing
+                // leading cache rows for idle unless the scroll offset itself moved.
+                startIndex = Math.Min(startIndex, GetIndexAtSpacedOffset(Math.Max(0, latestOffset - cacheBefore)));
+                if (deferCache && latestOffset == _computedOffset && CanDeferScrollCache(viewportEndOffset))
+                {
+                    realizationStart = GetViewportRealizationStart(startIndex);
+                }
+                else
+                {
+                    realizationStart = startIndex;
+                    requiredViewportEnd = double.PositiveInfinity;
+                }
+                endIndex = RealizeWindow(realizationStart, Math.Max(windowEndOffset, latestOffset + viewportAxisSize + cacheAfter),
+                    availableSize, bringIntoViewIndex, requiredViewportEnd, out cacheDeferred, updateHeightEstimate: false);
+            }
+        }
+
+        cacheDeferred |= realizationStart > startIndex;
+        _currentWindow = endIndex >= realizationStart
+            ? new RealizationWindow(realizationStart, endIndex)
             : RealizationWindow.Empty;
 
-        RecycleOutsideWindow(_currentWindow);
+        // Keep previously realized rows in the cache while the missing rows
+        // wait. _currentWindow still describes only the contiguous measured range.
+        var retainedEnd = cacheDeferred ? Math.Max(endIndex, GetIndexAtSpacedOffset(windowEndOffset)) : endIndex;
+        RecycleOutsideWindow(new RealizationWindow(startIndex, retainedEnd));
+        if (cacheDeferred && !_itemsChangedDuringMeasure)
+            ScheduleCacheRefill();
+        else
+            _cacheRefillTimer?.Stop();
+
         _structureDirty = false;
         UpdateExtent(itemCount, availableSize);
 
@@ -641,26 +733,32 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
 
         SetViewport(CoerceViewport(finalSize));
         SetComputedOffset(CoerceOffset(_computedOffset));
+        var offset = _computedOffset;
+        // A stationary viewport covers the old and new paint of the arranged rows.
+        var viewportDamage = GetType() == typeof(VirtualizingStackPanel) &&
+            double.IsFinite(_arrangedOffset) && _arrangedOffset != offset && finalSize == RenderSize &&
+            !CssPositionedLayout.HasPositionedElementsInSubtree(this)
+            ? InvalidateArrangedChildrenViewport()
+            : null;
 
         // SortedList iterates in key order — no allocation needed
+        bool vertical = Orientation == Orientation.Vertical;
+        var offsetCursor = new ItemHeightIndex.OffsetCursor();
         for (int i = 0; i < _realizedContainers.Count; i++)
         {
             var index = _realizedContainers.Keys[i];
             var child = _realizedContainers.Values[i];
-            var itemOffset = GetSpacedOffset(index) - _computedOffset;
+            var itemOffset = GetSpacedOffset(index, ref offsetCursor) - offset;
             var itemExtent = _heightIndex.GetHeightAt(index);
 
-            if (Orientation == Orientation.Vertical)
-            {
-                child.Arrange(new Rect(0, itemOffset, finalSize.Width, itemExtent));
-            }
-            else
-            {
-                child.Arrange(new Rect(itemOffset, 0, itemExtent, finalSize.Height));
-            }
+            var slot = vertical
+                ? new Rect(0, itemOffset, finalSize.Width, itemExtent)
+                : new Rect(itemOffset, 0, itemExtent, finalSize.Height);
+            child.ArrangeInViewport(slot, viewportDamage);
 
             child.Visibility = Visibility.Visible;
         }
+        _arrangedOffset = offset;
 
         UpdateExtent(GetItemCount(), finalSize);
 
@@ -1126,15 +1224,39 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
         _lastKnownItemCount = itemCount;
     }
 
-    private int RealizeWindow(int startIndex, double windowEndOffset, Size availableSize, int requiredIndex = -1)
+    private int GetViewportRealizationStart(int cacheStart)
     {
+        var start = Math.Max(cacheStart, GetIndexAtSpacedOffset(_computedOffset));
+        // Keep already realized rows adjoining the viewport.
+        while (start > cacheStart && _realizedContainers.ContainsKey(start - 1))
+            start--;
+        return start;
+    }
+
+    private int RealizeWindow(int startIndex, double windowEndOffset, Size availableSize, int requiredIndex,
+        double requiredViewportEnd, out bool cacheDeferred, bool checkViewportStart = false, bool updateHeightEstimate = true)
+    {
+        cacheDeferred = false;
         _maxCrossAxis = 0;
         var endIndex = startIndex - 1;
         var index = startIndex;
-        var currentOffset = GetSpacedOffset(startIndex);
+        var itemOffset = _heightIndex.GetOffsetForIndex(startIndex);
+        var currentOffset = ApplySpacing(itemOffset, startIndex);
 
         while (index < _heightIndex.Count && (currentOffset <= windowEndOffset || index <= requiredIndex))
         {
+            // The measured heights may have changed the extent or moved the
+            // first realized row. Finish the full window if coverage changed.
+            if (currentOffset > requiredViewportEnd && index > requiredIndex &&
+                !_itemsChangedDuringMeasure && !_realizedContainers.ContainsKey(index) &&
+                _computedOffset + GetViewportAxisSize() <= requiredViewportEnd &&
+                CoerceOffset(_requestedOffset) == _computedOffset &&
+                GetSpacedOffset(startIndex) <= _computedOffset)
+            {
+                cacheDeferred = true;
+                break;
+            }
+
             var child = RealizeContainer(index);
             if (child == null)
             {
@@ -1148,15 +1270,48 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
             child.Measure(childAvailable);
             var axis = GetAxisSize(child.DesiredSize);
             var cross = GetCrossAxisSize(child.DesiredSize);
-            _heightIndex.SetMeasuredHeight(index, axis);
+            var previousEstimate = _heightIndex.EstimatedHeight;
+            _heightIndex.SetMeasuredHeight(index, axis, updateHeightEstimate);
             _maxCrossAxis = Math.Max(_maxCrossAxis, cross);
 
-            currentOffset = GetSpacedOffset(index + 1);
+            itemOffset = _heightIndex.GetOffsetAfterMeasuredItem(index, itemOffset, previousEstimate);
+            currentOffset = ApplySpacing(itemOffset, index + 1);
             endIndex = index;
+            // Newly measured heights can move all the estimated rows before this window.
+            if (checkViewportStart && previousEstimate != _heightIndex.EstimatedHeight &&
+                GetSpacedOffset(startIndex) > _computedOffset)
+            {
+                break;
+            }
             index++;
         }
 
         return endIndex;
+    }
+
+    private void ScheduleCacheRefill()
+    {
+        _lastCacheDeferral = Stopwatch.GetTimestamp();
+
+        if (_cacheRefillTimer == null)
+        {
+            _cacheRefillTimer = new DispatcherTimer(s_cacheRefillDelay, DispatcherPriority.Background,
+                OnCacheRefill, Dispatcher);
+            Unloaded += (_, _) => _cacheRefillTimer?.Stop();
+        }
+
+        if (!_cacheRefillTimer.IsEnabled)
+            _cacheRefillTimer.Start();
+    }
+
+    private void OnCacheRefill(object? sender, EventArgs e)
+    {
+        if (Stopwatch.GetElapsedTime(_lastCacheDeferral) < s_cacheRefillDelay)
+            return;
+
+        _cacheRefillTimer?.Stop();
+        if (IsLoaded)
+            InvalidateMeasure();
     }
 
     private UIElement? RealizeContainer(int index)
@@ -1189,7 +1344,11 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
 
         if (Children.IndexOf(child) < 0)
         {
-            if (insertPosition >= Children.Count)
+            if (_measureInProgress && GetType() == typeof(VirtualizingStackPanel))
+            {
+                Children.InsertDuringMeasure(Math.Min(insertPosition, Children.Count), child);
+            }
+            else if (insertPosition >= Children.Count)
             {
                 AddInternalChild(child);
             }
@@ -1227,9 +1386,12 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
         return false;
     }
 
-    private void RecycleOutsideWindow(RealizationWindow window)
+    private static bool HasInputForRecycle(UIElement row, Window? window) =>
+        row.IsMouseOver || row.IsKeyboardFocusWithin || window?.HasInputStateInSubtree(row) == true;
+
+    private void RecycleOutsideWindow(RealizationWindow window, bool beforeRealization = false)
     {
-        if (_realizedContainers.Count == 0)
+        if (_realizedContainers.Count == 0 || _itemsChangedDuringMeasure)
         {
             return;
         }
@@ -1239,13 +1401,28 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
         // even when it scrolls out of the realization window (it stays realized + arranged off-screen).
         // This is the prerequisite hook for anchored scrolling, focus retention, and DataGrid edit rows.
         _recycleBuffer.Clear();
+        var host = beforeRealization ? GetWindowHostOrNull() as Window : null;
         for (int i = 0; i < _realizedContainers.Count; i++)
         {
             var index = _realizedContainers.Keys[i];
-            if (!window.Contains(index) && CanCleanUpContainer(_realizedContainers.Values[i]))
-            {
+            if (window.Contains(index))
+                continue;
+
+            var child = _realizedContainers.Values[i];
+            // Retire an input-owning row after realization. Its neighbors can
+            // supply containers as soon as their indices leave the window.
+            if (beforeRealization && HasInputForRecycle(child, host))
+                continue;
+
+            bool canCleanUp = _earlyCleanupDecisions?.TryGetValue(child, out var allowed) == true
+                ? allowed && GetIsContainerVirtualizable(child)
+                : CanCleanUpContainer(child);
+            if (_itemsChangedDuringMeasure)
+                return;
+            if (canCleanUp)
                 _recycleBuffer.Add(index);
-            }
+            else if (beforeRealization)
+                RecordEarlyCleanupDecision(child, allowed: false);
         }
 
         var isRecycling = VirtualizationMode == VirtualizationMode.Recycling;
@@ -1254,15 +1431,34 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
             var index = _recycleBuffer[i];
             var child = _realizedContainers[index];
 
+            // Cleanup handlers can transfer focus or capture after the first check.
+            // Carry the handler's decision into the final cleanup pass.
+            if (beforeRealization && HasInputForRecycle(child, host))
+            {
+                RecordEarlyCleanupDecision(child, allowed: true);
+                continue;
+            }
+
             // SortedList keeps children in order — the visual index matches the sorted position
             // before removal, so find it by position rather than scanning Children
             var visualIndex = Children.IndexOf(child);
             if (visualIndex >= 0)
             {
-                RemoveInternalChildRange(visualIndex, 1);
+                if (isRecycling && child is FrameworkElement container &&
+                    Generator?.ItemFromContainer(child) is { } item &&
+                    !ReferenceEquals(item, child) && !ReferenceEquals(item, DependencyProperty.UnsetValue))
+                {
+                    container.PrepareForVirtualizationRecycle(this);
+                }
+                if (_measureInProgress && GetType() == typeof(VirtualizingStackPanel) && visualIndex < Children.Count)
+                    Children.RemoveAtDuringMeasure(visualIndex);
+                else
+                    RemoveInternalChildRange(visualIndex, 1);
             }
 
             _realizedContainers.Remove(index);
+            if (_itemsChangedDuringMeasure)
+                return;
 
             if (Generator != null)
             {
@@ -1275,11 +1471,31 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
                     Generator.RemoveIndex(index);
                 }
             }
+
+            if (_itemsChangedDuringMeasure)
+                return;
         }
     }
 
+    private void RecordEarlyCleanupDecision(UIElement child, bool allowed) =>
+        (_earlyCleanupDecisions ??= new(ReferenceEqualityComparer.Instance))[child] = allowed;
+
     private bool CanCleanUpContainer(UIElement child)
     {
+        // The default implementation raises a direct event on the items owner.
+        // Derived panels can override cleanup even with no routed subscribers.
+        if (GetType() == typeof(VirtualizingStackPanel))
+        {
+            var owner = ItemsOwner ?? ItemsControl.GetItemsOwner(this);
+            if (owner is null ||
+                (!Jalium.UI.Diagnostics.RoutedEventDiagnostics.IsRecording &&
+                 !CleanUpVirtualizedItemEvent.HasClassHandlers &&
+                 !owner.HasRoutedEventHandler(CleanUpVirtualizedItemEvent)))
+            {
+                return GetIsContainerVirtualizable(child);
+            }
+        }
+
         var args = new CleanUpVirtualizedItemEventArgs(Generator?.ItemFromContainer(child)!, child)
         {
             Source = this
@@ -1364,12 +1580,140 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
         // Keep _requestedOffset sticky (may be +Infinity) so a later extent growth re-resolves it.
         _requestedOffset = requested;
 
+        if (coerced != _computedOffset && IsLoaded &&
+            GetType() == typeof(VirtualizingStackPanel) && ScrollOwner?.GetType() == typeof(ScrollViewer))
+        {
+            var now = Stopwatch.GetTimestamp();
+            _isScrollBurst = _lastScrollOffsetChange != 0 &&
+                Stopwatch.GetElapsedTime(_lastScrollOffsetChange, now) < s_cacheRefillDelay;
+            _lastScrollOffsetChange = now;
+        }
+
         // COMMIT synchronously so HorizontalOffset/VerticalOffset read back the coerced value in the
         // same call — this preserves Jalium's synchronous-pull ScrollViewer / smooth-scroll / inertia
         // / drag-coalesce contract (which all read the offset immediately after the setter).
         SetComputedOffset(coerced);
 
-        InvalidateMeasure();
+        // A pixel scroll within the existing realization window only moves the rows.
+        // Keep visible geometry current while offscreen cache work waits for rendering.
+        bool usesBuiltInScrollViewer = ScrollOwner?.GetType() == typeof(ScrollViewer);
+        if (GetType() == typeof(VirtualizingStackPanel) && double.IsFinite(requested) && CanReuseRealizationWindow(coerced))
+        {
+            if (!TryTranslateRealizedRows(coerced))
+            {
+                // Layout rounding and pending row layout can require a real arrange.
+                // Keep that scroll work batched within a continuing wheel gesture.
+                if (usesBuiltInScrollViewer)
+                    InvalidateArrangeFromScroll();
+                else
+                    InvalidateArrange();
+            }
+        }
+        else if (GetType() == typeof(VirtualizingStackPanel) && usesBuiltInScrollViewer &&
+            !_structureDirty && !_currentWindow.IsEmpty && double.IsFinite(requested) && ShouldVirtualize())
+        {
+            if (CanReuseRealizationWindow(coerced, visibleOnly: true) &&
+                TryTranslateRealizedRows(coerced, refillCacheOnRender: true))
+            {
+                return;
+            }
+
+            // A continuing precise wheel gesture can use the arranged rows until
+            // the next frame realizes the latest viewport.
+            InvalidateMeasureFromScroll();
+        }
+        else
+        {
+            InvalidateMeasure();
+        }
+    }
+
+    internal void RefillScrollCacheBeforeRender(Window window)
+    {
+        // A measure in the meantime can already have filled the cache.
+        if (IsLoaded && IsMeasureValid && !_measureInProgress && !_structureDirty && !_currentWindow.IsEmpty &&
+            ReferenceEquals(GetWindowHostOrNull(), window) && ShouldVirtualize() &&
+            !CanReuseRealizationWindow(_computedOffset))
+        {
+            if (IsScrollBurstInProgress() && CanDeferScrollCache(_computedOffset + GetViewportAxisSize()) &&
+                CanReuseRealizationWindow(_computedOffset, visibleOnly: true))
+            {
+                ScheduleCacheRefill();
+            }
+            else
+            {
+                InvalidateMeasureFromScroll();
+            }
+        }
+    }
+
+    private bool IsScrollBurstInProgress() =>
+        _isScrollBurst && Stopwatch.GetElapsedTime(_lastScrollOffsetChange) < s_cacheRefillDelay;
+
+    private bool CanDeferScrollCache(double viewportEndOffset) =>
+        _requestedOffset == _computedOffset && viewportEndOffset < GetSpacedExtent() - 0.01;
+
+    private bool TryTranslateRealizedRows(double offset, bool refillCacheOnRender = false)
+    {
+        if (!CanTranslateArrangedSlot || GetWindowHostOrNull() is not Window window || CssPositionedLayout.HasPositionedElementsInSubtree(this))
+            return false;
+
+        // Check every slot first so snapping or pending row layout keeps the whole
+        // move on the normal layout path. Pure translations commit immediately so
+        // the next pointer packet sees the new row positions.
+        var rows = _realizedContainers.Values;
+        for (int i = 0; i < rows.Count; i++)
+        {
+            if (!rows[i].CanTranslateArrangedSlot)
+                return false;
+        }
+
+        bool viewportDamaged = TryInvalidateArrangedChildrenClip();
+        bool vertical = Orientation == Orientation.Vertical;
+        var offsetCursor = new ItemHeightIndex.OffsetCursor();
+        for (int i = 0; i < rows.Count; i++)
+        {
+            double position = GetSpacedOffset(_realizedContainers.Keys[i], ref offsetCursor) - offset;
+            rows[i].TranslateArrangedSlot(vertical ? new Point(0, position) : new Point(position, 0), viewportDamaged);
+        }
+        _arrangedOffset = offset;
+
+        if (refillCacheOnRender)
+            window.QueueScrollCacheRefill(_scrollCacheRefillTarget ??= new(this));
+        InvalidateVisual();
+        return true;
+    }
+
+    private bool CanReuseRealizationWindow(double offset, bool visibleOnly = false)
+    {
+        if (!IsMeasureValid || _measureInProgress || _structureDirty ||
+            _currentWindow.IsEmpty || !ShouldVirtualize())
+        {
+            return false;
+        }
+
+        var viewport = GetViewportAxisSize();
+        if (!IsUsableViewportAxis(viewport) || !AreClose(viewport, _measuredViewportAxis))
+        {
+            return false;
+        }
+
+        var (cacheBefore, cacheAfter) = GetCachePixels(viewport);
+        if (visibleOnly)
+        {
+            return IsLoaded && (cacheBefore > 0 || cacheAfter > 0) &&
+                Math.Abs(offset - _arrangedOffset) < viewport * 0.25 &&
+                _currentWindow.Contains(GetIndexAtSpacedOffset(offset)) &&
+                _currentWindow.Contains(GetIndexAtSpacedOffset(offset + viewport));
+        }
+
+        int startIndex = GetIndexAtSpacedOffset(Math.Max(0, offset - cacheBefore));
+        int endIndex = GetIndexAtSpacedOffset(offset + viewport + cacheAfter);
+
+        // Keep one extra row on either side so moving past a row doesn't force
+        // a measure unless another row needs to be realized.
+        return startIndex >= _currentWindow.StartIndex && startIndex - _currentWindow.StartIndex <= 1 &&
+            endIndex <= _currentWindow.EndIndex && _currentWindow.EndIndex - endIndex <= 1;
     }
 
     private double CoerceOffset(double offset)
@@ -1545,6 +1889,15 @@ public class VirtualizingStackPanel : VirtualizingPanel, IScrollInfo
     {
         var viewportAxis = GetAxisSize(_viewport);
         return viewportAxis > 0 ? viewportAxis : 0;
+    }
+
+    private (double Before, double After) GetCachePixels(double viewport)
+    {
+        var owner = GetOwner();
+        var cache = GetCacheLength(owner);
+        var unit = GetCacheLengthUnit(owner);
+        return (ToCachePixels(cache.CacheBeforeViewport, unit, viewport),
+            ToCachePixels(cache.CacheAfterViewport, unit, viewport));
     }
 
     private double ToCachePixels(double cacheValue, VirtualizationCacheLengthUnit unit, double viewportAxisSize)

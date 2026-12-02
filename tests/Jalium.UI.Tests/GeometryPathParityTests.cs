@@ -7,6 +7,101 @@ namespace Jalium.UI.Tests;
 public sealed class GeometryPathParityTests
 {
     [Fact]
+    public void FillHitUsesCurrentCurveAndFigureFill()
+    {
+        var curve = new QuadraticBezierSegment(new Point(10, 20), new Point(20, 0), isStroked: true);
+        var figure = new PathFigure(new Point(0, 0), [curve], isClosed: false);
+        var path = new PathGeometry([figure], FillRule.Nonzero, null);
+        var inside = new Point(10, 4);
+
+        Assert.True(path.FillContains(inside));
+        Assert.True(path.FillContains(new Point(10, 0)));
+        curve.Point1 = new Point(10, 2);
+        Assert.False(path.FillContains(inside));
+
+        curve.Point1 = new Point(10, 20);
+        Assert.True(path.FillContains(inside));
+
+        figure.IsFilled = false;
+        Assert.False(path.FillContains(inside));
+    }
+
+    [Fact]
+    public async Task CurvedFillCanBeReadFromAnotherThreadAfterFreezing()
+    {
+        var path = Geometry.Parse("M 0,0 Q 10,20 20,0");
+        var inside = new Point(10, 4);
+        Assert.True(path.FillContains(inside));
+        path.Freeze();
+
+        Assert.True(await Task.Run(() => path.FillContains(inside)));
+    }
+
+    [Fact]
+    public void LineSegmentClonesItsAuthoredValuesAndPreservesChangeNotifications()
+    {
+        var point = new Point(3, 7);
+        var line = new LineSegment(point, isStroked: false) { IsSmoothJoin = true };
+        var clone = line.Clone();
+        var currentClone = line.CloneCurrentValue();
+        var frozen = Assert.IsType<LineSegment>(line.GetAsFrozen());
+        var currentFrozen = Assert.IsType<LineSegment>(line.GetCurrentValueAsFrozen());
+
+        foreach (var copy in new[] { clone, currentClone, frozen, currentFrozen })
+        {
+            Assert.Equal(point, copy.Point);
+            Assert.False(copy.IsStroked);
+            Assert.True(copy.IsSmoothJoin);
+            Assert.False(Assert.IsType<bool>(copy.ReadLocalValue(PathSegment.IsStrokedProperty)));
+            Assert.True(Assert.IsType<bool>(copy.ReadLocalValue(PathSegment.IsSmoothJoinProperty)));
+        }
+        Assert.True(frozen.IsFrozen);
+        Assert.True(currentFrozen.IsFrozen);
+        Assert.Throws<InvalidOperationException>(() => frozen.IsSmoothJoin = false);
+        clone.Point = new Point(11, 13);
+        Assert.Equal(point, line.Point);
+
+        int changes = 0;
+        line.Changed += (_, _) => changes++;
+        line.IsStroked = false;
+        line.IsStroked = true;
+        Assert.Equal(1, changes);
+        line.IsSmoothJoin = false;
+        Assert.Equal(2, changes);
+        Assert.True(line.HasLocalValue(PathSegment.IsSmoothJoinProperty));
+        line.ClearValue(PathSegment.IsSmoothJoinProperty);
+        Assert.False(line.HasLocalValue(PathSegment.IsSmoothJoinProperty));
+        Assert.Equal(2, changes);
+    }
+
+    [Fact]
+    public void LineSegmentAnimationChangesTheEffectiveFlagAndPreventsFreezing()
+    {
+        var line = new LineSegment(new Point(3, 7));
+        Assert.True(line.SetAnimatedValue(PathSegment.IsStrokedProperty, false, holdEndValue: false));
+        Assert.False(line.IsStroked);
+        Assert.False(line.CanFreeze);
+        Assert.Throws<InvalidOperationException>(line.Freeze);
+        Assert.False(line.CloneCurrentValue().IsStroked);
+        Assert.True(line.Clone().IsStroked);
+    }
+
+    [Fact]
+    public void LineSegmentFlagWriteReplacesAnUnresolvedDynamicResource()
+    {
+        var host = new FrameworkElement();
+        var line = Assert.IsType<LineSegment>(PathMarkupParser.Parse("M0,0 L3,7").Figures[0].Segments[0]);
+        DynamicResourceBindingOperations.SetDynamicResourceForNonVisual(
+            host, line, PathSegment.IsStrokedProperty, "stroke");
+        Assert.True(line.IsStroked);
+
+        line.IsStroked = false;
+        host.Resources["stroke"] = true;
+
+        Assert.False(line.IsStroked);
+    }
+
+    [Fact]
     public void GeometryExposesWpfToleranceContainmentAndRenderBoundsSurface()
     {
         Assert.Equal(0.25, Geometry.StandardFlatteningTolerance);

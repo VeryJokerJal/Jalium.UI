@@ -69,7 +69,11 @@ public static class PropertyAccessorRegistry
     /// external/runtime-generated types can opt in through <see cref="Register"/>.
     /// </remarks>
     [RequiresUnreferencedCode("PropertyAccessorRegistry falls back to Type.GetProperty when no accessor is registered. Register typed accessors via Register() to opt out of reflection.")]
-    public static bool TryReadProperty(object source, string propertyName, out object? value)
+    public static bool TryReadProperty(object source, string propertyName, out object? value) =>
+        TryReadProperty(source, propertyName, out value, null);
+
+    [RequiresUnreferencedCode("PropertyAccessorRegistry falls back to Type.GetProperty when no accessor is registered. Register typed accessors via Register() to opt out of reflection.")]
+    internal static bool TryReadProperty(object source, string propertyName, out object? value, PropertyInfo? resolvedProperty)
     {
         var type = source.GetType();
         if (TryGet(type, propertyName, out var accessor))
@@ -82,7 +86,7 @@ public static class PropertyAccessorRegistry
         // PropertyInfo 元数据保留但 getter 方法被剥离的情形,GetValue 会抛
         // ArgumentException("Property Get method was not found");这里直接 fall through
         // 让 BindingExpression 用 FallbackValue,避免把绑定异常传播到 ctor/ visual tree。
-        var prop = type.GetProperty(propertyName);
+        var prop = resolvedProperty ?? type.GetProperty(propertyName);
         if (prop != null && prop.CanRead)
         {
             value = prop.GetValue(source);

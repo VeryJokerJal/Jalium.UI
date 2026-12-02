@@ -71,9 +71,11 @@ public partial class Window
     Func<bool>? IInputDispatcherHost.CaptureNativeInputLifetime(UIElement target, bool textInput) =>
         OperatingSystem.IsMacOS() ? CaptureMacOSInputLifetime(target, textInput) : null;
 
-    MouseCommandInput? IInputDispatcherHost.CaptureNativeMouseCommandInput(UIElement target, Func<bool>? isPacketCurrent)
+    MouseCommandInput? IInputDispatcherHost.CaptureNativeMouseCommandInput(UIElement target, Func<bool>? isPacketCurrent) =>
+        OperatingSystem.IsMacOS() ? CaptureMacOSMouseCommandInput(target, isPacketCurrent) : null;
+
+    private MouseCommandInput CaptureMacOSMouseCommandInput(UIElement target, Func<bool>? isPacketCurrent)
     {
-        if (!OperatingSystem.IsMacOS()) return null;
         var owner = MacOSInputOwner;
         var dialog = owner.ActiveContentDialog;
         var platform = _platformWindow;
@@ -82,10 +84,16 @@ public partial class Window
         int activationGeneration = _macOSActivationGeneration;
         int nativeActivationGeneration = _macOSNativeActivationGeneration;
         int responderFocusEpoch = _macOSResponderFocusEpoch;
-        var policies = InputRoute.Capture(target, owner).OfType<Popup>()
-            .Select(popup => (Popup: popup, Revision: popup.MacOSInteractionRevision)).ToArray();
+        // Ordinary input has the same physical and logical ancestors and
+        // cannot encounter a popup policy. Only materialize the logical
+        // route when a popup or an explicit route parent may supply one.
+        bool capturePopups = _macOSHostedPopup != null || HasPopupInteractionRoute(target);
+        (Popup Popup, long Revision)[] policies = capturePopups
+            ? InputRoute.Capture(target, owner).OfType<Popup>()
+                .Select(popup => (popup, popup.MacOSInteractionRevision)).ToArray()
+            : [];
         Popup? sourcePopup = _macOSHostedPopup;
-        if (sourcePopup == null)
+        if (sourcePopup == null && capturePopups)
         {
             int depth = 0;
             for (Visual? node = target; node != null && depth++ < 4096; node = node.VisualParent)
@@ -99,6 +107,15 @@ public partial class Window
                 handle == Handle && ReferenceEquals(dialog, owner.ActiveContentDialog) &&
                 (sourcePopup == null || sourcePopup.IsHitTestVisible && sourceRevision == sourcePopup.MacOSInteractionRevision) &&
                 policies.All(policy => policy.Revision == policy.Popup.MacOSInteractionRevision));
+    }
+
+    private static bool HasPopupInteractionRoute(Visual target)
+    {
+        int depth = 0;
+        for (Visual? node = target; node != null && depth++ < 4096; node = node.VisualParent)
+            if (node is Popup or IInputRouteParentProvider)
+                return true;
+        return false;
     }
 
     private Func<bool> CaptureMacOSInputLifetime(UIElement target, bool textInput)

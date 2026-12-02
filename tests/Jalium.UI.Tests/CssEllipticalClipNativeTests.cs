@@ -18,6 +18,61 @@ public class CssEllipticalClipNativeTests
     [RequiresWindowsBackendFact(RenderBackend.D3D12)]
     public void D3D12_VelloPreservesClipState() => Verify(RenderBackend.D3D12, RenderingEngine.Vello);
 
+    [RequiresWindowsBackendFact(RenderBackend.D3D12)]
+    public void D3D12_VelloPathsKeepTheirRoundedClipAcrossDeferredDraws()
+    {
+        const int width = 192, height = 96;
+        using var window = new HiddenNativeWindow(width, height);
+        using var context = new RenderContext(RenderBackend.D3D12, GpuPreference.Auto, RenderingEngine.Vello);
+        using var target = context.CreateRenderTarget(window.Hwnd, width, height);
+        using var red = context.CreateSolidBrush(1, 0, 0);
+        using var blue = context.CreateSolidBrush(0, 0, 1);
+        target.SetDpi(96, 96);
+        target.SetPathMsaaSampleCount(4);
+        target.SetVSyncEnabled(false);
+        float[] icon = [0, 29, 5, 0, 29, 29, 0, 5, 29, 5];
+
+        byte[] Paint(Action draw)
+        {
+            target.SetFullInvalidation();
+            var deadline = Environment.TickCount64 + 2000;
+            while (!target.TryBeginDraw())
+            {
+                Assert.True(Environment.TickCount64 < deadline);
+                Thread.Sleep(1);
+            }
+            Assert.Equal(RenderingEngine.Vello, target.RenderingEngine);
+            target.Clear(0, 0, 0, 1);
+            draw();
+            Assert.Equal(JaliumResult.Ok, target.RequestReadback());
+            Assert.Equal(JaliumResult.Ok, target.TryEndDraw());
+            var pixels = new byte[width * height * 4];
+            Assert.Equal(JaliumResult.Ok, target.FetchReadback(pixels, width * 4u, out var w, out var h));
+            Assert.Equal(width, w);
+            Assert.Equal(height, h);
+            return pixels;
+        }
+
+        var flushedUnderAnotherClip = Paint(() =>
+        {
+            target.FillPath(5, 5, icon, red, fillRule: 1);
+            target.PushPerCornerRoundedRectClip(60, 0, 100, height, 8, 6, 4, 2);
+            target.FillRectangle(0, 0, width, height, blue);
+            target.PopClip();
+        });
+        Assert.Equal(255, flushedUnderAnotherClip[(15 * width + 15) * 4 + 2]);
+        Assert.Equal(255, flushedUnderAnotherClip[(48 * width + 100) * 4]);
+
+        var flushedAfterEndingClip = Paint(() =>
+        {
+            target.PushRoundedRectClip(5, 5, 24, 24, 12, 12);
+            target.FillPath(5, 5, icon, red, fillRule: 1);
+            target.PopClip();
+        });
+        Assert.Equal(255, flushedAfterEndingClip[(15 * width + 15) * 4 + 2]);
+        Assert.Equal(0, flushedAfterEndingClip[(6 * width + 6) * 4 + 2]);
+    }
+
     [RequiresWindowsBackendFact(RenderBackend.Vulkan)]
     public void Vulkan_ClipsPrimitivesAndRestoresNestedState() => Verify(RenderBackend.Vulkan, RenderingEngine.Impeller);
 

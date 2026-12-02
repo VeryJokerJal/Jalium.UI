@@ -3,6 +3,7 @@ using Jalium.UI;
 using Jalium.UI.Controls;
 using Jalium.UI.Controls.Primitives;
 using Jalium.UI.Input;
+using Jalium.UI.Threading;
 
 namespace Jalium.UI.Tests;
 
@@ -59,7 +60,7 @@ public class ScrollViewerInertiaTests : IDisposable
             extentWidth: 1000,
             viewportWidth: 100);
         viewer.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
-        viewer.ScrollToHorizontalOffset(350);
+        viewer.ScrollToHorizontalOffset(350.25);
 
         viewer.RaiseEvent(CreateMouseWheel(
             new Point(8, 8),
@@ -68,17 +69,20 @@ public class ScrollViewerInertiaTests : IDisposable
             timestamp: 1));
 
         Assert.True(GetPrivateField<bool>(viewer, "_isSmoothScrolling"));
+        Assert.Equal(TimeSpan.Zero, GetPrivateField<DispatcherTimer>(viewer, "_smoothScrollTimer").Interval);
         InvokePrivateMethod(viewer, "AdvanceSmoothScrollByMilliseconds", 16L);
 
-        Assert.Equal(350.0, viewer.HorizontalOffset, precision: 3);
+        Assert.Equal(350.25, viewer.HorizontalOffset, precision: 3);
         Assert.True(viewer.VerticalOffset > 100);
     }
 
-    [Fact]
-    public void SmoothScroll_HighRefreshFrames_ReachesWholePixelTarget()
+    [Theory]
+    [InlineData(2000.0, 160.0)]
+    [InlineData(260.4, 160.4)]
+    public void SmoothScroll_HighRefreshFrames_ReachesTarget(double extentHeight, double target)
     {
-        var viewer = CreateConfiguredViewer(initialVerticalOffset: 0);
-        SetPrivateField(viewer, "_smoothTargetY", 160.0);
+        var viewer = CreateConfiguredViewer(initialVerticalOffset: 0, extentHeight: extentHeight);
+        SetPrivateField(viewer, "_smoothTargetY", target);
         SetPrivateField(viewer, "_smoothTargetX", 0.0);
         SetPrivateField(viewer, "_isSmoothScrolling", true);
 
@@ -86,11 +90,11 @@ public class ScrollViewerInertiaTests : IDisposable
              frame < 512 && GetPrivateField<bool>(viewer, "_isSmoothScrolling");
              frame++)
         {
-            InvokePrivateMethod(viewer, "AdvanceSmoothScrollByMilliseconds", 4L);
+            InvokePrivateMethod(viewer, "AdvanceSmoothScrollByMilliseconds", 1000.0 / 240);
         }
 
         Assert.False(GetPrivateField<bool>(viewer, "_isSmoothScrolling"));
-        Assert.Equal(160.0, viewer.VerticalOffset, precision: 3);
+        Assert.Equal(target, viewer.VerticalOffset, precision: 3);
     }
 
     [Fact]

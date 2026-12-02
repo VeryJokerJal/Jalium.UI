@@ -41,7 +41,7 @@ internal sealed partial class PopupWindow : Decorator, IWindowHost, ILayoutManag
     private DispatcherOperation? _scheduledRenderOperation;
     private int _renderLifecycleGeneration;
     private bool _disposed;
-    private bool _frameStartingSubscribed;
+    private bool _frameReadySubscribed;
     private bool _registeredAsRenderable;
     private int _screenX;
     private int _screenY;
@@ -224,7 +224,7 @@ internal sealed partial class PopupWindow : Decorator, IWindowHost, ILayoutManag
         {
             CompositionSurfacePolicy.EnableRedirectionSurfaceAlpha(_hwnd);
         }
-        SubscribeFrameStarting();
+        SubscribeFrameReady();
 
         // Composition-capable backends (D3D12 on Windows) get per-pixel alpha:
         // CreateSwapChainForComposition + DirectComposition, with
@@ -836,26 +836,26 @@ internal sealed partial class PopupWindow : Decorator, IWindowHost, ILayoutManag
         }
     }
 
-    private void SubscribeFrameStarting()
+    private void SubscribeFrameReady()
     {
-        if (_frameStartingSubscribed)
+        if (_frameReadySubscribed)
         {
             return;
         }
 
-        Jalium.UI.Media.CompositionTarget.FrameStarting += OnFrameStarting;
-        _frameStartingSubscribed = true;
+        Jalium.UI.Media.CompositionTarget.FrameReady += OnFrameReady;
+        _frameReadySubscribed = true;
     }
 
-    private void UnsubscribeFrameStarting()
+    private void UnsubscribeFrameReady()
     {
-        if (!_frameStartingSubscribed)
+        if (!_frameReadySubscribed)
         {
             return;
         }
 
-        Jalium.UI.Media.CompositionTarget.FrameStarting -= OnFrameStarting;
-        _frameStartingSubscribed = false;
+        Jalium.UI.Media.CompositionTarget.FrameReady -= OnFrameReady;
+        _frameReadySubscribed = false;
     }
 
     private void UpdateRenderableRegistration(bool visible)
@@ -880,7 +880,7 @@ internal sealed partial class PopupWindow : Decorator, IWindowHost, ILayoutManag
         }
     }
 
-    private void OnFrameStarting()
+    private void OnFrameReady()
     {
         if (_hwnd == nint.Zero || _disposed || !HasRenderFlag(RenderFlag_DirtyBetween))
         {
@@ -2835,7 +2835,7 @@ internal sealed partial class PopupWindow : Decorator, IWindowHost, ILayoutManag
         _ = scheduledRender?.Abort();
 
         UpdateRenderableRegistration(visible: false);
-        UnsubscribeFrameStarting();
+        UnsubscribeFrameReady();
         StopRenderRecoveryRetry();
 
         // Remove child before destroying window

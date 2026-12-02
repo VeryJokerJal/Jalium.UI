@@ -572,7 +572,7 @@ public partial class TextBlock
         if (!TryCssBidiLine(line, out var bidi)) return false;
         // Paint support cannot change bidi geometry or wrap decisions. Check
         // it on every draw, also when a retained line predates a brush change.
-        if (!SupportedInk(Foreground) || GetInlineTextRanges().Any(range => !SupportedInk(range.Run.Foreground ?? Foreground)))
+        if (!SupportedInk(Foreground) || HasUnsupportedInlineInk())
         {
             CssBidiUnavailable("This foreground brush needs retained paragraph paint integration.");
             return false;
@@ -585,10 +585,17 @@ public partial class TextBlock
         {
             if (MacOSWritingToolsPresentation.UsesShapedGlyphRanges)
             {
-                var requested = ranges.SelectMany(range => DocumentWritingToolsRanges(range.Start, range.Length)).ToArray();
                 visibility = preview ? (byte)1 : (byte)2;
-                visible = requested.Select(range => (Start: Math.Max(line.StartIndex, range.Start),
-                    End: (int)Math.Min(line.StartIndex + line.Length, (long)range.Start + range.Length))).Where(range => range.End > range.Start).ToList();
+                visible.Clear();
+                foreach (var range in ranges)
+                {
+                    foreach (var source in DocumentWritingToolsRanges(range.Start, range.Length))
+                    {
+                        int start = Math.Max(line.StartIndex, source.Start);
+                        int end = (int)Math.Min(line.StartIndex + line.Length, (long)source.Start + source.Length);
+                        if (end > start) visible.Add((start, end));
+                    }
+                }
             }
             else
             {
@@ -597,6 +604,15 @@ public partial class TextBlock
             }
         }
         Paint(); return true;
+
+        bool HasUnsupportedInlineInk()
+        {
+            var ranges = GetInlineTextRanges();
+            for (var index = 0; index < ranges.Count; index++)
+                if (!SupportedInk(ranges[index].Run.Foreground ?? Foreground))
+                    return true;
+            return false;
+        }
 
         void Paint()
         {

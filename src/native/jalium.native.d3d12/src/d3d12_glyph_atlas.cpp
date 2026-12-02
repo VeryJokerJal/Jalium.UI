@@ -6,6 +6,9 @@
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+#include <bit>
+#include <iterator>
+#include <span>
 #include <cstdio>
 #include <share.h>
 
@@ -482,16 +485,44 @@ static bool CopyDcRegionToBgraPixels(HDC sourceDc, int width, int height, std::v
 // ============================================================================
 
 class GlyphRunCollector : public IDWriteTextRenderer {
+    // DirectWrite's arrays are borrowed inside each callback. Short labels
+    // can copy them into one buffer shared by their runs for this draw.
+    static constexpr uint32_t kScratchGlyphs = 128;
+    uint16_t scratchIndices_[kScratchGlyphs];
+    float scratchAdvances_[kScratchGlyphs];
+    DWRITE_GLYPH_OFFSET scratchOffsets_[kScratchGlyphs];
+    uint32_t scratchUsed_ = 0;
+
+    template <typename T>
+    static std::span<const T> Capture(const T* source, uint32_t count,
+        T* scratch, std::vector<T>& owned)
+    {
+        if (!source || count == 0) return {};
+        if (scratch) {
+            std::copy_n(source, count, scratch);
+            return {scratch, count};
+        }
+        owned.assign(source, source + count);
+        return owned;
+    }
+
 public:
     struct GlyphRun {
+        GlyphRun() = default;
+        // Moving preserves pointers into the owning vectors.
+        GlyphRun(GlyphRun&&) noexcept = default;
+
         ComPtr<IDWriteFontFace> fontFace;  // prevent dangling pointer via AddRef
         float fontSize;
         float baselineX, baselineY;
         BOOL isSideways;
         UINT32 bidiLevel;
-        std::vector<uint16_t> glyphIndices;
-        std::vector<float> glyphAdvances;
-        std::vector<DWRITE_GLYPH_OFFSET> glyphOffsets;
+        std::span<const uint16_t> glyphIndices;
+        std::span<const float> glyphAdvances;
+        std::span<const DWRITE_GLYPH_OFFSET> glyphOffsets;
+        std::vector<uint16_t> ownedIndices;
+        std::vector<float> ownedAdvances;
+        std::vector<DWRITE_GLYPH_OFFSET> ownedOffsets;
     };
 
     // Text decoration (underline / strikethrough)
@@ -538,19 +569,22 @@ public:
         DWRITE_MEASURING_MODE, const DWRITE_GLYPH_RUN* glyphRun,
         const DWRITE_GLYPH_RUN_DESCRIPTION*, IUnknown*) override
     {
-        GlyphRun run;
+        auto& run = runs.emplace_back();
         run.fontFace = glyphRun->fontFace;  // ComPtr AddRef's automatically
         run.fontSize = glyphRun->fontEmSize;
         run.baselineX = baselineOriginX;
         run.baselineY = baselineOriginY;
         run.isSideways = glyphRun->isSideways;
         run.bidiLevel = glyphRun->bidiLevel;
-        run.glyphIndices.assign(glyphRun->glyphIndices, glyphRun->glyphIndices + glyphRun->glyphCount);
-        if (glyphRun->glyphAdvances)
-            run.glyphAdvances.assign(glyphRun->glyphAdvances, glyphRun->glyphAdvances + glyphRun->glyphCount);
-        if (glyphRun->glyphOffsets)
-            run.glyphOffsets.assign(glyphRun->glyphOffsets, glyphRun->glyphOffsets + glyphRun->glyphCount);
-        runs.push_back(std::move(run));
+        const auto count = glyphRun->glyphCount;
+        const bool fits = count <= kScratchGlyphs - scratchUsed_;
+        run.glyphIndices = Capture(glyphRun->glyphIndices, count,
+            fits ? scratchIndices_ + scratchUsed_ : nullptr, run.ownedIndices);
+        run.glyphAdvances = Capture(glyphRun->glyphAdvances, count,
+            fits ? scratchAdvances_ + scratchUsed_ : nullptr, run.ownedAdvances);
+        run.glyphOffsets = Capture(glyphRun->glyphOffsets, count,
+            fits ? scratchOffsets_ + scratchUsed_ : nullptr, run.ownedOffsets);
+        if (fits) scratchUsed_ += count;
         return S_OK;
     }
 
@@ -594,8 +628,6 @@ public:
 D3D12GlyphAtlas::D3D12GlyphAtlas(ID3D12Device* device, IDWriteFactory* dwriteFactory, D3D12Backend* backend)
     : device_(device), dwriteFactory_(dwriteFactory), backend_(backend)
 {
-    // Atlas bitmap is sized in Initialize() at kInitialAtlasDim and grown by
-    // GrowAtlas() — no 64 MB up-front allocation.
 }
 
 D3D12GlyphAtlas::~D3D12GlyphAtlas() = default;
@@ -603,9 +635,14 @@ D3D12GlyphAtlas::~D3D12GlyphAtlas() = default;
 void D3D12GlyphAtlas::Reset()
 {
     AtlasTraceLog("[atlas] Reset at=%ux%u gen=%u\n", atlasW_, atlasH_, atlasGeneration_ + 1);
-    // Every cached glyph slot is about to be invalidated — bump the
-    // generation so the resolved-glyph memo treats all its entries (which
-    // hold now-stale atlas UVs) as misses.
+    ResetPacking();
+    instMap_.clear();
+    instLru_.clear();
+    instMaskBytes_ = 0;
+}
+
+void D3D12GlyphAtlas::ResetPacking()
+{
     ++atlasGeneration_;
     jalium::text_stats::AddAtlasReset();
     cache_.clear();
@@ -613,20 +650,21 @@ void D3D12GlyphAtlas::Reset()
     // in both key sets alive, so the gasp memo has to be dropped with it —
     // otherwise a recycled face address could serve another font's policy.
     gaspPolicyCache_.clear();
-    std::fill(atlasBitmap_.begin(), atlasBitmap_.end(), (uint8_t)0);
-    packX_ = 0;
-    packY_ = 0;
-    rowHeight_ = 0;
-    dirty_ = true;
-    dirtyMinY_ = 0;
-    dirtyMaxY_ = static_cast<uint16_t>(atlasH_);
+    atlasBitmap_.clear();
+    packer_ = {};
+    wholeRunArea_ = 0;
+    dirty_ = false;
+    dirtyMinY_ = UINT16_MAX;
+    dirtyMaxY_ = 0;
+    preservedWidth_ = 0;
+    preservedRows_ = 0;
 }
 
 bool D3D12GlyphAtlas::Initialize()
 {
     atlasW_ = kInitialAtlasDim;
     atlasH_ = kInitialAtlasDim;
-    atlasBitmap_.assign((size_t)atlasW_ * atlasH_ * 4, 0);  // RGBA = 4 bytes per pixel
+    atlasBitmap_.reserve((size_t)atlasW_ * atlasH_ * 4);  // RGBA = 4 bytes per pixel
 
     // Create atlas texture (R8G8B8A8_UNORM for ClearType sub-pixel coverage, GPU default heap)
     auto texDesc = MakeTex2DDesc(DXGI_FORMAT_R8G8B8A8_UNORM, atlasW_, atlasH_);
@@ -723,25 +761,21 @@ bool D3D12GlyphAtlas::Initialize()
     return true;
 }
 
-bool D3D12GlyphAtlas::EnsureUploadBuffer(uint32_t rowCount)
+bool D3D12GlyphAtlas::EnsureUploadBuffer(UINT64 bytes, ComPtr<ID3D12Resource>& buffer)
 {
-    const UINT rowPitch = (atlasW_ * 4 + 255) & ~255u;
-    const UINT64 uploadSize = static_cast<UINT64>(rowPitch) * rowCount;
-    if (uploadBuffer_ && uploadBuffer_->GetDesc().Width >= uploadSize) return true;
-    // A retained buffer has not been referenced by CopyTextureRegion yet
-    // (for example, Map failed). Submitted copies move it into the keepalive
-    // list immediately, so replacing this unused allocation is safe.
-    uploadBuffer_.Reset();
+    if (buffer && buffer->GetDesc().Width >= bytes) return true;
+    ComPtr<ID3D12Resource> replacement;
     auto uploadHeap = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
-    auto uploadDesc = MakeBufferDesc(uploadSize);
+    auto uploadDesc = MakeBufferDesc(bytes);
     if (FAILED(device_->CreateCommittedResource(
             &uploadHeap, D3D12_HEAP_FLAG_NONE, &uploadDesc,
             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-            IID_PPV_ARGS(&uploadBuffer_)))) {
+            IID_PPV_ARGS(&replacement)))) {
         return false;
     }
 
-    uploadBuffer_->SetName(L"JaliumGlyphAtlasUpload");
+    replacement->SetName(L"JaliumGlyphAtlasUpload");
+    buffer = std::move(replacement);
     return true;
 }
 
@@ -773,45 +807,119 @@ void D3D12GlyphAtlas::DrainRetiredUploadBuffers(
 // Atlas Packing (simple row-based)
 // ============================================================================
 
+bool D3D12GlyphAtlas::AtlasPacker::Allocate(uint32_t atlasW, uint32_t atlasH, AtlasTile& tile)
+{
+    // One transparent pixel of padding on each side.
+    const uint32_t paddedW = static_cast<uint32_t>(tile.w) + 2;
+    const uint32_t paddedH = static_cast<uint32_t>(tile.h) + 2;
+    if (x + paddedW > atlasW) {
+        x = 0;
+        y += height;
+        height = 0;
+    }
+    if (paddedW > atlasW || y + paddedH > atlasH) return false;
+
+    tile.x = x + 1;
+    tile.y = y + 1;
+    x = static_cast<uint16_t>(x + paddedW);
+    height = (std::max)(height, static_cast<uint16_t>(paddedH));
+    return true;
+}
+
 bool D3D12GlyphAtlas::AllocateAtlasRect(uint16_t w, uint16_t h, uint16_t& outX, uint16_t& outY)
 {
-    // 1px padding to avoid sampling neighbors
-    uint16_t pw = w + 2;
-    uint16_t ph = h + 2;
-
-    if (packX_ + pw > atlasW_) {
-        // Move to next row
-        packX_ = 0;
-        packY_ += rowHeight_;
-        rowHeight_ = 0;
-    }
-
-    if (packY_ + ph > atlasH_) {
+    AtlasTile tile{0, 0, w, h};
+    if (!packer_.Allocate(atlasW_, atlasH_, tile)) {
         // Atlas is full at the current size.  We can't grow mid-batch because
         // that would change atlasW_/atlasH_ and make every UV the GenerateGlyphs
         // caller has already pushed point at the wrong coordinate.  Defer the
         // grow (or, if we're already at kMaxAtlasDim, the reset) to the next
         // BeginFrame, where ApplyPendingGrowthOrReset runs at the frame
         // boundary and the next frame's GenerateGlyphs sees consistent dims.
+        const uint32_t paddedH = static_cast<uint32_t>(h) + 2;
         if (atlasW_ < kMaxAtlasDim || atlasH_ < kMaxAtlasDim) {
             needsGrow_ = true;
-            pendingGrowW_ = (std::max<uint32_t>)(pendingGrowW_, (uint32_t)(packX_ + pw));
-            pendingGrowH_ = (std::max<uint32_t>)(pendingGrowH_, (uint32_t)(packY_ + ph));
+            pendingGrowW_ = (std::max<uint32_t>)(pendingGrowW_, packer_.x + w + 2u);
+            pendingGrowH_ = (std::max)(pendingGrowH_, packer_.y + paddedH);
         } else {
             needsReset_ = true;
         }
         if (AtlasTraceEnabled()) {
             AtlasTraceLog("[atlas] alloc FAIL %ux%u atlas=%ux%u packY=%u grow=%d reset=%d\n",
-                    w, h, atlasW_, atlasH_, packY_, needsGrow_ ? 1 : 0, needsReset_ ? 1 : 0);
+                    w, h, atlasW_, atlasH_, packer_.y, needsGrow_ ? 1 : 0, needsReset_ ? 1 : 0);
         }
         return false;  // skip this glyph for now — it will be re-rasterized next frame
     }
 
-    outX = packX_ + 1; // 1px padding
-    outY = packY_ + 1;
-    packX_ += pw;
-    rowHeight_ = std::max(rowHeight_, ph);
+    outX = tile.x;
+    outY = tile.y;
+
+    // Upload the transparent padding as well as the texels written by the
+    // rasterizer. A reset or a new texture leaves the unused GPU rows untouched.
+    const uint16_t endY = static_cast<uint16_t>(tile.y + h + 1);
+    const size_t requiredBytes = static_cast<size_t>(endY) * atlasW_ * 4;
+    if (atlasBitmap_.size() < requiredBytes) {
+        atlasBitmap_.resize(requiredBytes);
+    }
+    dirty_ = true;
+    dirtyMinY_ = (std::min)(dirtyMinY_, packer_.y);
+    dirtyMaxY_ = (std::max)(dirtyMaxY_, endY);
     return true;
+}
+
+void D3D12GlyphAtlas::WriteWholeRunMask(const AtlasTile& tile, const uint8_t* coverage)
+{
+    const size_t stride = static_cast<size_t>(atlasW_) * 4;
+    for (uint16_t row = 0; row < tile.h; ++row) {
+        const uint8_t* source = coverage + static_cast<size_t>(row) * tile.w;
+        uint8_t* dest = atlasBitmap_.data() + (tile.y + row) * stride + tile.x * 4u;
+        for (uint16_t col = 0; col < tile.w; ++col) {
+            const uint32_t rgba = source[col] * 0x01010101u;
+            memcpy(dest + col * 4u, &rgba, sizeof(rgba));
+        }
+    }
+    wholeRunArea_ += tile.PaddedArea();
+}
+
+bool D3D12GlyphAtlas::RestoreWholeRunMasks(CachedGlyphRun& run)
+{
+    if (run.masks.empty()) return false;
+
+    // Check the complete run before allocating any rows, including runs with
+    // multiple tiles. An incomplete restore can retry through the draw path.
+    AtlasPacker plan = packer_;
+    for (const auto& mask : run.masks) {
+        auto tile = mask.tile;
+        if (!plan.Allocate(atlasW_, atlasH_, tile)) return false;
+    }
+
+    const float invW = 1.0f / atlasW_, invH = 1.0f / atlasH_;
+    const float uScale = run.uvWidth * invW, vScale = run.uvHeight * invH;
+    for (size_t i = 0; i < run.masks.size(); ++i) {
+        auto& mask = run.masks[i];
+        auto tile = mask.tile;
+        if (!AllocateAtlasRect(tile.w, tile.h, tile.x, tile.y)) return false;
+        WriteWholeRunMask(tile, mask.coverage.data());
+        const float du = (static_cast<int>(tile.x) - mask.tile.x) * invW;
+        const float dv = (static_cast<int>(tile.y) - mask.tile.y) * invH;
+        auto& quad = run.instances[i];
+        quad.uvMinX = quad.uvMinX * uScale + du;
+        quad.uvMaxX = quad.uvMaxX * uScale + du;
+        quad.uvMinY = quad.uvMinY * vScale + dv;
+        quad.uvMaxY = quad.uvMaxY * vScale + dv;
+        mask.tile = tile;
+    }
+    run.uvWidth = atlasW_;
+    run.uvHeight = atlasH_;
+    run.gen = atlasGeneration_;
+    return true;
+}
+
+void D3D12GlyphAtlas::EraseCachedRun(std::list<InstNode>::iterator node)
+{
+    instMaskBytes_ -= node->run.maskBytes;
+    instMap_.erase(node->key);
+    instLru_.erase(node);
 }
 
 bool D3D12GlyphAtlas::GrowAtlas(uint32_t reqW, uint32_t reqH)
@@ -828,19 +936,23 @@ bool D3D12GlyphAtlas::GrowAtlas(uint32_t reqW, uint32_t reqH)
         return false;  // already at max — caller must fall back
     }
 
-    // Reallocate the CPU shadow, copying preserved rows pixel-aligned.
-    std::vector<uint8_t> newBitmap((size_t)newW * newH * 4, 0);
-    const size_t oldRowBytes = (size_t)atlasW_ * 4;
+    // Height-only growth can keep the existing shadow allocation. Widening
+    // changes the row stride, so copy the packed rows and their padding.
+    const bool widthChanged = newW != atlasW_;
     const size_t newRowBytes = (size_t)newW * 4;
-    for (uint32_t y = 0; y < atlasH_; ++y) {
-        memcpy(newBitmap.data() + (size_t)y * newRowBytes,
-               atlasBitmap_.data() + (size_t)y * oldRowBytes,
-               oldRowBytes);
+    const uint32_t usedRows = packer_.UsedRows();
+    std::vector<uint8_t> newBitmap;
+    if (widthChanged) {
+        const size_t oldRowBytes = (size_t)atlasW_ * 4;
+        newBitmap.reserve(newRowBytes * newH);
+        for (uint32_t y = 0; y < usedRows; ++y) {
+            const auto* row = atlasBitmap_.data() + (size_t)y * oldRowBytes;
+            newBitmap.insert(newBitmap.end(), row, row + oldRowBytes);
+            newBitmap.resize((size_t)(y + 1) * newRowBytes);
+        }
     }
 
-    // Recreate the GPU resources at the new size.  Caller is responsible for
-    // the safety contract (no command list outstanding that references the
-    // old atlasTexture_); see GrowAtlas comment in the header.
+    // Commit the new GPU texture before changing the active atlas.
     auto texDesc = MakeTex2DDesc(DXGI_FORMAT_R8G8B8A8_UNORM, newW, newH);
     auto defaultHeap = MakeHeapProps(D3D12_HEAP_TYPE_DEFAULT);
     ComPtr<ID3D12Resource> newTex;
@@ -871,20 +983,38 @@ bool D3D12GlyphAtlas::GrowAtlas(uint32_t reqW, uint32_t reqH)
         if (uploadBuffer_) backend_->RetireGpuResource(std::move(uploadBuffer_));
     }
 
-    atlasTexture_ = newTex;
-    atlasBitmap_ = std::move(newBitmap);
+    atlasTexture_ = std::move(newTex);
+    if (widthChanged) atlasBitmap_ = std::move(newBitmap);
+    // Only the current packing row and later rows can receive new glyphs.
+    // Give the earlier rows one extra transparent column for bilinear sampling.
+    preservedWidth_ = widthChanged ? static_cast<uint16_t>(atlasW_ + 1) : 0;
+    preservedRows_ = widthChanged ? packer_.y : 0;
+    const float uScale = static_cast<float>(atlasW_) / newW;
+    const float vScale = static_cast<float>(atlasH_) / newH;
     atlasW_ = newW;
     atlasH_ = newH;
     atlasState_ = D3D12_RESOURCE_STATE_COMMON;
-    // Atlas dimensions changed → every cached UV (entry.x*invW etc.) is now
-    // wrong. Bump generation so the resolved-glyph memo rebuilds.
-    ++atlasGeneration_;
+    // Slots retain their pixel coordinates. Renormalize cached quads to the
+    // larger texture so the same runs draw without resolving their glyphs.
+    const uint32_t previousGeneration = atlasGeneration_++;
+    for (auto& memo : instLru_) {
+        auto& run = memo.run;
+        if (run.gen != previousGeneration) continue;
+        for (auto& quad : run.instances) {
+            quad.uvMinX *= uScale;
+            quad.uvMaxX *= uScale;
+            quad.uvMinY *= vScale;
+            quad.uvMaxY *= vScale;
+        }
+        run.uvWidth = atlasW_;
+        run.uvHeight = atlasH_;
+        run.gen = atlasGeneration_;
+    }
 
-    // The full atlas needs reupload — old rows preserved data is on the CPU
-    // shadow, but the new GPU texture is freshly created and empty.
-    dirty_ = true;
+    // The new texture needs the preserved rows before any cached strike draws.
+    dirty_ = usedRows != 0;
     dirtyMinY_ = 0;
-    dirtyMaxY_ = static_cast<uint16_t>((std::min<uint32_t>)(atlasH_, UINT16_MAX));
+    dirtyMaxY_ = static_cast<uint16_t>(usedRows);
     return true;
 }
 
@@ -903,10 +1033,10 @@ void D3D12GlyphAtlas::MeasurePackedArea(uint64_t& liveArea, uint64_t& deadArea) 
     }
 }
 
-bool D3D12GlyphAtlas::CompactAtlas()
+bool D3D12GlyphAtlas::CompactAtlas(bool preserveAllStrikes)
 {
     const uint32_t oldestKept =
-        frameCounter_ > kCompactKeepFrames ? frameCounter_ - kCompactKeepFrames : 0;
+        !preserveAllStrikes && frameCounter_ > kCompactKeepFrames ? frameCounter_ - kCompactKeepFrames : 0;
 
     // Collect the survivors. Tallest first: the packer is a shelf packer, so a
     // row's height is set by its tallest member — feeding it mixed sizes in
@@ -928,8 +1058,15 @@ bool D3D12GlyphAtlas::CompactAtlas()
     }
 
     // Nothing reclaimable (everything is live) — the caller must grow or reset.
-    if (live.size() == cache_.size()) {
+    if (live.size() == cache_.size() && wholeRunArea_ == 0) {
         return false;
+    }
+    if (live.empty() && (!preserveAllStrikes || cache_.empty())) {
+        const size_t dropped = cache_.size();
+        ResetPacking();
+        AtlasTraceLog("[atlas] compact kept=0 dropped=%zu usedRows=0 gen=%u\n",
+                      dropped, atlasGeneration_);
+        return true;
     }
     // Survivors alone would refill the atlas; a compaction now would just be
     // repeated next frame. Let the caller reset instead.
@@ -940,6 +1077,16 @@ bool D3D12GlyphAtlas::CompactAtlas()
     std::sort(live.begin(), live.end(),
               [](const Live& a, const Live& b) { return a.h > b.h; });
 
+    uint32_t reserveRows = atlasH_;
+    if (preserveAllStrikes) {
+        AtlasPacker plan;
+        for (const auto& strike : live) {
+            AtlasTile tile{0, 0, strike.w, strike.h};
+            if (!plan.Allocate(atlasW_, atlasH_, tile)) return false;
+        }
+        reserveRows = plan.UsedRows();
+    }
+
     // AllocateAtlasRect raises needsGrow_/needsReset_ when it runs out. Those
     // flags describe the PREVIOUS frame's demand and are being consumed by the
     // caller right now; a re-pack must not resurrect them.
@@ -948,17 +1095,17 @@ bool D3D12GlyphAtlas::CompactAtlas()
 
     // Re-pack into a fresh bitmap. Pixels move by memcpy — no glyph is
     // re-rasterized, so this costs no DirectWrite work.
-    std::vector<uint8_t> newBitmap((size_t)atlasW_ * atlasH_ * 4, 0);
+    std::vector<uint8_t> newBitmap;
+    newBitmap.reserve((size_t)atlasW_ * reserveRows * 4);
     const std::vector<uint8_t> oldBitmap = std::move(atlasBitmap_);
     atlasBitmap_ = std::move(newBitmap);
-    packX_ = 0;
-    packY_ = 0;
-    rowHeight_ = 0;
+    packer_ = {};
+    preservedWidth_ = 0;
+    preservedRows_ = 0;
 
-    const size_t rowBytes = (size_t)atlasW_ * 4;
     size_t kept = 0;
     std::unordered_map<GlyphKey, GlyphCacheValue, GlyphKeyHash> compacted;
-    compacted.reserve(live.size() * 2);
+    if (!preserveAllStrikes) compacted.reserve(live.size() * 2);
 
     for (const auto& l : live) {
         uint16_t nx, ny;
@@ -974,41 +1121,38 @@ bool D3D12GlyphAtlas::CompactAtlas()
         }
         auto it = cache_.find(l.key);
         if (it == cache_.end()) continue;
-        GlyphCacheValue moved = it->second;
-        moved.entry.x = nx;
-        moved.entry.y = ny;
-        compacted.emplace(l.key, std::move(moved));
+        if (preserveAllStrikes) {
+            it->second.entry.x = nx;
+            it->second.entry.y = ny;
+        } else {
+            GlyphCacheValue moved = it->second;
+            moved.entry.x = nx;
+            moved.entry.y = ny;
+            compacted.emplace(l.key, std::move(moved));
+        }
         ++kept;
     }
-    (void)rowBytes;
 
     needsGrow_ = savedNeedsGrow;
     needsReset_ = savedNeedsReset;
 
-    const size_t dropped = cache_.size() - kept;
-    cache_ = std::move(compacted);
-    // Keyed by raw face pointers kept alive by cache_ entries; the dropped ones
-    // may have released the last reference, so the memo has to go with them.
-    gaspPolicyCache_.clear();
+    const size_t dropped = preserveAllStrikes ? 0 : cache_.size() - kept;
+    if (!preserveAllStrikes) {
+        cache_ = std::move(compacted);
+        // Keyed by raw face pointers kept alive by cache_ entries.
+        gaspPolicyCache_.clear();
+    }
 
-    // A run served from the resolved-glyph memo (instLru_) returns before the
-    // per-glyph loop, so its strikes are never stamped and can be dropped here
-    // even while on screen. That is a cost, not a correctness problem: the
-    // generation bump below invalidates every memo entry, so those runs are
-    // rebuilt — and re-rasterized into the space this pass just freed — during
-    // the very same frame. No glyph goes missing, and because everything
-    // rebuilt is stamped with the current frame, the next boundary sees ~0 %
-    // dead and does not compact again.
-
-    // Every UV moved.
+    // Whole-run masks can refill their slots on demand from the text memo.
+    wholeRunArea_ = 0;
     ++atlasGeneration_;
     jalium::text_stats::AddAtlasReset();
-    dirty_ = true;
+    dirty_ = !atlasBitmap_.empty();
     dirtyMinY_ = 0;
-    dirtyMaxY_ = (uint16_t)(std::min<uint32_t>)(packY_ + rowHeight_ + 1, atlasH_);
+    dirtyMaxY_ = static_cast<uint16_t>(packer_.UsedRows());
 
     AtlasTraceLog("[atlas] compact kept=%zu dropped=%zu usedRows=%u gen=%u\n",
-                  kept, dropped, (unsigned)(packY_ + rowHeight_), atlasGeneration_);
+                  kept, dropped, (unsigned)(packer_.UsedRows()), atlasGeneration_);
     return true;
 }
 
@@ -1028,7 +1172,7 @@ void D3D12GlyphAtlas::ApplyPendingGrowthOrReset()
         return;
     }
 
-    const uint32_t usedRows = packY_ + rowHeight_;
+    const uint32_t usedRows = packer_.UsedRows();
     const bool overflowed = needsGrow_ || needsReset_;
     // Act BEFORE the packer runs dry: a mid-frame allocation failure drops that
     // glyph for the frame being presented, which is what makes zoomed text
@@ -1046,11 +1190,11 @@ void D3D12GlyphAtlas::ApplyPendingGrowthOrReset()
 
     uint64_t liveArea = 0, deadArea = 0;
     MeasurePackedArea(liveArea, deadArea);
-    const uint64_t packedArea = liveArea + deadArea;
+    const uint64_t packedArea = liveArea + deadArea + wholeRunArea_;
 
-    // 1) Grow first while there is headroom to take. Growth preserves every
-    //    strike and needs no re-pack, and — measured on a 0.5→8× zoom over the
-    //    certificate template — it is what actually stops glyphs being dropped:
+    // 1) Add capacity while there is headroom to take. Growth preserves
+    //    strikes and — measured on a 0.5→8× zoom over the certificate
+    //    template — it is what actually stops glyphs being dropped:
     //    keeping the atlas small and compacting instead just makes it overflow
     //    again a frame later (1287 dropped glyphs vs 0).
     //
@@ -1068,23 +1212,31 @@ void D3D12GlyphAtlas::ApplyPendingGrowthOrReset()
             target *= 2;  // pressure without measurable demand — take one step
         }
         target = (std::min)(target, kMaxAtlasDim);
-        resolved = GrowAtlas((std::max)(pendingGrowW_, target),
-                             (std::max)(pendingGrowH_, target));
+        // The last proactive growth can double vertical room and retain the
+        // CPU row stride. An overflowing atlas still grows to the full extent.
+        const bool extendHeight = !overflowed && atlasW_ == atlasH_ && atlasW_ * 2 == kMaxAtlasDim;
+        // Widening at the height limit leaves the completed shelves full.
+        // With mostly whole-run masks, reclaim those shelves before copying
+        // pixels to the wider texture. Keep all cached individual strikes.
+        const bool reclaimedBeforeGrowth = atlasH_ == kMaxAtlasDim &&
+            wholeRunArea_ != 0 && liveArea + deadArea <= wholeRunArea_ / 4 &&
+            CompactAtlas(/*preserveAllStrikes=*/true);
+        resolved = GrowAtlas((std::max)(pendingGrowW_, extendHeight ? atlasW_ : target),
+                             (std::max)(pendingGrowH_, target)) || reclaimedBeforeGrowth;
     }
 
-    // 2) At kMaxAtlasDim: reclaim the stale size buckets a zoom gesture leaves
-    //    behind. Reset() reclaims them too — by throwing away the LIVE set as
-    //    well, so the frames right after draw with glyphs missing, which is the
-    //    flicker. Compaction reclaims exactly the dead ones.
-    if (!resolved && packedArea > 0 && deadArea * 10 >= packedArea * 3) {
+    // 2) Reclaim old strikes and run masks when their space is needed.
+    const uint64_t reclaimableArea = deadArea + wholeRunArea_;
+    if (!resolved && reclaimableArea != 0 &&
+        (reclaimableArea * 10 >= packedArea * 3 || (overflowed && wholeRunArea_ != 0))) {
         resolved = CompactAtlas();
     }
 
-    // 3) Nothing stale to reclaim and no room to grow: the live set genuinely
-    //    does not fit, so a wipe is all that is left. (Rare — it takes a single
-    //    frame whose distinct glyphs exceed 4096².)
+    // 3) Empty the packing when no arrangement of recent strikes frees it.
+    //    Retained whole-run masks remain available for the next visible draw.
     if (!resolved && overflowed) {
-        Reset();
+        AtlasTraceLog("[atlas] reclaim at=%ux%u gen=%u\n", atlasW_, atlasH_, atlasGeneration_ + 1);
+        ResetPacking();
     }
 
     needsGrow_ = false;
@@ -1237,9 +1389,6 @@ bool D3D12GlyphAtlas::RasterizeGlyph(const GlyphKey& key, GlyphEntry& entry)
                     entry.bearingY = (int16_t)placeholderH;
                     entry.valid = true;
                     entry.isColor = true;  // route through SrcOver, not ClearType
-                    dirty_ = true;
-                    dirtyMinY_ = std::min(dirtyMinY_, ay);
-                    dirtyMaxY_ = std::max(dirtyMaxY_, (uint16_t)(ay + placeholderH));
                     return true;
                 }
             }
@@ -1515,9 +1664,6 @@ bool D3D12GlyphAtlas::RasterizeGlyph(const GlyphKey& key, GlyphEntry& entry)
             entry.bearingY = (int16_t)(-bounds.top);  // top is negative (above baseline)
             entry.valid = true;
 
-            dirty_ = true;
-            dirtyMinY_ = std::min(dirtyMinY_, atlasY);
-            dirtyMaxY_ = std::max(dirtyMaxY_, (uint16_t)(atlasY + glyphH));
             return true;
         }
     }
@@ -1626,10 +1772,6 @@ bool D3D12GlyphAtlas::RasterizeGlyph(const GlyphKey& key, GlyphEntry& entry)
         metrics.leftSideBearing * scale * glyphAspectX - 2);
     entry.bearingY = (int16_t)std::round((metrics.verticalOriginY - metrics.topSideBearing) * scale + 1);
     entry.valid = true;
-
-    dirty_ = true;
-    dirtyMinY_ = std::min(dirtyMinY_, atlasY);
-    dirtyMaxY_ = std::max(dirtyMaxY_, (uint16_t)(atlasY + glyphH));
 
     return true;
 }
@@ -2069,9 +2211,6 @@ bool D3D12GlyphAtlas::RasterizeColorGlyph(const GlyphKey& key, GlyphEntry& entry
     entry.isColor  = true;
     entry.scale    = (float)key.fontSize / emojiEm;
 
-    dirty_ = true;
-    dirtyMinY_ = std::min(dirtyMinY_, atlasY);
-    dirtyMaxY_ = std::max(dirtyMaxY_, (uint16_t)(atlasY + glyphH));
     return true;
 }
 
@@ -2378,26 +2517,22 @@ uint32_t D3D12GlyphAtlas::GenerateGlyphs(
         return (uint32_t)glyphN;
     };
 
-    // Cache hit: skip layout->Draw + the entire per-glyph atlas walk. The
-    // generation guard rejects any entry built before a Reset()/GrowAtlas()
-    // (its cached UVs would now point at the wrong atlas slots) so stale-UV
-    // garbled text is impossible. Key is origin-independent — same shaped
-    // run hits every frame regardless of where on screen it lands.
+    // Cache hit: skip layout->Draw and the per-glyph atlas walk. A run with
+    // retained coverage can reacquire slots after a packing reset.
+    uint64_t cacheKey = 0;
     if (layoutKey != 0) {
-        const uint64_t ck = HashInstanceKey(layoutKey, dpiScale_,
-                                            effectiveAaMode, effectiveHintingMode,
-                                            cacheScaleX, cacheScaleY, crispAxisAligned,
-                                            originPhaseX, subpixelRun,
-                                            rotated ? xformQ : nullptr);
-        auto mit = instMap_.find(ck);
+        cacheKey = HashInstanceKey(layoutKey, dpiScale_, effectiveAaMode, effectiveHintingMode,
+            cacheScaleX, cacheScaleY, crispAxisAligned, originPhaseX, subpixelRun,
+            rotated ? xformQ : nullptr);
+        auto mit = instMap_.find(cacheKey);
         if (mit != instMap_.end()) {
-            if (mit->second->run.gen == atlasGeneration_) {
-                instLru_.splice(instLru_.begin(), instLru_, mit->second);
+            const auto node = mit->second;
+            if (node->run.gen == atlasGeneration_ || RestoreWholeRunMasks(node->run)) {
+                instLru_.splice(instLru_.begin(), instLru_, node);
                 jalium::text_stats::AddInstanceHit();
-                return emitRun(mit->second->run);
+                return emitRun(node->run);
             }
-            instLru_.erase(mit->second);   // stale generation → rebuild
-            instMap_.erase(mit);
+            EraseCachedRun(node);
         }
         jalium::text_stats::AddInstanceMiss();
     }
@@ -2523,19 +2658,14 @@ uint32_t D3D12GlyphAtlas::GenerateGlyphs(
                     uint16_t atlasX = 0, atlasY = 0;
                     if (!AllocateAtlasRect(static_cast<uint16_t>(textureW),
                             static_cast<uint16_t>(textureH), atlasX, atlasY)) return false;
-                    for (int row = 0; row < textureH; ++row) {
-                        for (int col = 0; col < textureW; ++col) {
-                            const uint8_t coverage = alpha[static_cast<size_t>(row) * textureW + col];
-                            const size_t dst = (static_cast<size_t>(atlasY + row) * atlasW_ + atlasX + col) * 4u;
-                            atlasBitmap_[dst + 0] = coverage;
-                            atlasBitmap_[dst + 1] = coverage;
-                            atlasBitmap_[dst + 2] = coverage;
-                            atlasBitmap_[dst + 3] = coverage;
-                        }
+                    const AtlasTile tile{atlasX, atlasY, static_cast<uint16_t>(textureW),
+                                        static_cast<uint16_t>(textureH)};
+                    WriteWholeRunMask(tile, alpha.data());
+                    if (layoutKey != 0 && alpha.size() <= kInstMaskByteCap - built.maskBytes) {
+                        built.maskBytes += alpha.size();
+                        built.masks.push_back({tile, std::move(alpha)});
                     }
-                    dirty_ = true;
-                    dirtyMinY_ = std::min(dirtyMinY_, atlasY);
-                    dirtyMaxY_ = std::max(dirtyMaxY_, static_cast<uint16_t>(atlasY + textureH));
+
                     // Bilinear coverage extends beyond the ink bitmap.
                     // Include the transparent atlas padding at the run's
                     // outer edges; otherwise the quad itself cuts off that
@@ -2564,9 +2694,16 @@ uint32_t D3D12GlyphAtlas::GenerateGlyphs(
         };
         for (size_t runIndex = 0; runIndex < collector.runs.size(); ++runIndex) {
             const size_t start = built.instances.size();
+            const size_t maskStart = built.masks.size();
+            const size_t maskBytes = built.maskBytes;
             wholeRuns[runIndex] = appendWholeRun(collector.runs[runIndex]);
-            if (!wholeRuns[runIndex]) built.instances.resize(start);
-            else runSpans[runIndex] = { start, built.instances.size() - start };
+            if (!wholeRuns[runIndex]) {
+                built.instances.resize(start);
+                built.masks.resize(maskStart);
+                built.maskBytes = maskBytes;
+            } else {
+                runSpans[runIndex] = { start, built.instances.size() - start };
+            }
         }
     }
 
@@ -2949,24 +3086,26 @@ uint32_t D3D12GlyphAtlas::GenerateGlyphs(
 
     const uint32_t count = emitRun(built);
 
-    if (layoutKey != 0) {
+    // A failed allocation can leave a partial layout. Retry it after the
+    // next boundary instead of carrying those quads through atlas growth.
+    if (layoutKey != 0 && !needsGrow_ && !needsReset_) {
+        if (built.masks.size() != built.instances.size()) {
+            // Mixed runs use shared glyph strikes as well as whole-run masks.
+            built.masks.clear();
+            built.maskBytes = 0;
+        }
         built.gen = atlasGeneration_;
-        const uint64_t ck = HashInstanceKey(layoutKey, dpiScale_,
-                                            effectiveAaMode, effectiveHintingMode,
-                                            cacheScaleX, cacheScaleY, crispAxisAligned,
-                                            originPhaseX, subpixelRun,
-                                            rotated ? xformQ : nullptr);
-        if (auto ex = instMap_.find(ck); ex != instMap_.end()) {
-            instLru_.erase(ex->second);
-            instMap_.erase(ex);
+        built.uvWidth = atlasW_;
+        built.uvHeight = atlasH_;
+        size_t evicted = 0;
+        while (instLru_.size() >= kInstCacheCap || instMaskBytes_ > kInstMaskByteCap - built.maskBytes) {
+            EraseCachedRun(std::prev(instLru_.end()));
+            ++evicted;
         }
-        if (instLru_.size() >= kInstCacheCap) {
-            instMap_.erase(instLru_.back().key);
-            instLru_.pop_back();
-            jalium::text_stats::AddInstanceEviction(1);
-        }
-        instLru_.push_front(InstNode{ ck, std::move(built) });
-        instMap_[ck] = instLru_.begin();
+        if (evicted != 0) jalium::text_stats::AddInstanceEviction(evicted);
+        instMaskBytes_ += built.maskBytes;
+        instLru_.push_front(InstNode{cacheKey, std::move(built)});
+        instMap_.emplace(cacheKey, instLru_.begin());
     }
     return count;
 }
@@ -2975,49 +3114,86 @@ uint32_t D3D12GlyphAtlas::GenerateGlyphs(
 // GPU Upload
 // ============================================================================
 
-bool D3D12GlyphAtlas::FlushToGpu(ID3D12GraphicsCommandList* cmdList)
+bool D3D12GlyphAtlas::FlushToGpu(ID3D12GraphicsCommandList* cmdList,
+                               ComPtr<ID3D12Resource>* frameUpload)
 {
     if (!dirty_ || !cmdList) return false;
     if (!atlasTexture_) return false;
 
-    // Only upload the dirty region (dirtyMinY_ to dirtyMaxY_) instead of the full atlas.
-    // This reduces upload bandwidth from ~16MB to just the modified rows.
-    UINT uploadMinY = dirtyMinY_;
-    UINT uploadMaxY = (std::min)((UINT)dirtyMaxY_, (UINT)atlasH_);
-    if (uploadMinY >= uploadMaxY) {
-        // Full atlas was dirtied (e.g. after Reset / GrowAtlas)
-        uploadMinY = 0;
-        uploadMaxY = atlasH_;
+    UINT dirtyEnd = dirtyMaxY_;
+    if (dirtyEnd == packer_.UsedRows() && dirtyEnd < atlasH_) {
+        // A run's filtered edge can sample beyond its one-pixel padding.
+        // Clear the following row before sampling a texture reused by a reset.
+        ++dirtyEnd;
+        const size_t requiredBytes = static_cast<size_t>(dirtyEnd) * atlasW_ * 4;
+        if (atlasBitmap_.size() < requiredBytes) atlasBitmap_.resize(requiredBytes);
     }
-    UINT uploadHeight = uploadMaxY - uploadMinY;
-    // Interleaved paths/text can flush many times while the atlas is large.
-    // Keep each one-shot staging allocation proportional to its dirty rows,
-    // rather than allocating a full atlas for every small update. Offset zero
-    // satisfies placement alignment; the destination keeps the atlas row Y.
-    if (!EnsureUploadBuffer(uploadHeight)) return false;
 
-    // Transition atlas to copy dest
+    const UINT shadowRows = static_cast<UINT>(atlasBitmap_.size() / (atlasW_ * 4));
+    const UINT uploadMinY = dirtyMinY_;
+    const UINT uploadMaxY = (std::min)(dirtyEnd, shadowRows);
+    if (uploadMinY >= uploadMaxY) return false;
+
+    struct UploadRegion {
+        UINT firstRow;
+        UINT rows;
+        UINT width;
+        UINT rowPitch = 0;
+        UINT64 offset = 0;
+    };
+    const UINT preservedEnd = std::clamp<UINT>(preservedRows_, uploadMinY, uploadMaxY);
+    UploadRegion regions[] = {
+        {uploadMinY, preservedEnd - uploadMinY, preservedWidth_},
+        {preservedEnd, uploadMaxY - preservedEnd, atlasW_},
+    };
+    UINT64 uploadSize = 0;
+    for (auto& region : regions) {
+        if (region.rows == 0) continue;
+        constexpr UINT pitchMask = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1;
+        constexpr UINT64 placementMask = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1;
+        region.rowPitch = (region.width * 4 + pitchMask) & ~pitchMask;
+        region.offset = (uploadSize + placementMask) & ~placementMask;
+        uploadSize = region.offset + static_cast<UINT64>(region.rowPitch) * region.rows;
+    }
+    // Keep a reusable buffer for ordinary dirty rows. Large atlas growth and
+    // later copies in this frame use staging allocations sized to their rows.
+    constexpr UINT64 kMaxReusableUploadBytes = 2 * 1024 * 1024;
+    const bool useFrameUpload = frameUpload && uploadSize <= kMaxReusableUploadBytes &&
+        EnsureUploadBuffer(std::bit_ceil(uploadSize), *frameUpload);
+    auto& upload = useFrameUpload ? *frameUpload : uploadBuffer_;
+    if (!useFrameUpload && !EnsureUploadBuffer(uploadSize, upload)) return false;
+
+    void* mapped = nullptr;
+    const D3D12_RANGE noRead{0, 0};
+    HRESULT hr = upload->Map(0, &noRead, &mapped);
+    if (FAILED(hr) || !mapped) {
+        // Map failed — keep dirty flag so we retry next frame
+        return false;
+    }
+    const size_t shadowPitch = static_cast<size_t>(atlasW_) * 4;
+    for (const auto& region : regions) {
+        if (region.rows == 0) continue;
+        const size_t rowBytes = static_cast<size_t>(region.width) * 4;
+        const auto* source = atlasBitmap_.data() + static_cast<size_t>(region.firstRow) * shadowPitch;
+        auto* destination = static_cast<uint8_t*>(mapped) + region.offset;
+        if (rowBytes == shadowPitch && region.rowPitch == shadowPitch) {
+            memcpy(destination, source, rowBytes * region.rows);
+        } else {
+            for (UINT y = 0; y < region.rows; ++y) {
+                memcpy(destination + static_cast<size_t>(y) * region.rowPitch,
+                       source + static_cast<size_t>(y) * shadowPitch, rowBytes);
+            }
+        }
+    }
+    const D3D12_RANGE written{0, static_cast<SIZE_T>(uploadSize)};
+    upload->Unmap(0, &written);
+
     if (atlasState_ != D3D12_RESOURCE_STATE_COPY_DEST) {
         auto barrier = MakeTransitionBarrier(atlasTexture_.Get(),
             atlasState_, D3D12_RESOURCE_STATE_COPY_DEST);
         cmdList->ResourceBarrier(1, &barrier);
         atlasState_ = D3D12_RESOURCE_STATE_COPY_DEST;
     }
-
-    UINT rowPitch = (atlasW_ * 4 + 255) & ~255u;  // RGBA = 4 bytes per pixel
-    void* mapped = nullptr;
-    HRESULT hr = uploadBuffer_->Map(0, nullptr, &mapped);
-    if (FAILED(hr) || !mapped) {
-        // Map failed — keep dirty flag so we retry next frame
-        return false;
-    }
-    // Only copy the dirty rows to the upload buffer
-    for (UINT y = 0; y < uploadHeight; y++) {
-        memcpy((uint8_t*)mapped + static_cast<UINT64>(y) * rowPitch,
-               atlasBitmap_.data() + ((size_t)uploadMinY + y) * atlasW_ * 4,
-               atlasW_ * 4);
-    }
-    uploadBuffer_->Unmap(0, nullptr);
 
     // Copy only the dirty region from upload buffer to texture
     D3D12_TEXTURE_COPY_LOCATION dst = {};
@@ -3026,29 +3202,23 @@ bool D3D12GlyphAtlas::FlushToGpu(ID3D12GraphicsCommandList* cmdList)
     dst.SubresourceIndex = 0;
 
     D3D12_TEXTURE_COPY_LOCATION src = {};
-    src.pResource = uploadBuffer_.Get();
+    src.pResource = upload.Get();
     src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    src.PlacedFootprint.Offset = 0;
     src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    src.PlacedFootprint.Footprint.Width = atlasW_;
-    src.PlacedFootprint.Footprint.Height = uploadHeight;
     src.PlacedFootprint.Footprint.Depth = 1;
-    src.PlacedFootprint.Footprint.RowPitch = rowPitch;
 
-    D3D12_BOX srcBox = {};
-    srcBox.left = 0;
-    srcBox.top = 0;
-    srcBox.right = atlasW_;
-    srcBox.bottom = uploadHeight;
-    srcBox.front = 0;
-    srcBox.back = 1;
+    for (const auto& region : regions) {
+        if (region.rows == 0) continue;
+        src.PlacedFootprint.Offset = region.offset;
+        src.PlacedFootprint.Footprint.Width = region.width;
+        src.PlacedFootprint.Footprint.Height = region.rows;
+        src.PlacedFootprint.Footprint.RowPitch = region.rowPitch;
+        const D3D12_BOX srcBox{0, 0, 0, region.width, region.rows, 1};
+        cmdList->CopyTextureRegion(&dst, 0, region.firstRow, 0, &src, &srcBox);
+    }
 
-    cmdList->CopyTextureRegion(&dst, 0, uploadMinY, 0, &src, &srcBox);
-
-    // The command list now owns a GPU read of this exact staging allocation.
-    // Never Map it again: park it for the caller's current-frame fence
-    // keepalive before any later FlushToGpu uploads newly-rasterized glyphs.
-    QueueUploadBufferKeepaliveAfterCopy();
+    // Keep one-shot storage alive through this frame's submission fence.
+    if (!useFrameUpload) QueueUploadBufferKeepaliveAfterCopy();
 
     // Transition back to shader resource
     {
@@ -3061,6 +3231,8 @@ bool D3D12GlyphAtlas::FlushToGpu(ID3D12GraphicsCommandList* cmdList)
     dirty_ = false;
     dirtyMinY_ = UINT16_MAX;
     dirtyMaxY_ = 0;
+    preservedWidth_ = 0;
+    preservedRows_ = 0;
     return true;
 }
 

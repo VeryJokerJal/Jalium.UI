@@ -1,5 +1,6 @@
 using Jalium.UI;
 using Jalium.UI.Controls;
+using Jalium.UI.Documents;
 
 namespace Jalium.UI.Tests;
 
@@ -41,6 +42,36 @@ public class DependencyPropertyPrecedenceTests
         Assert.Equal("ParentValue", child.GetValue(PrecedenceProbeElement.InheritedTokenProperty));
         Assert.Equal(BaseValueSource.Inherited, DependencyPropertyHelper.GetValueSource(child, PrecedenceProbeElement.InheritedTokenProperty).BaseValueSource);
         Assert.False(child.HasLocalValue(PrecedenceProbeElement.InheritedTokenProperty));
+    }
+
+    [Fact]
+    public void FirstInheritedAssignment_ReplacesTheDefaultForVisualAndContentChildren()
+    {
+        var property = DependencyProperty.RegisterAttached(
+            "FirstInheritedAssignment", typeof(string), typeof(PrecedenceProbeElement),
+            new PropertyMetadata("Default", null, null, inherits: true));
+        var parent = new StackPanel();
+        var child = new TextBlock();
+        var run = new Run("Text");
+        child.Inlines.Add(run);
+        parent.Children.Add(child);
+
+        Assert.Equal(0, property.InheritanceVersion);
+        Assert.Equal("Default", child.GetValue(property));
+        Assert.Equal("Default", run.GetValue(property));
+        Assert.Equal(BaseValueSource.Default, DependencyPropertyHelper.GetValueSource(child, property).BaseValueSource);
+
+        parent.SetValue(property, "Default");
+        Assert.Equal(BaseValueSource.Inherited, DependencyPropertyHelper.GetValueSource(child, property).BaseValueSource);
+
+        parent.SetValue(property, "Parent");
+        Assert.Equal("Parent", child.GetValue(property));
+        Assert.Equal("Parent", run.GetValue(property));
+
+        parent.ClearValue(property);
+        Assert.Equal("Default", child.GetValue(property));
+        Assert.Equal("Default", run.GetValue(property));
+        Assert.Equal(BaseValueSource.Default, DependencyPropertyHelper.GetValueSource(child, property).BaseValueSource);
     }
 
     [Fact]

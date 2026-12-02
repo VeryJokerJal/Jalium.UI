@@ -2,28 +2,28 @@ namespace Jalium.UI;
 
 public static partial class SystemParameters
 {
-    private static readonly MotionPreferenceCache s_clientAreaAnimation =
-        new(static () => GetSpiBool(SPI_GETCLIENTAREAANIMATION, true));
-    private static readonly MotionPreferenceCache s_uiEffects =
-        new(static () => GetSpiBool(SPI_GETUIEFFECTS, true));
+    private static readonly UIntParameterCache s_clientAreaAnimation =
+        new(static () => GetSpiUInt(SPI_GETCLIENTAREAANIMATION, 1));
+    private static readonly UIntParameterCache s_uiEffects =
+        new(static () => GetSpiUInt(SPI_GETUIEFFECTS, 1));
 
-    // Read on every hover/animation update. The settings message bridge
-    // invalidates before notifying controls, so accessibility changes stay live.
-    internal sealed class MotionPreferenceCache(Func<bool> read)
+    // Settings read during input and animation use the same invalidation path
+    // as the platform's settings notifications.
+    internal sealed class UIntParameterCache(Func<uint> read)
     {
         private readonly object _gate = new();
-        private int _value = -1;
+        private long _value = -1;
 
-        internal bool Value
+        internal uint Value
         {
             get
             {
-                int value = Volatile.Read(ref _value);
-                if (value >= 0) return value != 0;
+                long value = Volatile.Read(ref _value);
+                if (value >= 0) return (uint)value;
                 lock (_gate)
                 {
-                    if (_value < 0) Volatile.Write(ref _value, read() ? 1 : 0);
-                    return _value != 0;
+                    if (_value < 0) Volatile.Write(ref _value, read());
+                    return (uint)_value;
                 }
             }
         }

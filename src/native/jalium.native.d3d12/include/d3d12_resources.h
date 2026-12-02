@@ -248,9 +248,8 @@ public:
     /// maxLines). Cached: DirectWrite shaping/itemization/line-breaking is
     /// ~10-15µs and a data-heavy frame issues hundreds of identical calls
     /// (profiled: DrawText 344 calls / 5.46 ms). The shaped layout depends
-    /// only on (text, maxWidth, maxHeight, maxLines) for THIS format object —
-    /// the format (font/size/weight/style/alignment/wrap/trim/spacing) is the
-    /// natural cache partition, so a format mutation clears the whole cache.
+    /// on the text, format settings and layout dimensions. Short labels with
+    /// matching system font formats can share a layout on their drawing thread.
     /// AddText consumes the layout read-only, so sharing one instance across
     /// draws and frames is safe.
     /// `outKey` (optional) receives a globally-unique content hash of this
@@ -268,9 +267,8 @@ public:
     static uint64_t QueryLayoutCacheEvictions() noexcept;
 
 private:
-    /// Cache key intentionally excludes maxWidth / maxHeight: those dimensions
-    /// are re-applied to the cached layout via SetMaxWidth/SetMaxHeight on hit
-    /// (cheap — DirectWrite just invalidates internal layout calc), while the
+    /// Cache key intentionally excludes maxWidth / maxHeight: different
+    /// dimensions can be applied to the cached layout via SetMaxWidth/SetMaxHeight, while the
     /// expensive CreateTextLayout (text parsing + script analysis + font
     /// fallback + glyph shaping) runs only when the text content or the
     /// maxLines clamp actually changes. This is what turns animated TextBlock
@@ -321,10 +319,24 @@ private:
     // visible text set (hundreds of unique strings) so it reuses across
     // frames instead of thrashing. Layouts are small (DirectWrite internal
     // buffers, a few KB each).
-    struct LayoutCacheEntry { uint64_t key; ComPtr<IDWriteTextLayout> layout; };
-    std::list<LayoutCacheEntry> layoutLru_;
-    std::unordered_map<uint64_t, std::list<LayoutCacheEntry>::iterator> layoutMap_;
+    struct LayoutCacheEntry {
+        uint64_t key;
+        ComPtr<IDWriteTextLayout> layout;
+        float width;
+        float height;
+        bool hasDimensions;
+    };
+
+    struct LayoutCache {
+        std::list<LayoutCacheEntry> lru;
+        std::unordered_map<uint64_t, std::list<LayoutCacheEntry>::iterator> byKey;
+    };
+
+    LayoutCache layoutCache_;
+    uint64_t defaultLayoutStyleKey_ = 0;
     static constexpr size_t kLayoutCacheCap = 2048;
+    static constexpr size_t kSharedLayoutCacheCap = 4096;
+    static constexpr uint32_t kSharedLayoutTextLimit = 256;
 };
 
 } // namespace jalium

@@ -1,4 +1,4 @@
-using System.Runtime.InteropServices;
+using System.Diagnostics;
 using Jalium.UI.Controls.Primitives;
 using Jalium.UI.Input;
 using Jalium.UI.Media;
@@ -84,7 +84,6 @@ public partial class ScrollViewer : ContentControl
     /// Special value indicating "scroll one page per wheel notch".
     /// </summary>
     private const uint WHEEL_PAGESCROLL = 0xFFFFFFFF;
-    private const uint SPI_GETWHEELSCROLLLINES = 0x0068;
 
     #endregion
 
@@ -740,7 +739,7 @@ public partial class ScrollViewer : ContentControl
     private bool _smoothHorizontalEndAnchorPending;
     private bool _areAutoHideScrollBarsRevealed;
     private bool _hasInitializedOverlayAutoHide;
-    private long _lastSmoothTickTime;
+    private long _lastSmoothTickTimestamp;
     private const double DefaultScrollInertiaDurationMs = 300.0;
     private const double DefaultScrollBarAutoHideDelayMs = 3000.0;
     private const double OverlayScrollBarAutoHideDelayMs = 2000.0;
@@ -749,7 +748,6 @@ public partial class ScrollViewer : ContentControl
     private const double SmoothScrollSnapThreshold = 0.5;
     private const double SmoothScrollMinSpeedPixelsPerSecond = 60.0;
     private const double SmoothScrollMaxDeltaTimeSeconds = 0.1;
-    private static int SmoothScrollIntervalMs => CompositionTarget.FrameIntervalMs;
     // Match WPF's dependency-property metadata default exactly. Applications that
     // prefer a shorter touch fling can opt into a larger value explicitly.
     private const double DefaultPanningDeceleration = 0.001;
@@ -763,12 +761,8 @@ public partial class ScrollViewer : ContentControl
     private double _deferredVerticalOffset;
     private double _deferredHorizontalOffset;
 
-    // Live thumb-drag coalescing. A thumb drag raises ScrollBar.Scroll(ThumbTrack) once per
-    // physical mouse-move (a 125–1000 Hz hardware rate, not the frame rate). Applying the
-    // offset on every event would trigger a full virtualized realize per move (flushed
-    // synchronously by the next move's hit-test), so the most recent thumb-mapped offset is
-    // stashed here and applied at most once per rendered frame — the same frame pacing the
-    // wheel's smooth-scroll timer uses, which is why wheel scrolling is already smooth.
+    // A live drag keeps its latest requested offset for the next frame's layout.
+    private WeakReference<ScrollViewer>? _scrollDragCommitTarget;
     private DispatcherTimer? _dragScrollCoalesceTimer;
     private bool _hasPendingDragVerticalScroll;
     private bool _hasPendingDragHorizontalScroll;
@@ -819,7 +813,7 @@ public partial class ScrollViewer : ContentControl
     private double _overscrollY;
     private const double MaxOverscrollDips = 120.0;
     private Threading.DispatcherTimer? _bounceTimer;
-    private long _bounceStartTicks;
+    private long _bounceStartTimestamp;
     private double _bounceFromX, _bounceFromY;
     private const double BounceDurationMs = 320.0;
     private bool _pointerPanningAxisResolved;
@@ -1048,7 +1042,7 @@ public partial class ScrollViewer : ContentControl
         _isApplyingSmoothScrollStep = false;
         _smoothVerticalEndAnchorPending = false;
         _smoothHorizontalEndAnchorPending = false;
-        _lastSmoothTickTime = 0;
+        _lastSmoothTickTimestamp = 0;
         _smoothTargetX = _horizontalOffset;
         _smoothTargetY = _verticalOffset;
 
@@ -1070,7 +1064,7 @@ public partial class ScrollViewer : ContentControl
 
         ResetPointerPanningState();
 
-        _bounceStartTicks = 0;
+        _bounceStartTimestamp = 0;
         _bounceFromX = 0;
         _bounceFromY = 0;
         _overscrollX = 0;
@@ -1489,13 +1483,13 @@ public partial class ScrollViewer : ContentControl
         }
         _bounceFromX = _overscrollX;
         _bounceFromY = _overscrollY;
-        _bounceStartTicks = Environment.TickCount64;
+        _bounceStartTimestamp = Stopwatch.GetTimestamp();
         Jalium.UI.Diagnostics.ScrollDiagnostics.RecordOverscroll(
             Name, "bounce-start", _overscrollX, _overscrollY);
         if (_bounceTimer == null)
         {
             _bounceTimer = new Threading.DispatcherTimer(
-                TimeSpan.FromMilliseconds(16),
+                TimeSpan.Zero,
                 DispatcherPriority.Render,
                 OnBounceTick,
                 Dispatcher);
@@ -1510,7 +1504,7 @@ public partial class ScrollViewer : ContentControl
             StartBounceAnimation();
             return;
         }
-        double elapsed = Environment.TickCount64 - _bounceStartTicks;
+        double elapsed = Stopwatch.GetElapsedTime(_bounceStartTimestamp).TotalMilliseconds;
         double t = Math.Clamp(elapsed / BounceDurationMs, 0, 1);
         // A damped spring for trackpads; preserve the touch-panning curve.
         double remaining = _macOSWheelOwnsOverscroll
@@ -1904,11 +1898,8 @@ public partial class ScrollViewer : ContentControl
 
         if (_pointerPanningCoalesceTimer == null)
         {
-            _pointerPanningCoalesceTimer = new DispatcherTimer
-            {
-                Interval = TimeSpan.FromMilliseconds(SmoothScrollIntervalMs)
-            };
-            _pointerPanningCoalesceTimer.Tick += OnPointerPanningCoalesceTick;
+            _pointerPanningCoalesceTimer = new DispatcherTimer(
+                TimeSpan.Zero, DispatcherPriority.Render, OnPointerPanningCoalesceTick, Dispatcher);
         }
 
         if (!_pointerPanningCoalesceTimer.IsEnabled)
@@ -2331,8 +2322,7 @@ public partial class ScrollViewer : ContentControl
                 scrollBar.IsThumbSlim = false;
             }
 
-            scrollBar.StartAutoHideVisualTransition(0.0);
-            scrollBar.StartAutoHideVisibilityTransition(0.0);
+            scrollBar.StartAutoHideTransition(0.0, 0.0);
             return;
         }
 
@@ -2348,8 +2338,7 @@ public partial class ScrollViewer : ContentControl
                 scrollBar.IsThumbSlim = false;
             }
 
-            scrollBar.StartAutoHideVisualTransition(0.0);
-            scrollBar.StartAutoHideVisibilityTransition(1.0);
+            scrollBar.StartAutoHideTransition(0.0, 1.0);
             return;
         }
 
@@ -2371,16 +2360,12 @@ public partial class ScrollViewer : ContentControl
             scrollBar.IsThumbSlim = shouldUseSlimThumb;
         }
 
-        // Always request a visual transition to the target progress.
-        // StartAutoHideVisualTransition is idempotent — it early-exits when already at target.
-        scrollBar.StartAutoHideVisualTransition(targetProgress);
-
         // Shape and visibility are independent on desktop:
         // outside = hidden, content = visible/slim, scrollbar = visible/expanded.
         // Overlay indicators retain their existing scroll-driven visibility model.
         var targetVisibility = scrollBar.IsOverlayStyle || IsMouseOver ||
             (scrollBar.UseMacOSScrollBarBehavior && scrollBar.IsKeyboardFocusWithin) ? 1.0 : 0.0;
-        scrollBar.StartAutoHideVisibilityTransition(targetVisibility);
+        scrollBar.StartAutoHideTransition(targetProgress, targetVisibility);
     }
 
     private static bool SupportsAutoHide(ScrollBarVisibility visibilityMode)
@@ -2588,7 +2573,7 @@ public partial class ScrollViewer : ContentControl
             if (oldOffset != _horizontalOffset)
             {
                 RevealOverlayIndicatorForScrollMovement();
-                InvalidateScrollArrange();
+                InvalidateProviderScrollArrange();
                 RaiseScrollChanged();
                 UpdateScrollBarMetrics();
             }
@@ -2604,7 +2589,7 @@ public partial class ScrollViewer : ContentControl
             RevealOverlayIndicatorForScrollMovement();
             if (!TryTranslatePhysicalContent())
             {
-                InvalidateScrollArrange();
+                InvalidateScrollArrange(fromScrolling: GetType() == typeof(ScrollViewer));
             }
             RaiseScrollChanged();
             UpdateScrollBarMetrics();
@@ -2627,9 +2612,10 @@ public partial class ScrollViewer : ContentControl
         {
             ClearEndAnchor(isVertical: true);
         }
-        TraceVerticalState(
-            "set-vertical-request",
-            $"raw={rawOffset:R} validated={offset:R} applyingEndAnchor={_isApplyingEndAnchor} applyingSmooth={_isApplyingSmoothScrollStep}");
+        if (Jalium.UI.Diagnostics.ScrollDiagnostics.Enabled)
+            TraceVerticalState(
+                "set-vertical-request",
+                $"raw={rawOffset:R} validated={offset:R} applyingEndAnchor={_isApplyingEndAnchor} applyingSmooth={_isApplyingSmoothScrollStep}");
 
         if (!_isApplyingSmoothScrollStep)
         {
@@ -2642,14 +2628,15 @@ public partial class ScrollViewer : ContentControl
             _scrollInfo.SetVerticalOffset(offset);
             _verticalOffset = _scrollInfo.VerticalOffset;
             UpdateRequestedOffsetsFromContent();
-            TraceVerticalState(
-                "set-vertical-provider-commit",
-                $"raw={rawOffset:R} sent={offset:R} old={oldOffset:R}");
+            if (Jalium.UI.Diagnostics.ScrollDiagnostics.Enabled)
+                TraceVerticalState(
+                    "set-vertical-provider-commit",
+                    $"raw={rawOffset:R} sent={offset:R} old={oldOffset:R}");
 
             if (oldOffset != _verticalOffset)
             {
                 RevealOverlayIndicatorForScrollMovement();
-                InvalidateScrollArrange();
+                InvalidateProviderScrollArrange();
                 RaiseScrollChanged();
                 UpdateScrollBarMetrics();
             }
@@ -2659,20 +2646,56 @@ public partial class ScrollViewer : ContentControl
         var oldOff = _verticalOffset;
         _verticalOffset = Math.Clamp(offset, 0, ScrollableHeight);
         UpdateRequestedOffsetsFromContent();
-        TraceVerticalState(
-            "set-vertical-physical-commit",
-            $"raw={rawOffset:R} sent={offset:R} old={oldOff:R}");
+        if (Jalium.UI.Diagnostics.ScrollDiagnostics.Enabled)
+            TraceVerticalState(
+                "set-vertical-physical-commit",
+                $"raw={rawOffset:R} sent={offset:R} old={oldOff:R}");
 
         if (oldOff != _verticalOffset)
         {
             RevealOverlayIndicatorForScrollMovement();
             if (!TryTranslatePhysicalContent())
             {
-                InvalidateScrollArrange();
+                InvalidateScrollArrange(fromScrolling: GetType() == typeof(ScrollViewer));
             }
             RaiseScrollChanged();
             UpdateScrollBarMetrics();
         }
+    }
+
+    private void InvalidateProviderScrollArrange()
+    {
+        if (GetType() != typeof(ScrollViewer) ||
+            _overscrollX != 0 || _overscrollY != 0 || _horizontalEndAnchorActive || _verticalEndAnchorActive ||
+            !ReferenceEquals(_scrollInfo, ScrollSemanticContent))
+        {
+            InvalidateScrollArrange();
+            return;
+        }
+
+        var panel = _scrollInfo switch
+        {
+            VirtualizingStackPanel stack => stack,
+            VirtualizingWrapPanel wrap => wrap,
+            ItemsPresenter presenter when presenter.GetType() == typeof(ItemsPresenter) =>
+                presenter.ItemsPanel,
+            _ => null,
+        };
+
+        if (panel is VirtualizingStackPanel stackPanel && stackPanel.GetType() == typeof(VirtualizingStackPanel) &&
+            ReferenceEquals(stackPanel.ScrollOwner, this))
+        {
+            // The provider already translated its rows or queued the next
+            // viewport. Batch the viewer's matching arrange with that pass.
+            if (!IsArrangeValid || !stackPanel.IsArrangeValid || !stackPanel.IsMeasureValid)
+            {
+                InvalidateScrollArrange(fromScrolling: true);
+            }
+            return;
+        }
+
+        InvalidateScrollArrange(fromScrolling: panel is VirtualizingWrapPanel wrapPanel &&
+            ReferenceEquals(wrapPanel.ScrollOwner, this));
     }
 
     /// <summary>
@@ -2723,7 +2746,14 @@ public partial class ScrollViewer : ContentControl
             return false;
         }
 
-        content.Arrange(targetRect);
+        // The fixed clip already covers both the old and new visible content.
+        // Register it once rather than damaging the whole translated extent.
+        bool viewportDamaged = previousRect != targetRect &&
+            ClipToBounds && ClipToBoundsEdges == ClipEdges.All &&
+            content.VisualParent is UIElement { IsArrangeValid: true } viewportHost &&
+            !Styling.CssPositionedLayout.HasPositionedElementsInSubtree(content) &&
+            viewportHost.TryInvalidateArrangedChildrenClip();
+        content.Arrange(targetRect, viewportDamaged);
         return content.IsMeasureValid && content.IsArrangeValid;
     }
 
@@ -2734,7 +2764,11 @@ public partial class ScrollViewer : ContentControl
         var beforeX = _horizontalOffset;
         var beforeY = _verticalOffset;
         scroll();
+        RecordRelativeScrollDirection(beforeX, beforeY);
+    }
 
+    private void RecordRelativeScrollDirection(double beforeX, double beforeY)
+    {
         var direction = _lastRelativeScrollDirection;
         if (_horizontalOffset != beforeX)
         {
@@ -2875,7 +2909,7 @@ public partial class ScrollViewer : ContentControl
     /// Synchronizes the ScrollViewer's offset/extent/viewport from the IScrollInfo provider
     /// after a scroll operation, and raises the ScrollChanged event if needed.
     /// </summary>
-    private void SyncFromScrollInfo()
+    private void SyncFromScrollInfo(bool skipUnchangedMetrics = false)
     {
         if (_scrollInfo == null)
             return;
@@ -2888,6 +2922,22 @@ public partial class ScrollViewer : ContentControl
         _horizontalOffset = _scrollInfo.HorizontalOffset;
         _verticalOffset = _scrollInfo.VerticalOffset;
         SyncExtentFromScrollInfo();
+
+        // A wheel event reads the live provider before applying its delta. Any
+        // movement publishes its own metrics when it commits, so this read can
+        // skip publication when all offsets and scroll ranges are current.
+        if (skipUnchangedMetrics && !_isDeferredScrolling && _overscrollX == 0 && _overscrollY == 0 &&
+            !_verticalEndAnchorActive && !_horizontalEndAnchorActive &&
+            oldHorizontalOffset == _horizontalOffset && oldVerticalOffset == _verticalOffset &&
+            oldExtentWidth == _extentWidth && oldExtentHeight == _extentHeight &&
+            _horizontalOffset == _lastNotifiedHorizontalOffset && _verticalOffset == _lastNotifiedVerticalOffset &&
+            _extentWidth == _lastNotifiedExtentWidth && _extentHeight == _lastNotifiedExtentHeight &&
+            _viewportWidth == _lastNotifiedViewportWidth && _viewportHeight == _lastNotifiedViewportHeight &&
+            _requestedHorizontalOffset == _horizontalOffset && _requestedVerticalOffset == _verticalOffset)
+        {
+            return;
+        }
+
         MaintainEndAnchors(allowCompletion: false);
         if (!_isDeferredScrolling)
         {
@@ -2904,11 +2954,10 @@ public partial class ScrollViewer : ContentControl
             RevealOverlayIndicatorForScrollMovement();
         }
 
-        if (scrollOffsetChanged ||
-            oldExtentWidth != _extentWidth || oldExtentHeight != _extentHeight)
-        {
+        if (oldExtentWidth != _extentWidth || oldExtentHeight != _extentHeight)
             InvalidateScrollArrange();
-        }
+        else if (scrollOffsetChanged)
+            InvalidateProviderScrollArrange();
 
         RaiseScrollChanged();
         UpdateScrollBarMetrics();
@@ -3772,15 +3821,16 @@ public partial class ScrollViewer : ContentControl
         }
 
         bool useSmoothWheelInertia = IsScrollInertiaEnabled && GetEffectiveScrollInertiaDurationMs() > 0;
-        TraceVerticalState(
-            "wheel-enter",
-            $"delta={e.Delta} useSmooth={useSmoothWheelInertia} " +
-            $"source={e.Source?.GetType().FullName ?? "null"}");
+        if (Jalium.UI.Diagnostics.ScrollDiagnostics.Enabled)
+            TraceVerticalState(
+                "wheel-enter",
+                $"delta={e.Delta} useSmooth={useSmoothWheelInertia} " +
+                $"source={e.Source?.GetType().FullName ?? "null"}");
 
         // Delegate to IScrollInfo if available
         if (_scrollInfo != null)
         {
-            SyncFromScrollInfo();
+            SyncFromScrollInfo(skipUnchangedMetrics: _isSmoothScrolling);
 
             // Match the non-IScrollInfo nested-scroll behavior below: when this
             // viewport is already at the requested boundary, leave the routed
@@ -3804,17 +3854,19 @@ public partial class ScrollViewer : ContentControl
                     MaintainEndAnchors(allowCompletion: false);
                     e.Handled = true;
                 }
-                TraceVerticalState(
-                    "wheel-provider-boundary",
-                    $"delta={e.Delta} action={(e.Handled ? "retain" : "bubble")}");
+                if (Jalium.UI.Diagnostics.ScrollDiagnostics.Enabled)
+                    TraceVerticalState(
+                        "wheel-provider-boundary",
+                        $"delta={e.Delta} action={(e.Handled ? "retain" : "bubble")}");
                 return;
             }
 
             if ((scrollingTowardStart && atTop) || e.Delta == 0)
             {
-                TraceVerticalState(
-                    "wheel-provider-boundary",
-                    $"delta={e.Delta} action=bubble");
+                if (Jalium.UI.Diagnostics.ScrollDiagnostics.Enabled)
+                    TraceVerticalState(
+                        "wheel-provider-boundary",
+                        $"delta={e.Delta} action=bubble");
                 return;
             }
 
@@ -3829,9 +3881,10 @@ public partial class ScrollViewer : ContentControl
                                                   ScrollableHeight > 0 &&
                                                   nextTarget >= ScrollableHeight - 0.01;
                 _smoothTargetY = Math.Clamp(nextTarget, 0, ScrollableHeight);
-                TraceVerticalState(
-                    "wheel-smooth-target",
-                    $"delta={e.Delta} computedDelta={delta:R} rawTarget={nextTarget:R}");
+                if (Jalium.UI.Diagnostics.ScrollDiagnostics.Enabled)
+                    TraceVerticalState(
+                        "wheel-smooth-target",
+                        $"delta={e.Delta} computedDelta={delta:R} rawTarget={nextTarget:R}");
                 StartSmoothScroll();
             }
             else
@@ -3848,9 +3901,10 @@ public partial class ScrollViewer : ContentControl
                     if (scrollingTowardEnd && IsAtScrollEnd(isVertical: true))
                         ApplyEndAnchorOffset(isVertical: true);
                 });
-                TraceVerticalState(
-                    "wheel-provider-immediate",
-                    $"delta={e.Delta}");
+                if (Jalium.UI.Diagnostics.ScrollDiagnostics.Enabled)
+                    TraceVerticalState(
+                        "wheel-provider-immediate",
+                        $"delta={e.Delta}");
             }
 
             e.Handled = true;
@@ -3867,9 +3921,10 @@ public partial class ScrollViewer : ContentControl
             if ((scrollingTowardStart && atTop) || (scrollingTowardEnd && atBottom))
             {
                 // At boundary: don't handle, let parent ScrollViewer process it
-                TraceVerticalState(
-                    "wheel-physical-boundary",
-                    $"delta={e.Delta} action=bubble");
+                if (Jalium.UI.Diagnostics.ScrollDiagnostics.Enabled)
+                    TraceVerticalState(
+                        "wheel-physical-boundary",
+                        $"delta={e.Delta} action=bubble");
             }
             else
             {
@@ -3884,18 +3939,20 @@ public partial class ScrollViewer : ContentControl
                                                       ScrollableHeight > 0 &&
                                                       nextTarget >= ScrollableHeight - 0.01;
                     _smoothTargetY = Math.Clamp(nextTarget, 0, ScrollableHeight);
-                    TraceVerticalState(
-                        "wheel-smooth-target",
-                        $"delta={e.Delta} computedDelta={delta:R} rawTarget={nextTarget:R}");
+                    if (Jalium.UI.Diagnostics.ScrollDiagnostics.Enabled)
+                        TraceVerticalState(
+                            "wheel-smooth-target",
+                            $"delta={e.Delta} computedDelta={delta:R} rawTarget={nextTarget:R}");
                     StartSmoothScroll();
                 }
                 else
                 {
                     CancelSmoothScroll();
                     RunRelativeScroll(() => ScrollToVerticalOffset(_verticalOffset + delta));
-                    TraceVerticalState(
-                        "wheel-physical-immediate",
-                        $"delta={e.Delta} computedDelta={delta:R}");
+                    if (Jalium.UI.Diagnostics.ScrollDiagnostics.Enabled)
+                        TraceVerticalState(
+                            "wheel-physical-immediate",
+                            $"delta={e.Delta} computedDelta={delta:R}");
                 }
 
                 e.Handled = true;
@@ -3982,14 +4039,15 @@ public partial class ScrollViewer : ContentControl
 
         if (_smoothScrollTimer == null)
         {
-            _smoothScrollTimer = new DispatcherTimer();
-            _smoothScrollTimer.Interval = TimeSpan.FromMilliseconds(SmoothScrollIntervalMs);
-            _smoothScrollTimer.Tick += OnSmoothScrollTick;
+            // The compositor sets the cadence. A separate minimum interval
+            // would skip display callbacks that arrive close together.
+            _smoothScrollTimer = new DispatcherTimer(
+                TimeSpan.Zero, DispatcherPriority.Render, OnSmoothScrollTick, Dispatcher);
         }
 
         if (!_smoothScrollTimer.IsEnabled)
         {
-            _lastSmoothTickTime = Environment.TickCount64;
+            _lastSmoothTickTimestamp = Stopwatch.GetTimestamp();
             _smoothScrollTimer.Start();
         }
     }
@@ -4011,24 +4069,24 @@ public partial class ScrollViewer : ContentControl
         if (!_isSmoothScrolling)
             return;
 
-        long now = Environment.TickCount64;
-        long elapsedMs = now - _lastSmoothTickTime;
-        if (elapsedMs <= 0)
-        {
-            elapsedMs = Math.Max(1, SmoothScrollIntervalMs);
-        }
-        _lastSmoothTickTime = now;
+        long now = Stopwatch.GetTimestamp();
+        if (now <= _lastSmoothTickTimestamp)
+            return;
+
+        double elapsedMs = Stopwatch.GetElapsedTime(_lastSmoothTickTimestamp, now).TotalMilliseconds;
+        _lastSmoothTickTimestamp = now;
         AdvanceSmoothScrollByMilliseconds(elapsedMs);
     }
 
-    private void AdvanceSmoothScrollByMilliseconds(long elapsedMs)
+    private void AdvanceSmoothScrollByMilliseconds(double elapsedMs)
     {
         if (!_isSmoothScrolling)
             return;
 
-        TraceVerticalState(
-            "smooth-tick-enter",
-            $"elapsedMs={elapsedMs}");
+        if (Jalium.UI.Diagnostics.ScrollDiagnostics.Enabled)
+            TraceVerticalState(
+                "smooth-tick-enter",
+                $"elapsedMs={elapsedMs:F3}");
 
         _smoothTargetY = _smoothVerticalEndAnchorPending
             ? ScrollableHeight
@@ -4037,7 +4095,7 @@ public partial class ScrollViewer : ContentControl
             ? ScrollableWidth
             : Math.Clamp(_smoothTargetX, 0, ScrollableWidth);
         if (elapsedMs <= 0)
-            elapsedMs = Math.Max(1, SmoothScrollIntervalMs);
+            elapsedMs = CompositionTarget.FrameIntervalMs;
 
         double dtSeconds = Math.Min(elapsedMs / 1000.0, SmoothScrollMaxDeltaTimeSeconds);
         double alpha = ComputeSmoothAlpha(dtSeconds);
@@ -4061,11 +4119,19 @@ public partial class ScrollViewer : ContentControl
         _isApplyingSmoothScrollStep = true;
         try
         {
-            RunRelativeScroll(() =>
+            if (TryGetSmoothAxisOffset(_smoothTargetY, _verticalOffset, ScrollableHeight,
+                alpha, minStep, dpiScale, out var nextY))
             {
-                moved |= StepSmoothAxis(_smoothTargetY, _verticalOffset, ScrollToVerticalOffset, alpha, minStep);
-                moved |= StepSmoothAxis(_smoothTargetX, _horizontalOffset, ScrollToHorizontalOffset, alpha, minStep);
-            });
+                ScrollToVerticalOffset(nextY);
+                moved = true;
+            }
+            if (TryGetSmoothAxisOffset(_smoothTargetX, _horizontalOffset, ScrollableWidth,
+                alpha, minStep, dpiScale, out var nextX))
+            {
+                ScrollToHorizontalOffset(nextX);
+                moved = true;
+            }
+            RecordRelativeScrollDirection(offsetXBefore, offsetYBefore);
         }
         finally
         {
@@ -4087,23 +4153,22 @@ public partial class ScrollViewer : ContentControl
             endTargetExpanded = true;
         }
 
-        TraceVerticalState(
-            "smooth-tick-commit",
-            $"elapsedMs={elapsedMs} moved={moved} endTargetExpanded={endTargetExpanded}");
+        if (Jalium.UI.Diagnostics.ScrollDiagnostics.Enabled)
+            TraceVerticalState(
+                "smooth-tick-commit",
+                $"elapsedMs={elapsedMs:F3} moved={moved} endTargetExpanded={endTargetExpanded}");
 
-        // The committed offsets are quantized to whole device pixels, so a
-        // sub-pixel closing step can round back onto the pixel the offset is
-        // already on. StepSmoothAxis still reports intent to move in that case;
-        // judging progress by the committed offsets is what guarantees the timer
-        // stops instead of spinning on a target it can never get closer to.
+        // A provider can coerce a proposed step. Check the committed offsets
+        // so a rejected step cannot keep the animation running.
         if (!endTargetExpanded &&
             (!moved || (_horizontalOffset == offsetXBefore && _verticalOffset == offsetYBefore)))
         {
             var anchorVerticalEnd = _smoothVerticalEndAnchorPending && IsAtScrollEnd(isVertical: true);
             var anchorHorizontalEnd = _smoothHorizontalEndAnchorPending && IsAtScrollEnd(isVertical: false);
-            TraceVerticalState(
-                "smooth-complete",
-                $"anchorVertical={anchorVerticalEnd} anchorHorizontal={anchorHorizontalEnd}");
+            if (Jalium.UI.Diagnostics.ScrollDiagnostics.Enabled)
+                TraceVerticalState(
+                    "smooth-complete",
+                    $"anchorVertical={anchorVerticalEnd} anchorHorizontal={anchorHorizontalEnd}");
             StopSmoothScroll();
             if (anchorVerticalEnd)
                 ApplyEndAnchorOffset(isVertical: true);
@@ -4252,18 +4317,8 @@ public partial class ScrollViewer : ContentControl
         _isDeferredScrolling = false;
         _deferredScrollIsVertical = false;
 
-        // Live thumb drag (default path): coalesce the content-offset apply to one update per
-        // rendered frame, mirroring the wheel's smooth-scroll frame pacing.
-        //
-        // A thumb drag raises ThumbTrack once per physical mouse-move (a 125–1000 Hz hardware
-        // rate, not the frame rate). Applying the offset on every event schedules a layout /
-        // virtualization pass that the *next* move's hit-test flushes synchronously
-        // (WindowInputDispatcher.HandleMouseMove → Window.HitTestElement →
-        // EnsureLayoutValidForInput → UpdateLayout), so a virtualized list realizes a full
-        // viewport of containers many times per frame → visible jank. The wheel stays smooth
-        // precisely because its DispatcherTimer is frame-paced (one realize per frame).
-        // Coalescing the drag onto the same per-frame cadence removes the multiplication while
-        // the thumb itself keeps following the cursor on every move.
+        // Coalesce pointer updates into the next layout so a virtualized list
+        // realizes rows once per frame while the thumb follows each pointer move.
         if (e.ScrollEventType == ScrollEventType.ThumbTrack)
         {
             // Maximum is intentionally frozen while the thumb owns capture. Reaching that
@@ -4298,8 +4353,7 @@ public partial class ScrollViewer : ContentControl
                 finalValue = Math.Clamp(_pendingDragHorizontalOffset, 0, Math.Max(0, maxValue));
         }
 
-        // Stop any in-flight drag coalescing first so discrete clicks stay instant and a stale
-        // timer tick cannot overwrite the just-committed final position.
+        // Clear the pending drag before committing a discrete click or the final thumb position.
         var scrollToRangeEnd = e.ScrollEventType == ScrollEventType.EndScroll &&
                                (IsScrollBarRangeEnd(e.NewValue, interactionMaximum) ||
                                 IsScrollBarRangeEnd(finalValue, interactionMaximum) ||
@@ -4431,9 +4485,10 @@ public partial class ScrollViewer : ContentControl
             : liveEnd;
         if (isVertical)
         {
-            TraceVerticalState(
-                "anchor-apply-request",
-                $"liveEnd={liveEnd:R} previousEnd={previousEnd:R} finiteEnd={finiteEnd:R}");
+            if (Jalium.UI.Diagnostics.ScrollDiagnostics.Enabled)
+                TraceVerticalState(
+                    "anchor-apply-request",
+                    $"liveEnd={liveEnd:R} previousEnd={previousEnd:R} finiteEnd={finiteEnd:R}");
         }
         if (isVertical)
             _verticalEndAnchorMaximum = finiteEnd;
@@ -4499,9 +4554,10 @@ public partial class ScrollViewer : ContentControl
         {
             if (isVertical)
             {
-                TraceVerticalState(
-                    "anchor-ignore-shrink",
-                    $"liveEnd={finiteEnd:R} previousEnd={previousMaximum:R} allowCompletion={allowCompletion} interaction={interactionActive}");
+                if (Jalium.UI.Diagnostics.ScrollDiagnostics.Enabled)
+                    TraceVerticalState(
+                        "anchor-ignore-shrink",
+                        $"liveEnd={finiteEnd:R} previousEnd={previousMaximum:R} allowCompletion={allowCompletion} interaction={interactionActive}");
             }
             return;
         }
@@ -4517,9 +4573,10 @@ public partial class ScrollViewer : ContentControl
         {
             if (isVertical)
             {
-                TraceVerticalState(
-                    "anchor-maintain-request",
-                    $"finiteEnd={finiteEnd:R} previousEnd={previousMaximum:R} current={currentOffset:R} rangeChanged={rangeChanged} allowCompletion={allowCompletion}");
+                if (Jalium.UI.Diagnostics.ScrollDiagnostics.Enabled)
+                    TraceVerticalState(
+                        "anchor-maintain-request",
+                        $"finiteEnd={finiteEnd:R} previousEnd={previousMaximum:R} current={currentOffset:R} rangeChanged={rangeChanged} allowCompletion={allowCompletion}");
             }
             _isApplyingEndAnchor = true;
             try
@@ -4572,14 +4629,6 @@ public partial class ScrollViewer : ContentControl
             ScrollToHorizontalOffset(value);
     }
 
-    // ── Live thumb-drag coalescing ─────────────────────────────────────
-    // Stash the most recent thumb-mapped offset and apply it at most once per rendered frame.
-    // The timer interval is the frame interval, which folds the timer onto
-    // CompositionTarget.Rendering (see DispatcherTimer.ShouldUseCompositionTarget) — the exact
-    // mechanism StartSmoothScroll uses for the wheel, so drag and wheel share the same
-    // one-realize-per-frame guarantee. The thumb visual still tracks the cursor on every move
-    // (ScrollBar.Value is set per DragDelta); only the expensive content realize is throttled.
-
     private void ScheduleCoalescedDragScroll(bool isVertical, double value, bool anchorsEnd = false)
     {
         if (isVertical)
@@ -4595,17 +4644,27 @@ public partial class ScrollViewer : ContentControl
             _pendingDragHorizontalEndAnchor = anchorsEnd;
         }
 
+        if (GetWindowHostOrNull() is Window window && window.Handle != nint.Zero)
+        {
+            _dragScrollCoalesceTimer?.Stop();
+            window.QueueScrollDragCommit(_scrollDragCommitTarget ??= new(this));
+            return;
+        }
+
         if (_dragScrollCoalesceTimer == null)
         {
-            _dragScrollCoalesceTimer = new DispatcherTimer
-            {
-                Interval = TimeSpan.FromMilliseconds(SmoothScrollIntervalMs)
-            };
-            _dragScrollCoalesceTimer.Tick += OnDragScrollCoalesceTick;
+            _dragScrollCoalesceTimer = new DispatcherTimer(
+                TimeSpan.Zero, DispatcherPriority.Render, OnDragScrollCoalesceTick, Dispatcher);
         }
 
         if (!_dragScrollCoalesceTimer.IsEnabled)
             _dragScrollCoalesceTimer.Start();
+    }
+
+    internal void CommitScrollDragBeforeRender(Window window)
+    {
+        if (ReferenceEquals(GetWindowHostOrNull(), window))
+            FlushPendingDragScroll();
     }
 
     private void OnDragScrollCoalesceTick(object? sender, EventArgs e)
@@ -4756,9 +4815,10 @@ public partial class ScrollViewer : ContentControl
         {
             UpdateRequestedOffsetsFromContent();
         }
-        TraceVerticalState(
-            "invalidate-scroll-info-sync",
-            $"oldOffset={oldVertical:R} oldExtent={oldExtentHeight:R}");
+        if (Jalium.UI.Diagnostics.ScrollDiagnostics.Enabled)
+            TraceVerticalState(
+                "invalidate-scroll-info-sync",
+                $"oldOffset={oldVertical:R} oldExtent={oldExtentHeight:R}");
 
         if (oldHorizontal != _horizontalOffset || oldVertical != _verticalOffset ||
             oldExtentWidth != _extentWidth || oldExtentHeight != _extentHeight)
@@ -4828,10 +4888,16 @@ public partial class ScrollViewer : ContentControl
             return;
         }
 
-        scrollBar.Minimum = 0;
-        scrollBar.SetCurrentValue(RangeBase.MaximumProperty, safeMaxOffset);
-        scrollBar.SetCurrentValue(ScrollBar.ViewportSizeProperty, safeViewportSize);
-        scrollBar.SetCurrentValue(RangeBase.LargeChangeProperty, Math.Max(1.0, safeViewportSize));
+        if (scrollBar.Minimum != 0)
+            scrollBar.Minimum = 0;
+        if (scrollBar.Maximum != safeMaxOffset)
+            scrollBar.SetCurrentValue(RangeBase.MaximumProperty, safeMaxOffset);
+        if (scrollBar.ViewportSize != safeViewportSize)
+            scrollBar.SetCurrentValue(ScrollBar.ViewportSizeProperty, safeViewportSize);
+
+        var largeChange = Math.Max(1.0, safeViewportSize);
+        if (scrollBar.LargeChange != largeChange)
+            scrollBar.SetCurrentValue(RangeBase.LargeChangeProperty, largeChange);
 
         var visibility = visibilityMode switch
         {
@@ -4948,27 +5014,23 @@ public partial class ScrollViewer : ContentControl
         return Math.Clamp(alpha, 0.0, 1.0);
     }
 
-    private static bool StepSmoothAxis(double target, double current, Action<double> setter, double alpha, double minStep)
+    private static bool TryGetSmoothAxisOffset(double target, double current, double maximum,
+        double alpha, double minStep, double dpiScale, out double nextOffset)
     {
         var remaining = target - current;
+        nextOffset = target;
 
         if (Math.Abs(remaining) <= 0.01)
             return false;
 
-        if (Math.Abs(remaining) <= SmoothScrollSnapThreshold)
+        if (Math.Abs(remaining) > SmoothScrollSnapThreshold)
         {
-            setter(target);
-            return true;
+            double distance = Math.Min(Math.Max(minStep, Math.Abs(remaining * alpha)), Math.Abs(remaining));
+            nextOffset = current + Math.CopySign(distance, remaining);
         }
 
-        var step = remaining * alpha;
-        if (Math.Abs(step) < minStep)
-            step = Math.Sign(remaining) * minStep;
-        if (Math.Abs(step) > Math.Abs(remaining))
-            step = remaining;
-
-        setter(current + step);
-        return true;
+        nextOffset = SnapScrollOffsetToDevicePixels(nextOffset, maximum, dpiScale);
+        return !(remaining > 0 ? nextOffset <= current : nextOffset >= current);
     }
 
     private static bool AreClose(double left, double right)
@@ -4985,8 +5047,8 @@ public partial class ScrollViewer : ContentControl
         double viewportWidthChange = _viewportWidth - _lastNotifiedViewportWidth;
         double viewportHeightChange = _viewportHeight - _lastNotifiedViewportHeight;
 
-        if (AreClose(horizontalChange, 0)
-            && AreClose(verticalChange, 0)
+        bool offsetChanged = !AreClose(horizontalChange, 0) || !AreClose(verticalChange, 0);
+        if (!offsetChanged
             && AreClose(extentWidthChange, 0)
             && AreClose(extentHeightChange, 0)
             && AreClose(viewportWidthChange, 0)
@@ -5017,6 +5079,9 @@ public partial class ScrollViewer : ContentControl
         _lastNotifiedViewportHeight = _viewportHeight;
         _lastNotifiedHorizontalOffset = _horizontalOffset;
         _lastNotifiedVerticalOffset = _verticalOffset;
+
+        if (offsetChanged && GetWindowHostOrNull() is Window window)
+            window.NoteScrollOffsetChanged();
 
         // Adorners live outside the scrolled subtree, so the normal content
         // arrangement does not invalidate a keyboard focus indicator's position.
@@ -5281,33 +5346,12 @@ public partial class ScrollViewer : ContentControl
         if (Math.Abs(notches) <= double.Epsilon)
             return 0;
 
-        var scrollLines = GetSystemWheelScrollLines();
+        var scrollLines = global::Jalium.UI.SystemParameters.WheelScrollLinesForInput;
         if (scrollLines == WHEEL_PAGESCROLL)
             return notches * safePageStep;
 
         return notches * scrollLines * safeLineStep;
     }
-
-    private static uint GetSystemWheelScrollLines()
-    {
-        // user32 is only reachable on Windows; Linux/Android wheel events flow
-        // through the same code path, so an unguarded P/Invoke here turned the
-        // first wheel tick on Linux into a DllNotFoundException.
-        if (OperatingSystem.IsLinux())
-            return (uint)Math.Max(0, global::Jalium.UI.SystemParameters.WheelScrollLines);
-
-        if (OperatingSystem.IsWindows() &&
-            SystemParametersInfo(SPI_GETWHEELSCROLLLINES, 0, out uint lines, 0))
-        {
-            return lines;
-        }
-
-        return 3;
-    }
-
-    [LibraryImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static partial bool SystemParametersInfo(uint uiAction, uint uiParam, out uint pvParam, uint fWinIni);
 
     #endregion
 
@@ -5695,32 +5739,43 @@ public partial class ScrollViewer : ContentControl
 
     private void UpdateScrollMetricDependencyProperties()
     {
-        SetValue(HorizontalOffsetPropertyKey, _requestedHorizontalOffset);
-        SetValue(VerticalOffsetPropertyKey, _requestedVerticalOffset);
-        SetValue(ContentHorizontalOffsetPropertyKey, _horizontalOffset);
-        SetValue(ContentVerticalOffsetPropertyKey, _verticalOffset);
-        SetValue(ExtentWidthPropertyKey, Math.Max(0.0, _extentWidth));
-        SetValue(ExtentHeightPropertyKey, Math.Max(0.0, _extentHeight));
-        SetValue(ViewportWidthPropertyKey, Math.Max(0.0, _viewportWidth));
-        SetValue(ViewportHeightPropertyKey, Math.Max(0.0, _viewportHeight));
-        SetValue(ScrollableWidthPropertyKey, Math.Max(0.0, _extentWidth - _viewportWidth));
-        SetValue(ScrollableHeightPropertyKey, Math.Max(0.0, _extentHeight - _viewportHeight));
+        SetScrollMetricIfChanged(HorizontalOffsetPropertyKey, _requestedHorizontalOffset);
+        SetScrollMetricIfChanged(VerticalOffsetPropertyKey, _requestedVerticalOffset);
+        SetScrollMetricIfChanged(ContentHorizontalOffsetPropertyKey, _horizontalOffset);
+        SetScrollMetricIfChanged(ContentVerticalOffsetPropertyKey, _verticalOffset);
+        SetScrollMetricIfChanged(ExtentWidthPropertyKey, Math.Max(0.0, _extentWidth));
+        SetScrollMetricIfChanged(ExtentHeightPropertyKey, Math.Max(0.0, _extentHeight));
+        SetScrollMetricIfChanged(ViewportWidthPropertyKey, Math.Max(0.0, _viewportWidth));
+        SetScrollMetricIfChanged(ViewportHeightPropertyKey, Math.Max(0.0, _viewportHeight));
+        SetScrollMetricIfChanged(ScrollableWidthPropertyKey, Math.Max(0.0, _extentWidth - _viewportWidth));
+        SetScrollMetricIfChanged(ScrollableHeightPropertyKey, Math.Max(0.0, _extentHeight - _viewportHeight));
         // Report what the bars actually do, not a third independent derivation of it.
         // Before layout has committed a decision there is nothing to report yet, so
         // fall back to the scrollability test.
         var hiddenByCss = CssScrollBarWidth == CssScrollBarWidthMode.None;
-        SetValue(
+        SetScrollMetricIfChanged(
             ComputedHorizontalScrollBarVisibilityPropertyKey,
             _horizontalScrollBar is { IsThumbDragging: true } horizontalDrag ? horizontalDrag.Visibility :
             hiddenByCss ? Visibility.Collapsed : GetComputedScrollBarVisibility(
                 HorizontalScrollBarVisibility,
                 _hasCommittedScrollBarVisibility ? _horizontalScrollBarShown : CanScrollHorizontally));
-        SetValue(
+        SetScrollMetricIfChanged(
             ComputedVerticalScrollBarVisibilityPropertyKey,
             _verticalScrollBar is { IsThumbDragging: true } verticalDrag ? verticalDrag.Visibility :
             hiddenByCss ? Visibility.Collapsed : GetComputedScrollBarVisibility(
                 VerticalScrollBarVisibility,
                 _hasCommittedScrollBarVisibility ? _verticalScrollBarShown : CanScrollVertically));
+    }
+
+    private void SetScrollMetricIfChanged<T>(DependencyPropertyKey key, T value) where T : struct
+    {
+        // The viewer owns these read-only local values. Compare before boxing
+        // so publishing offsets does not rewrite the unchanged layout metrics.
+        if (IsSealed || ReadLocalValue(key.DependencyProperty) is not T previous ||
+            !EqualityComparer<T>.Default.Equals(previous, value))
+        {
+            SetValue(key, value);
+        }
     }
 
     private static Visibility GetComputedScrollBarVisibility(

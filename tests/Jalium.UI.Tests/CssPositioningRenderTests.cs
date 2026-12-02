@@ -11,6 +11,49 @@ namespace Jalium.UI.Tests;
 public sealed class CssPositioningRenderTests
 {
     [Fact]
+    public void FilteredHitTestCanReenterWhileVisitingPromotedChildren()
+    {
+        const string fixedStyle = "position: fixed; left: 10px; top: 10px; width: 48px; height: 32px";
+        var lower = new Border { Background = Brushes.Blue };
+        var upper = new Border { Background = Brushes.Red };
+        Css.SetStyle(lower, fixedStyle);
+        Css.SetStyle(upper, fixedStyle);
+        Panel.SetZIndex(lower, 1);
+        Panel.SetZIndex(upper, 2);
+        var content = new StackPanel();
+        content.Children.Add(lower);
+        content.Children.Add(upper);
+        var root = new Grid();
+        root.Children.Add(content);
+        Layout(root, 200, 120);
+
+        var nested = new Border { Background = Brushes.Green };
+        Css.SetStyle(nested, fixedStyle);
+        var nestedContent = new StackPanel();
+        nestedContent.Children.Add(nested);
+        var nestedRoot = new Grid();
+        nestedRoot.Children.Add(nestedContent);
+        Layout(nestedRoot, 200, 120);
+
+        var point = new Point(20, 20);
+        DependencyObject? nestedHit = null;
+        DependencyObject? outerHit = null;
+        VisualTreeHelper.HitTest(root, visual =>
+        {
+            if (!ReferenceEquals(visual, upper)) return HitTestFilterBehavior.Continue;
+            nestedHit = VisualTreeHelper.HitTest(nestedRoot, point)?.VisualHit;
+            return HitTestFilterBehavior.ContinueSkipSelfAndChildren;
+        }, result =>
+        {
+            outerHit = result.VisualHit;
+            return HitTestResultBehavior.Stop;
+        }, new PointHitTestParameters(point));
+
+        Assert.Same(nested, nestedHit);
+        Assert.Same(lower, outerHit);
+    }
+
+    [Fact]
     public void StickyPaintAndPointerHitStayAboveTheFollowingFlowContent()
     {
         var sticky = new Border { Height = 32, Background = Brushes.Red };
@@ -101,6 +144,46 @@ public sealed class CssPositioningRenderTests
         Panel.SetZIndex(fixedBox, 6);
         Assert.Equal(Colors.Red, Pixel(Render(root), 20, 20));
         Assert.Same(fixedBox, root.HitTest(new Point(20, 20))?.VisualHit);
+    }
+
+    [Fact]
+    public void EqualZIndexFixedBoxesFollowBranchOrderAtDifferentDepths()
+    {
+        var red = new Border { Background = Brushes.Red };
+        var blue = new Border { Background = Brushes.Blue };
+        const string fixedStyle = "position: fixed; left: 10px; top: 10px; width: 50px; height: 30px;";
+        Css.SetStyle(red, fixedStyle);
+        Css.SetStyle(blue, fixedStyle);
+
+        var firstBranch = new Grid();
+        var parent = firstBranch;
+        for (int i = 0; i < 20; i++)
+        {
+            var child = new Grid();
+            parent.Children.Add(child);
+            parent = child;
+        }
+        parent.Children.Add(red);
+
+        var secondBranch = new Grid();
+        secondBranch.Children.Add(blue);
+        var root = new Grid();
+        root.Children.Add(firstBranch);
+        root.Children.Add(secondBranch);
+        Layout(root, 200, 120);
+
+        var point = new Point(20, 20);
+        Assert.Equal(Colors.Blue, Pixel(Render(root), 20, 20));
+        Assert.Same(blue, root.HitTest(point)?.VisualHit);
+        Assert.Same(blue, root.InputHitTest(point));
+
+        root.Children.Remove(firstBranch);
+        root.Children.Add(firstBranch);
+        Layout(root, 200, 120);
+
+        Assert.Equal(Colors.Red, Pixel(Render(root), 20, 20));
+        Assert.Same(red, root.HitTest(point)?.VisualHit);
+        Assert.Same(red, root.InputHitTest(point));
     }
 
     [Theory]

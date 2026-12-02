@@ -37,6 +37,14 @@ public partial class TextBlock
             return result;
         }
 
+        bool HasShortNonFinalLine(List<TextLayoutLine> lines)
+        {
+            for (var index = 0; index < lines.Count - 1; index++)
+                if (OccupiedWidth(lines[index], constraintWidth) < constraintWidth * 0.3)
+                    return true;
+            return false;
+        }
+
         // First find the narrowest width that retains the greedy line count.
         // Keep the actual container width as the basis for percentage indent.
         var low = 1.0;
@@ -63,8 +71,7 @@ public partial class TextBlock
             {
                 if (OccupiedWidth(candidate[^1], constraintWidth) <=
                     OccupiedWidth(greedy[^1], constraintWidth) + 0.5 ||
-                    candidate.Take(candidate.Count - 1).Any(line =>
-                        OccupiedWidth(line, constraintWidth) < constraintWidth * 0.3))
+                    HasShortNonFinalLine(candidate))
                     continue;
             }
             var score = WrapStyleScore(candidate, constraintWidth, style);

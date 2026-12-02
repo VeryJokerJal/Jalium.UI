@@ -21,7 +21,7 @@ public partial class ScrollViewer
             ResetMacOSWheelElasticity();
 
         if (_scrollInfo != null)
-            SyncFromScrollInfo();
+            SyncFromScrollInfo(skipUnchangedMetrics: true);
 
         // AppKit supplies both the direct gesture and its momentum. Animating
         // these packets again adds latency and continues moving after AppKit stops.
@@ -79,7 +79,7 @@ public partial class ScrollViewer
         if (precise)
             return -delta * (LineScrollAmount * 3 / 120.0);
 
-        uint lines = GetSystemWheelScrollLines();
+        uint lines = global::Jalium.UI.SystemParameters.WheelScrollLinesForInput;
         double step = lines == WHEEL_PAGESCROLL ? Math.Max(LineScrollAmount, viewport) : lines * LineScrollAmount;
         return -delta / 120.0 * step;
     }
@@ -143,17 +143,14 @@ public partial class ScrollViewer
         }
         else
         {
-            RunRelativeScroll(() =>
-            {
-                double target = Math.Clamp(offset + delta, 0, maximum);
-                if (isVertical)
-                    ScrollToVerticalOffset(target);
-                else
-                    ScrollToHorizontalOffset(target);
+            var beforeX = _horizontalOffset;
+            var beforeY = _verticalOffset;
+            double target = Math.Clamp(offset + delta, 0, maximum);
+            ApplyScrollOffset(isVertical, target);
 
-                if (delta > 0 && IsAtScrollEnd(isVertical))
-                    ApplyEndAnchorOffset(isVertical);
-            });
+            if (delta > 0 && IsAtScrollEnd(isVertical))
+                ApplyEndAnchorOffset(isVertical);
+            RecordRelativeScrollDirection(beforeX, beforeY);
         }
         return true;
     }

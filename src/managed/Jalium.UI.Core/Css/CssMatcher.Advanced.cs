@@ -20,8 +20,12 @@ internal static partial class CssMatcher
         }
     }
 
-    private static List<CssNode> Siblings(CssNode element)
-        => CssAncestor(element) is { } parent ? Children(parent).ToList() : [element];
+    private static List<CssNode> Siblings(CssNode element, CssMatchContext context = default)
+    {
+        if (CssAncestor(element) is not { } parent) return [element];
+        context.Observe(parent);
+        return Children(parent).ToList();
+    }
 
     private static CssNode? PreviousSibling(CssNode element)
     {
@@ -30,7 +34,7 @@ internal static partial class CssMatcher
         return index > 0 ? siblings[index - 1] : null;
     }
 
-    private static bool EvaluateStructural(CssNode element, CssPseudoClass pseudo)
+    private static bool EvaluateStructural(CssNode element, CssPseudoClass pseudo, CssMatchContext context)
     {
         if (pseudo == CssPseudoClass.Empty)
         {
@@ -41,7 +45,7 @@ internal static partial class CssMatcher
                     element.GetValue(dp) is string { Length: > 0 }) return false;
             return true;
         }
-        var siblings = Siblings(element);
+        var siblings = Siblings(element, context);
         if (pseudo is CssPseudoClass.FirstOfType or CssPseudoClass.LastOfType or CssPseudoClass.OnlyOfType)
             siblings.RemoveAll(s => s.ExpandedName != element.ExpandedName);
         var index = siblings.IndexOf(element);
@@ -55,28 +59,53 @@ internal static partial class CssMatcher
         };
     }
 
-    private static bool MatchesAttribute(CssNode element, CssAttributeSelector selector,CssMatchContext context)
+    private static bool MatchesAttribute(CssNode element, CssAttributeSelector selector, CssMatchContext context)
     {
         if (element.Target is CssXmlElement xml)
-            return xml.Attributes(selector.NamespaceUri, selector.Name).Any(attribute => CompareAttribute(attribute.Value, selector));
-        var seen=new HashSet<CssExpandedName>();
-        foreach(var attribute in Css.AttributeValues(element.Target,selector.NamespaceUri,selector.Name))
         {
-            seen.Add(attribute.Name);
-            if(CompareAttribute(attribute.Value,selector)) return true;
+            foreach (var attribute in xml.Attributes(selector.NamespaceUri, selector.Name))
+                if (CompareAttribute(attribute.Value, selector)) return true;
+            return false;
         }
-        foreach(var attribute in CssXmlIdentity.Attributes(element.Target,selector.NamespaceUri,selector.Name))
+
+        var target = element.Target;
+        var name = selector.Name;
+        var namespaceUri = selector.NamespaceUri;
+        HashSet<CssExpandedName>? explicitNames = null;
+        if (target.GetValue(Css.AttributesProperty) is IDictionary<string, string> explicitAttributes)
         {
-            if(attribute.Property is { } property) context.Observe(element,property);
-            if(seen.Add(attribute.Name) && attribute.Value is not null && CompareAttribute(attribute.Value,selector)) return true;
+            foreach (var pair in explicitAttributes)
+            {
+                var expanded = Css.AttributeName(pair.Key);
+                if (expanded.LocalName != name || namespaceUri is not null && expanded.NamespaceUri != namespaceUri)
+                    continue;
+                if (CompareAttribute(pair.Value, selector)) return true;
+                (explicitNames ??= new()).Add(expanded);
+            }
         }
-        if(selector.NamespaceUri is not (null or "") || seen.Contains(new(string.Empty,selector.Name)) || CssXmlIdentity.HasQualifiedAttribute(element.Target,selector.Name)) return false;
-        string? value=null;
-        if(selector.Name=="id") value=string.IsNullOrEmpty(element.Name)?null:element.Name;
-        else if(selector.Name=="class") value=string.IsNullOrEmpty(Css.GetClass(element.Target))?null:Css.GetClass(element.Target);
-        else if(CssDependencyPropertyLookup.Find(element.GetType(),selector.Name) is { } dp && element.HasLocalValue(dp))
-            value=Convert.ToString(element.GetValue(dp),CultureInfo.InvariantCulture);
-        return value is not null && CompareAttribute(value,selector);
+
+        bool hasUnqualified = explicitNames?.Contains(new(string.Empty, name)) == true;
+        bool hasQualifiedMarkup = false;
+        foreach (var markupAttribute in CssXmlIdentity.GetAuthoredAttributes(target))
+        {
+            var expanded = markupAttribute.Name;
+            if (expanded.LocalName != name) continue;
+            hasQualifiedMarkup |= expanded.NamespaceUri.Length > 0;
+            if (namespaceUri is not null && expanded.NamespaceUri != namespaceUri) continue;
+
+            hasUnqualified |= expanded.NamespaceUri.Length == 0;
+            var attribute = CssXmlIdentity.ReadAttribute(target, name, markupAttribute);
+            if (attribute.Property is { } property) context.Observe(element, property);
+            if (explicitNames?.Contains(expanded) != true && attribute.Value is { } value &&
+                CompareAttribute(value, selector)) return true;
+        }
+
+        if (namespaceUri is not (null or "") || hasUnqualified || hasQualifiedMarkup) return false;
+        if (name == "id") return element.Name is { Length: > 0 } id && CompareAttribute(id, selector);
+        if (name == "class") return Css.GetClass(target) is { Length: > 0 } classes && CompareAttribute(classes, selector);
+        return CssDependencyPropertyLookup.Find(element.GetType(), name) is { } dp && element.HasLocalValue(dp) &&
+            Convert.ToString(element.GetValue(dp), CultureInfo.InvariantCulture) is { } nativeValue &&
+            CompareAttribute(nativeValue, selector);
     }
 
     private static bool CompareAttribute(string value,CssAttributeSelector selector)
@@ -96,6 +125,15 @@ internal static partial class CssMatcher
 
     private static bool MatchesFunction(CssNode element, CssFunctionalPseudo function, bool evaluateStates, CssMatchContext context)
     {
+        if (function.Name is "is" or "where" or "not" or "nesting")
+        {
+            if (function.Name == "nesting") context = context with { Scope = context.ScopeFor(function.NestingScope) };
+            bool negate = function.Name == "not";
+            foreach (var selector in function.Selectors)
+                if (Matches(element, selector, evaluateStates, context)) return !negate;
+            return negate;
+        }
+
         if (function.Name == "dir")
         {
             // Native XAML FlowDirection defines selector direction. CSS direction
@@ -129,12 +167,11 @@ internal static partial class CssMatcher
             if (element.Target is CssXmlElement xml) language = xml.InheritedAttribute("lang", System.Xml.Linq.XNamespace.Xml) ?? xml.InheritedAttribute("lang") ?? string.Empty;
             return function.LanguageRanges?.Any(range => MatchesLanguageRange(range, language)) == true;
         }
-        if (function.Name is "is" or "where" or "not" or "nesting")
-        {
-            if (function.Name == "nesting") context = context with { Scope = context.ScopeFor(function.NestingScope) };
-            var matches = function.Selectors.Any(s => Matches(element, s, evaluateStates, context));
-            return function.Name == "not" ? !matches : matches;
-        }
+        return MatchesRelationalFunction(element, function, evaluateStates, context);
+    }
+
+    private static bool MatchesRelationalFunction(CssNode element, CssFunctionalPseudo function, bool evaluateStates, CssMatchContext context)
+    {
         if (function.Name == "has")
         {
             // Relative selectors are anchored with :scope. Search forward; their anchor
@@ -145,8 +182,7 @@ internal static partial class CssMatcher
             return candidates.Any(candidate => !ReferenceEquals(candidate, element) &&
                 function.Selectors.Any(s => Matches(candidate, s, evaluateStates, context with { RelativeAnchor = element })));
         }
-        var siblings = Siblings(element);
-        if (CssAncestor(element) is { } parent) context.Observe(parent);
+        var siblings = Siblings(element, context);
         if (function.Name.EndsWith("of-type", StringComparison.Ordinal)) siblings.RemoveAll(s => s.ExpandedName != element.ExpandedName);
         if (function.Selectors.Length > 0) siblings.RemoveAll(s => !function.Selectors.Any(selector => Matches(s, selector, evaluateStates, context)));
         var index = siblings.IndexOf(element);

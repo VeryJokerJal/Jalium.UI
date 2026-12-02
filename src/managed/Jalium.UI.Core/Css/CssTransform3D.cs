@@ -120,6 +120,15 @@ internal sealed class CssTransform3DInfo(Matrix3D matrix, CssTransformPrimitive[
     public CssTransformPrimitive[] Primitives { get; } = primitives;
 }
 
+[Flags]
+internal enum CssTransform3DInputs : byte
+{
+    None = 0,
+    Perspective = 1,
+    Preserve3D = 2,
+    OriginZ = 4
+}
+
 internal static class CssTransform3D
 {
     private static readonly ConditionalWeakTable<Transform, CssTransform3DInfo> s_transformInfo = new();
@@ -166,6 +175,11 @@ internal static class CssTransform3D
     {
         if (d is UIElement ui)
         {
+            if (e.Property == PerspectiveProperty)
+                UpdateInput(ui, CssTransform3DInputs.Perspective, e.NewValue is double p && double.IsFinite(p) && p >= 0);
+            else
+                UpdateInput(ui, CssTransform3DInputs.Preserve3D, e.NewValue is CssTransformStyle.Preserve3D);
+
             CssPositionedLayout.ContainingBlockChanged(ui);
             UIElement.InvalidateHitTestCache();
             ui.InvalidateVisual();
@@ -177,10 +191,20 @@ internal static class CssTransform3D
     {
         if (d is UIElement ui)
         {
+            if (e.Property == OriginZProperty)
+                UpdateInput(ui, CssTransform3DInputs.OriginZ, e.NewValue is double z && double.IsFinite(z) && z != 0);
+
             UIElement.InvalidateHitTestCache();
             ui.InvalidateVisual();
             (ui.VisualParent as UIElement)?.InvalidateVisual();
         }
+    }
+
+    private static void UpdateInput(UIElement element, CssTransform3DInputs input, bool enabled)
+    {
+        element.CssTransform3DInputs = enabled
+            ? element.CssTransform3DInputs | input
+            : element.CssTransform3DInputs & ~input;
     }
 
     public static double GetPerspective(DependencyObject element)
@@ -427,14 +451,12 @@ internal static class CssTransform3D
     internal static bool IsInPreserve3DContext(UIElement element)
         => element.VisualParent is UIElement parent && IsEffectivePreserve3D(parent);
 
-    internal static bool HasLocal3DTransform(UIElement element)
-    {
-        if (Has3D(element.RenderTransform) || GetOriginZ(element) != 0.0)
-            return true;
-        if (element.VisualParent is UIElement parent && HasPerspective(parent))
-            return true;
-        return false;
-    }
+    internal static bool HasLocal3DTransform(UIElement element) =>
+        Has3D(element.RenderTransform) || HasDepthOrParentPerspective(element);
+
+    private static bool HasDepthOrParentPerspective(UIElement element) =>
+        GetOriginZ(element) != 0.0 ||
+        element.VisualParent is UIElement parent && HasPerspective(parent);
 
     internal static bool Needs3DRendering(UIElement child)
         => HasLocal3DTransform(child) || IsEffectivePreserve3D(child) || IsInPreserve3DContext(child);
@@ -616,8 +638,14 @@ internal static class CssTransform3D
 
     internal static bool IsBackfaceCulled(UIElement element)
     {
-        if (!Needs3DRendering(element) && GetBackfaceVisibility(element) == CssBackfaceVisibility.Visible)
-            return false;
+        // Only a preserve-3d ancestor can cull a child whose backface is visible.
+        var current = element;
+        while (GetBackfaceVisibility(current) != CssBackfaceVisibility.Hidden)
+        {
+            if (current.VisualParent is not UIElement parent || !IsEffectivePreserve3D(parent))
+                return false;
+            current = parent;
+        }
 
         _ = GetAccumulated3DContextMatrix(element, out _, out var hidden);
         return hidden;
@@ -764,9 +792,12 @@ internal static class CssTransform3D
         return new CssProjectiveGeneralTransform(m3d, inverted: false);
     }
 
-    internal static bool TryMapParentPointToChildLocal(UIElement child, Point pointInParent, out Point childLocalPoint)
+    internal static bool TryMapParentPointToChildLocal(UIElement child, Point pointInParent,
+        out Point childLocalPoint, bool childIsFlat = false)
     {
-        if (!Needs3DRendering(child) && child.RenderTransform is null)
+        // Callers that just handled the child's preserve-3d branch already know its style.
+        if (child.RenderTransform is null && !HasDepthOrParentPerspective(child) &&
+            (childIsFlat || !IsEffectivePreserve3D(child)) && !IsInPreserve3DContext(child))
         {
             var vb = child.VisualBounds;
             var ro = child.RenderOffset;
@@ -787,11 +818,18 @@ internal static class CssTransform3D
 
     internal static bool ChainHas3DTransform(UIElement element, Visual? stopAt = null)
     {
+        // These attached properties normally have flat, non-inherited defaults.
+        // Type metadata can supply an effective value without a change callback.
+        bool hasCustomMetadata = PerspectiveProperty.HasTypeMetadata ||
+            TransformStyleProperty.HasTypeMetadata || OriginZProperty.HasTypeMetadata;
         Visual? current = element;
         while (current is not null && current != stopAt && current is not IWindowHost)
         {
             if (current is UIElement ui &&
-                (Has3D(ui.RenderTransform) || HasPerspective(ui) || IsPreserve3DAuthored(ui) || GetOriginZ(ui) != 0.0))
+                (Has3D(ui.RenderTransform) ||
+                 (hasCustomMetadata
+                     ? HasPerspective(ui) || IsPreserve3DAuthored(ui) || GetOriginZ(ui) != 0.0
+                     : ui.CssTransform3DInputs != CssTransform3DInputs.None)))
             {
                 return true;
             }
@@ -852,7 +890,7 @@ internal static class CssTransform3D
                         OwnBoxOnly: true));
                 }
 
-                var paintChildren = CssPositionedLayout.PaintChildren(current);
+                using var paintChildren = CssPositionedLayout.PaintChildren(current);
                 int childCount = paintChildren?.Count ?? current.InternalVisualChildrenCount;
                 for (int i = 0; i < childCount; i++)
                 {

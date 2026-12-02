@@ -281,6 +281,10 @@ public class ScrollViewerMacOSBehaviorTests : IDisposable
             bar.StartAutoHideVisualTransition(0);
             Assert.Equal(1, bar.Track.Opacity);
             Assert.True(bar.Track.IsHitTestVisible);
+
+            bar.ClearRenderDirty();
+            bar.StartAutoHideVisualTransition(0);
+            Assert.False(bar.IsRenderDirty);
         }
         finally { field.SetValue(null, previous); }
     }

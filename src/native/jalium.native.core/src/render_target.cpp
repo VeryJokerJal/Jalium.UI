@@ -1114,9 +1114,9 @@ JALIUM_API void jalium_draw_text(
             x, y, width, height,
             reinterpret_cast<jalium::Brush*>(brush));
 #else
-        auto wstr = jalium::ManagedToWString(text, textLength);
+        const jalium::ManagedWideText nativeText(text, textLength);
         reinterpret_cast<jalium::RenderTarget*>(rt)->RenderText(
-            wstr.c_str(), static_cast<uint32_t>(wstr.size()),
+            nativeText.data(), nativeText.size(),
             reinterpret_cast<jalium::TextFormat*>(format),
             x, y, width, height,
             reinterpret_cast<jalium::Brush*>(brush));
@@ -1169,11 +1169,11 @@ JALIUM_API void jalium_draw_text_with_inverse_transform(
             x, y, width, height,
             reinterpret_cast<jalium::Brush*>(brush));
 #else
-        auto wstr = jalium::ManagedToWString(text, textLength);
+        const jalium::ManagedWideText nativeText(text, textLength);
         target->PushTransform(inverseMatrix);
         transformPushed = true;
         target->RenderText(
-            wstr.c_str(), static_cast<uint32_t>(wstr.size()),
+            nativeText.data(), nativeText.size(),
             reinterpret_cast<jalium::TextFormat*>(format),
             x, y, width, height,
             reinterpret_cast<jalium::Brush*>(brush));

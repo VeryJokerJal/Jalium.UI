@@ -38,8 +38,8 @@ internal static class CssInlineBoxPainter
         var border = CssBoxMetrics.BackgroundInsets(owner, owner.CssLayout?.ContainingWidthCache ?? owner.RenderSize.Width).Border;
         foreach (var fragment in Fragments(owner))
         {
+            if (CssBorderImagePainter.Active(owner, fragment.Rect.Size)) continue;
             var edges = fragment.Edges(border);
-            if (CssBorderImagePainter.Active(owner, fragment.Rect, edges)) continue;
             if (owner is Border { BorderBrush: { } brush } && CssBorderPaintProperties.Get(owner) is null)
             {
                 var ring = new PathGeometry { FillRule = FillRule.EvenOdd };

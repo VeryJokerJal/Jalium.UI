@@ -686,8 +686,7 @@ public partial class TextBlock
             return true;
 
         formatted.Foreground = uniformForeground;
-        formatted.MaxTextWidth = double.MaxValue;
-        formatted.MaxTextHeight = TextPaintHeight(line);
+        formatted.SetLayoutConstraints(double.MaxValue, TextPaintHeight(line));
         formatted.Trimming = EffectiveTextWrapping() == TextWrapping.NoWrap ? TextTrimming : TextTrimming.None;
         formatted.ApplyTextOptionsFrom(this);
         Point origin;

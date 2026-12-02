@@ -1,4 +1,6 @@
+using System.Runtime.InteropServices;
 using System.Windows.Input;
+using Jalium.UI.Media;
 
 namespace Jalium.UI.Input;
 
@@ -241,27 +243,23 @@ public sealed class CommandManager
         var inputRoot = args is MouseEventArgs ? GetInputRoot(element) : null;
         var keyRoute = args is KeyEventArgs && keyBindingScope != null
             ? CaptureKeyBindingRoute(element, keyBindingScope) : null;
-        bool IsCurrent() => (isInputCurrent?.Invoke() ?? true) &&
-            (mouseInput == null || mouseInput.IsCurrent() && ReferenceEquals(commandFocus, FocusService.FocusedElement)) &&
-            (keyRoute == null || IsKeyBindingRouteCurrent(keyRoute)) &&
-            (inputRoot == null || element.IsVisible && element.IsEnabled &&
-             ReferenceEquals(GetInputRoot(element), inputRoot) &&
-             (inputRoot is not UIElement root || root.IsVisible && root.IsEnabled));
-        if (!IsCurrent()) return mouseInput != null;
+        var lifetime = new InputLifetime(element, isInputCurrent, mouseInput, commandFocus, inputRoot, keyRoute);
+        if (!lifetime.IsCurrent()) return mouseInput != null;
 
         // Each node resolves its own instance/class bindings before moving to
         // an ancestor. The command target remains the original input target.
-        IReadOnlyList<Jalium.UI.Media.Visual> owners = mouseInput != null
-            ? mouseInput.OwnersAt(element) : keyRoute ?? [element];
-        if (owners.Count == 0) return false;
+        ReadOnlySpan<Visual> owners = mouseInput != null
+            ? mouseInput.OwnersAt(element)
+            : keyRoute != null ? CollectionsMarshal.AsSpan(keyRoute) : [element];
+        if (owners.IsEmpty) return false;
         foreach (var visual in owners)
         {
             if (visual is not UIElement owner) continue;
-            var candidate = FindInputCommand(owner, args, IsCurrent);
-            if (!IsCurrent()) return true;
+            var candidate = FindInputCommand(owner, args, in lifetime);
+            if (!lifetime.IsCurrent()) return true;
             if (candidate.Command == null) continue;
             var target = candidate.Command is RoutedCommand ? candidate.Target ?? inputTarget : inputTarget;
-            var commandCurrent = CaptureCommandLifetime(target, commandRouteScope, IsCurrent);
+            var commandCurrent = CaptureCommandLifetime(target, commandRouteScope, lifetime.IsCurrent);
             if (!commandCurrent()) return true;
             bool canExecute;
             bool continueRouting = false;
@@ -284,15 +282,20 @@ public sealed class CommandManager
 
         // Retain the existing shared application gestures for commands exposed
         // by routed event handlers rather than a CommandBinding collection.
-        var defaultCommandCurrent = CaptureCommandLifetime(inputTarget, commandRouteScope, IsCurrent);
-        if (!defaultCommandCurrent()) return true;
+        Func<bool>? defaultCommandCurrent = commandRouteScope == null
+            ? null
+            : CaptureCommandLifetime(inputTarget, commandRouteScope, lifetime.IsCurrent);
+        if (!(defaultCommandCurrent?.Invoke() ?? lifetime.IsCurrent())) return true;
         foreach (var command in GetAllRoutedCommands())
         {
-            foreach (InputGesture gesture in command.InputGestures.Cast<InputGesture>().ToArray())
+            foreach (var gesture in command.InputGestures.GetDispatchSnapshot())
             {
+                // KeyGesture is sealed and returns immediately for mouse input.
+                if (args is MouseEventArgs && gesture is KeyGesture) continue;
                 bool matches = gesture.Matches(element, args);
-                if (!defaultCommandCurrent()) return true;
+                if (!(defaultCommandCurrent?.Invoke() ?? lifetime.IsCurrent())) return true;
                 if (!matches) continue;
+                defaultCommandCurrent ??= lifetime.IsCurrent;
                 bool canExecute = command.CanExecute(null, inputTarget, defaultCommandCurrent, out _, commandRouteScope);
                 if (!defaultCommandCurrent()) return true;
                 if (canExecute)
@@ -305,12 +308,30 @@ public sealed class CommandManager
         return false;
     }
 
+    // Keep ordinary input matching on the stack. Routed command callbacks
+    // still receive the captured validation when a gesture reaches them.
+    private readonly struct InputLifetime(
+        UIElement element, Func<bool>? isInputCurrent, MouseCommandInput? mouseInput,
+        IInputElement? commandFocus, Visual? inputRoot, List<Visual>? keyRoute)
+    {
+        internal bool IsCurrent() => (isInputCurrent?.Invoke() ?? true) &&
+            (mouseInput == null || mouseInput.IsCurrent() && ReferenceEquals(commandFocus, FocusService.FocusedElement)) &&
+            (keyRoute == null || IsKeyBindingRouteCurrent(keyRoute)) &&
+            (inputRoot == null || element.IsVisible && element.IsEnabled &&
+             ReferenceEquals(GetInputRoot(element), inputRoot) &&
+             (inputRoot is not UIElement root || root.IsVisible && root.IsEnabled));
+    }
+
     private readonly record struct InputCommand(ICommand? Command, IInputElement? Target, object? Parameter);
 
     private static Func<bool> CaptureCommandLifetime(IInputElement target, UIElement? scope, Func<bool> isInputCurrent)
     {
         if (scope == null) return isInputCurrent;
-        if (target is not UIElement element) return () => false;
+        return target is UIElement element ? CaptureScopedCommandLifetime(element, scope, isInputCurrent) : static () => false;
+    }
+
+    private static Func<bool> CaptureScopedCommandLifetime(UIElement element, UIElement scope, Func<bool> isInputCurrent)
+    {
         var route = CaptureKeyBindingRoute(element, scope);
         // Explicit targets also retain their captured parent chain. The input
         // focus alone cannot detect that a different command target was moved.
@@ -320,20 +341,24 @@ public sealed class CommandManager
             !Jalium.UI.Styling.CssDisplayProperties.IsExitInert(scope) && IsKeyBindingRouteCurrent(route);
     }
 
-    private static InputCommand FindInputCommand(UIElement owner, InputEventArgs args, Func<bool> isCurrent)
+    private static InputCommand FindInputCommand(UIElement owner, InputEventArgs args, in InputLifetime lifetime)
     {
         var classInputs = GetClassBindings(_classInputBindings, owner.GetType(), newestFirst: true);
-        var localCommands = owner.CommandBindings.Cast<CommandBinding>().ToArray();
+        var localCommands = owner.ExistingCommandBindings?.Cast<CommandBinding>().ToArray() ?? [];
         var classCommands = GetClassBindings(_classCommandBindings, owner.GetType());
-        var binding = owner.InputBindings.FindMatch(owner, args, isCurrent);
-        if (!isCurrent()) return default;
+        InputBinding? binding = null;
+        if (owner.ExistingInputBindings is { Count: > 0 } localInputs)
+        {
+            binding = localInputs.FindMatch(owner, args, lifetime.IsCurrent);
+            if (!lifetime.IsCurrent()) return default;
+        }
         if (binding?.Command is not { } command)
         {
             binding = null;
             foreach (var candidate in classInputs)
             {
                 bool matches = candidate.Gesture?.Matches(owner, args) == true;
-                if (!isCurrent()) return default;
+                if (!lifetime.IsCurrent()) return default;
                 if (matches && candidate.Command != null) { binding = candidate; break; }
             }
         }
@@ -343,10 +368,11 @@ public sealed class CommandManager
         foreach (var candidate in localCommands.Concat(classCommands))
         {
             if (candidate.Command is not RoutedCommand routed) continue;
-            foreach (InputGesture gesture in routed.InputGestures.Cast<InputGesture>().ToArray())
+            foreach (var gesture in routed.InputGestures.GetDispatchSnapshot())
             {
+                if (args is MouseEventArgs && gesture is KeyGesture) continue;
                 bool matches = gesture.Matches(owner, args);
-                if (!isCurrent()) return default;
+                if (!lifetime.IsCurrent()) return default;
                 if (matches) return new(routed, null, null);
             }
         }

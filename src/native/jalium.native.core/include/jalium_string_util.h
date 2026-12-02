@@ -9,7 +9,7 @@
 // Cross-platform string conversion utilities
 //
 // .NET always passes text as UTF-16 (2 bytes per code unit). On Windows,
-// wchar_t is also 2 bytes so the data can be used directly. On Linux/Android,
+// wchar_t is also 2 bytes so the data can be used directly. On macOS/Linux/Android,
 // wchar_t is 4 bytes (UTF-32), so we must convert from the UTF-16 payload
 // that the managed P/Invoke layer sends.
 //
@@ -196,8 +196,26 @@ inline std::wstring ManagedToWString(const wchar_t* s, uint32_t len) {
 
 #else
 
-// On Linux/Android, wchar_t is 4 bytes. The parameter actually points to
-// packed UTF-16 code units (2 bytes each). Reinterpret and convert.
+// The wire buffer holds packed UTF-16 code units on platforms with a
+// four-byte wchar_t. Preserve unmatched surrogate units for the backend.
+template <typename Append>
+inline void DecodeManagedUtf16(const uint16_t* s, uint32_t len, Append append) {
+    for (uint32_t i = 0; i < len; i++) {
+        uint16_t c = s[i];
+        // Handle UTF-16 surrogate pairs
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < len) {
+            uint16_t lo = s[i + 1];
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                uint32_t cp = ((uint32_t)(c - 0xD800) << 10) + (lo - 0xDC00) + 0x10000;
+                append(static_cast<wchar_t>(cp));
+                i++;
+                continue;
+            }
+        }
+        append(static_cast<wchar_t>(c));
+    }
+}
+
 inline std::wstring ManagedToWString(const void* utf16_ptr, uint32_t len) {
     if (len > kMaxManagedTextCodeUnits) {
         throw std::length_error("managed UTF-16 string exceeds the ABI limit");
@@ -206,25 +224,42 @@ inline std::wstring ManagedToWString(const void* utf16_ptr, uint32_t len) {
         if (len == 0) return {};
         throw std::invalid_argument("null managed UTF-16 string");
     }
-    const uint16_t* s = reinterpret_cast<const uint16_t*>(utf16_ptr);
     std::wstring result;
     result.reserve(len);
-    for (uint32_t i = 0; i < len; i++) {
-        uint16_t c = s[i];
-        // Handle UTF-16 surrogate pairs
-        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < len) {
-            uint16_t lo = s[i + 1];
-            if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                uint32_t cp = ((uint32_t)(c - 0xD800) << 10) + (lo - 0xDC00) + 0x10000;
-                result += static_cast<wchar_t>(cp);
-                i++;
-                continue;
-            }
-        }
-        result += static_cast<wchar_t>(c);
-    }
+    DecodeManagedUtf16(static_cast<const uint16_t*>(utf16_ptr), len,
+        [&](wchar_t value) { result.push_back(value); });
     return result;
 }
+
+// A short, synchronous draw or measure call needs only temporary wide text.
+// Use the normal owning conversion for long input and its length validation.
+class ManagedWideText {
+public:
+    ManagedWideText(const void* utf16, uint32_t length) {
+        if (!utf16 || length > kInlineCodeUnits) {
+            overflow_ = ManagedToWString(utf16, length);
+            size_ = static_cast<uint32_t>(overflow_.size());
+            inline_[0] = L'\0';
+            return;
+        }
+
+        DecodeManagedUtf16(static_cast<const uint16_t*>(utf16), length,
+            [&](wchar_t value) { inline_[size_++] = value; });
+        inline_[size_] = L'\0';
+    }
+
+    const wchar_t* data() const noexcept {
+        return overflow_.empty() ? inline_ : overflow_.c_str();
+    }
+
+    uint32_t size() const noexcept { return size_; }
+
+private:
+    static constexpr uint32_t kInlineCodeUnits = 128;
+    wchar_t inline_[kInlineCodeUnits + 1];
+    std::wstring overflow_;
+    uint32_t size_ = 0;
+};
 
 // Hit-testing APIs expose indices back to managed code. The public ABI uses
 // UTF-16 offsets while std::wstring uses UTF-32 offsets on Linux/Android, so

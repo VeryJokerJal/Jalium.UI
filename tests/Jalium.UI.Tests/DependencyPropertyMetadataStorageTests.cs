@@ -13,7 +13,7 @@ public sealed class DependencyPropertyMetadataStorageTests(ITestOutputHelper out
         // before measuring, identically for every construction.
         var constructor = typeof(DependencyProperty).GetConstructors(
             BindingFlags.Instance | BindingFlags.NonPublic).Single();
-        object?[] arguments = ["MemoryProbe", typeof(object), typeof(Owner), null, false, null];
+        object?[] arguments = ["MemoryProbe", typeof(object), typeof(Owner), null, false, null, false];
         _ = constructor.Invoke(arguments);
         const int count = 1024;
         var properties = new DependencyProperty[count];

@@ -73,13 +73,20 @@ internal sealed partial class CssTableLayout
         if (source is not FrameworkElement element) return CssCollapsedTableBorders.DocumentPart(source);
         if (Assigned(element) is { Caption: false } allocation && allocation.Layout.TryGetTarget(out var layout))
             return layout._model?.Borders is not null;
-        if (element.CssDisplayMode == CssDisplayMode.Table) return CssTableProperties.Collapsed(element);
-        if (element.CssDisplayMode is not (CssDisplayMode.TableColumn or CssDisplayMode.TableColumnGroup)) return false;
+        var mode = element.CssDisplayMode;
+        if (mode == CssDisplayMode.Table) return CssTableProperties.Collapsed(element);
+        if (mode is not (CssDisplayMode.TableColumn or CssDisplayMode.TableColumnGroup)) return false;
         for (var parent = element.VisualParent as FrameworkElement; parent is not null; parent = parent.VisualParent as FrameworkElement)
         {
             if (parent.CssDisplayMode == CssDisplayMode.Table) return CssTableProperties.Collapsed(parent);
             foreach (var table in EnumerateFlowTables(parent))
-                if (CssDisplayLayout.TableFor(table)._model is { Borders: not null } model && model.Columns.Any(column => ReferenceEquals(column.Source, element) || ReferenceEquals(column.Group, element))) return true;
+            {
+                if (CssDisplayLayout.TableFor(table)._model is not { Borders: not null } model) continue;
+                foreach (var column in model.Columns)
+                {
+                    if (ReferenceEquals(column.Source, element) || ReferenceEquals(column.Group, element)) return true;
+                }
+            }
         }
         return false;
     }

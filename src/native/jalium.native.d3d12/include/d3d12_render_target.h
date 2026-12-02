@@ -413,7 +413,8 @@ private:
     void FlushVelloIfNeeded();
     // Bounded variant for draws with known DIP-space extents: skips the Vello
     // flush when the draw cannot overlap any pending path content.
-    void FlushVelloIfNeeded(float x, float y, float w, float h, int siteTag = 6);
+    void FlushVelloIfNeeded(float x, float y, float w, float h, int siteTag = 6,
+        IDWriteTextLayout* textLayout = nullptr);
     // Overlap reroute: when pending Vello content overlaps an incoming small
     // rect / polygon, encode the primitive INTO the same sub-scene (painter
     // order inside one dispatch) instead of flushing. Returns true when the

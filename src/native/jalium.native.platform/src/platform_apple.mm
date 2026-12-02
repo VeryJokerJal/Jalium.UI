@@ -5070,23 +5070,42 @@ void jalium_dispatcher_wake(JaliumDispatcher* d){if(!d||!d->alive.load()||d->que
 JaliumResult jalium_timer_create(JaliumTimer** out){if(!out)return JALIUM_ERROR_INVALID_ARGUMENT;auto* t=new JaliumTimer();t->fired=dispatch_semaphore_create(0);t->source=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0));if(!t->source){delete t;return JALIUM_ERROR_RESOURCE_CREATION_FAILED;}dispatch_source_set_event_handler(t->source,^{FireTimer(t);});dispatch_source_set_cancel_handler(t->source,^{delete t;});dispatch_resume(t->source);*out=t;return JALIUM_OK;}
 static void StopDisplayLink(JaliumTimer* t){if(!t||(!t->displayLink&&!t->displayLinkTarget))return;auto stop=^{[t->displayLink invalidate];t->displayLink=nil;((JaliumDisplayLinkTarget*)t->displayLinkTarget).timer=nullptr;t->displayLinkTarget=nil;};if(pthread_main_np())stop();else dispatch_sync(dispatch_get_main_queue(),stop);}
 void jalium_timer_destroy(JaliumTimer* t){if(!t)return;t->alive.store(false);StopDisplayLink(t);dispatch_source_cancel(t->source);}
-static void ArmTimer(JaliumTimer* t,int64_t us,bool repeat){if(!t||us<0)return;
-    // CompositionTarget's repeating 60/120 Hz timer is synchronized to the
-    // display. Longer/general-purpose timers keep dispatch_source semantics.
-    if(repeat&&us>0&&us<=25000){dispatch_source_set_timer(t->source,DISPATCH_TIME_FOREVER,DISPATCH_TIME_FOREVER,0);
-        auto start=^{StopDisplayLink(t);auto* target=[JaliumDisplayLinkTarget new];target.timer=t;
+static void ArmTimer(JaliumTimer* t, int64_t us, bool repeat)
+{
+    if (!t || us < 0) return;
+
+    // Keep repeating frame timers aligned to the display. A headless AppKit
+    // session can have no screen or display link, so keep a timed fallback.
+    if (repeat && us > 0 && us <= 25000) {
+        dispatch_source_set_timer(t->source, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        __block bool displayLinked = false;
+        auto start = ^{
+            StopDisplayLink(t);
+            auto* target = [JaliumDisplayLinkTarget new];
+            target.timer = t;
 #if TARGET_OS_OSX
-            CADisplayLink* link=[NSScreen.mainScreen displayLinkWithTarget:target selector:@selector(displayLinkTick:)];
+            CADisplayLink* link = [NSScreen.mainScreen displayLinkWithTarget:target selector:@selector(displayLinkTick:)];
 #else
-            CADisplayLink* link=[CADisplayLink displayLinkWithTarget:target selector:@selector(displayLinkTick:)];
+            CADisplayLink* link = [CADisplayLink displayLinkWithTarget:target selector:@selector(displayLinkTick:)];
 #endif
-            float hz=std::clamp(1000000.0f/static_cast<float>(us),30.0f,240.0f);
-            link.preferredFrameRateRange=CAFrameRateRangeMake(30.0f,hz,hz);
+            if (!link) return;
+
+            float hz = std::clamp(std::round(1000000.0f / static_cast<float>(us)), 30.0f, 240.0f);
+            link.preferredFrameRateRange = CAFrameRateRangeMake(30.0f, hz, hz);
             [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
-            t->displayLinkTarget=target;t->displayLink=link;};
-        if(pthread_main_np())start();else dispatch_sync(dispatch_get_main_queue(),start);return;}
-    StopDisplayLink(t);uint64_t ns=(uint64_t)us*1000;
-    dispatch_source_set_timer(t->source,dispatch_time(DISPATCH_TIME_NOW,ns),repeat?ns:DISPATCH_TIME_FOREVER,std::min<uint64_t>(ns/20,1000000));}
+            t->displayLinkTarget = target;
+            t->displayLink = link;
+            displayLinked = true;
+        };
+        if (pthread_main_np()) start(); else dispatch_sync(dispatch_get_main_queue(), start);
+        if (displayLinked) return;
+    }
+
+    StopDisplayLink(t);
+    uint64_t ns = static_cast<uint64_t>(us) * 1000;
+    dispatch_source_set_timer(t->source, dispatch_time(DISPATCH_TIME_NOW, ns),
+        repeat ? ns : DISPATCH_TIME_FOREVER, std::min<uint64_t>(ns / 20, 1000000));
+}
 void jalium_timer_arm(JaliumTimer* t,int64_t us){ArmTimer(t,us,false);}
 void jalium_timer_arm_repeating(JaliumTimer* t,int64_t us){ArmTimer(t,us,true);}
 void jalium_timer_disarm(JaliumTimer* t){if(t){StopDisplayLink(t);dispatch_source_set_timer(t->source,DISPATCH_TIME_FOREVER,DISPATCH_TIME_FOREVER,0);t->signalPending.store(false);}}
@@ -5103,13 +5122,26 @@ float jalium_platform_get_system_dpi_scale(void){
 #endif
 }
 float jalium_window_get_dpi_scale(JaliumPlatformWindow* w){return w?w->scale:jalium_platform_get_system_dpi_scale();}
+#if TARGET_OS_OSX
+static int32_t MacScreenRefreshRate(NSScreen* screen)
+{
+    NSNumber* number = screen.deviceDescription[@"NSScreenNumber"];
+    CGDisplayModeRef mode = number ? CGDisplayCopyDisplayMode(number.unsignedIntValue) : nullptr;
+    double hz = mode ? CGDisplayModeGetRefreshRate(mode) : 0;
+    if (mode) CGDisplayModeRelease(mode);
+    if (hz > 1) return static_cast<int32_t>(llround(hz));
+
+    // Variable-rate displays can report no nominal mode rate. Do not cap
+    // ProMotion to the 60 Hz fallback when AppKit reports its supported rate.
+    NSInteger maximum = screen.maximumFramesPerSecond;
+    return maximum > 1 ? static_cast<int32_t>(maximum) : 60;
+}
+#endif
+
 int32_t jalium_window_get_monitor_refresh_rate(JaliumPlatformWindow* w){
 #if TARGET_OS_OSX
-    NSScreen* screen=w&&w->window.screen?w->window.screen:NSScreen.mainScreen;
-    NSNumber* number=screen.deviceDescription[@"NSScreenNumber"];
-    CGDisplayModeRef mode=number?CGDisplayCopyDisplayMode(number.unsignedIntValue):nullptr;
-    double hz=mode?CGDisplayModeGetRefreshRate(mode):0;if(mode)CGDisplayModeRelease(mode);
-    return hz>1?(int32_t)llround(hz):60;
+    NSScreen* screen = w && w->window.screen ? w->window.screen : NSScreen.mainScreen;
+    return MacScreenRefreshRate(screen);
 #elif TARGET_OS_VISION
     return 0; // Unknown: retain the managed scheduling fallback.
 #else
@@ -5127,7 +5159,7 @@ int32_t jalium_platform_get_monitor_count(void){
 }
 int32_t jalium_platform_get_monitor_info(int32_t index,JaliumMonitorInfo* info){if(!info||index<0||index>=jalium_platform_get_monitor_count())return JALIUM_ERROR_INVALID_ARGUMENT;*info={};
 #if TARGET_OS_OSX
-    NSScreen* s=NSScreen.screens[index];NSRect f=s.frame,v=s.visibleFrame;CGFloat scale=s.backingScaleFactor;NSPoint origin=FrameworkScreenPoint(NSMakePoint(NSMinX(f),NSMaxY(f)),s);info->x=lround(origin.x);info->y=lround(origin.y);info->width=lround(f.size.width*scale);info->height=lround(f.size.height*scale);NSPoint work=FrameworkScreenPoint(NSMakePoint(NSMinX(v),NSMaxY(v)),s);info->workX=lround(work.x);info->workY=lround(work.y);info->workWidth=lround(v.size.width*scale);info->workHeight=lround(v.size.height*scale);info->scale=scale;NSNumber* number=s.deviceDescription[@"NSScreenNumber"];CGDisplayModeRef mode=number?CGDisplayCopyDisplayMode(number.unsignedIntValue):nullptr;double hz=mode?CGDisplayModeGetRefreshRate(mode):0;if(mode)CGDisplayModeRelease(mode);info->refreshRate=hz>1?(int32_t)llround(hz):60;info->isPrimary=index==0;
+    NSScreen* s=NSScreen.screens[index];NSRect f=s.frame,v=s.visibleFrame;CGFloat scale=s.backingScaleFactor;NSPoint origin=FrameworkScreenPoint(NSMakePoint(NSMinX(f),NSMaxY(f)),s);info->x=lround(origin.x);info->y=lround(origin.y);info->width=lround(f.size.width*scale);info->height=lround(f.size.height*scale);NSPoint work=FrameworkScreenPoint(NSMakePoint(NSMinX(v),NSMaxY(v)),s);info->workX=lround(work.x);info->workY=lround(work.y);info->workWidth=lround(v.size.width*scale);info->workHeight=lround(v.size.height*scale);info->scale=scale;info->refreshRate=MacScreenRefreshRate(s);info->isPrimary=index==0;
 #elif TARGET_OS_VISION
     return JALIUM_ERROR_INVALID_ARGUMENT; // Every index is outside the empty monitor set.
 #else

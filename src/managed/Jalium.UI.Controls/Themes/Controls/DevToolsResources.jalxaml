@@ -7,9 +7,11 @@
     </Style>
     <Style x:Key="DevTools.ResourceList" TargetType="ListBox" BasedOn="{StaticResource DevTools.DiagnosticsList}">
         <Setter Property="ItemContainerStyle" Value="{StaticResource DevTools.ResourceItem}" />
+        <Setter Property="VirtualizingPanel.CacheLength" Value="0.25" />
     </Style>
     <Style TargetType="dev:DevToolsResourceRow">
         <Setter Property="HorizontalAlignment" Value="Stretch" /><Setter Property="Foreground" Value="{DynamicResource DevTools.TextPrimary}" />
+        <Setter Property="FontWeight" Value="Normal" />
         <Setter Property="TransitionProperty" Value="None" />
         <Setter Property="Template"><ControlTemplate TargetType="dev:DevToolsResourceRow">
             <Grid>
@@ -76,7 +78,7 @@
         </ControlTemplate></Setter>
     </Style>
     <DataTemplate x:Key="DevTools.ResourceRowTemplate">
-        <dev:DevToolsResourceRow ShowDetails="{Binding ShowDetails, RelativeSource={RelativeSource AncestorType={x:Type dev:DevToolsResourcesView}}}" RowKind="{Binding RowKind}" KeyText="{Binding KeyText}" ValueText="{Binding ValueText}" DetailText="{Binding DetailText}" ValueKind="{Binding ValueKind}" TypeLabel="{Binding TypeLabel}" SwatchBrush="{Binding SwatchBrush}" IsWinner="{Binding IsWinner}" IsInactive="{Binding IsInactive}" Margin="{Binding Indent}" automation:AutomationProperties.Name="{Binding AutomationName}" />
+        <dev:DevToolsResourceRow ShowDetails="{Binding ShowDetails, RelativeSource={RelativeSource AncestorType={x:Type dev:DevToolsResourcesView}}}" Item="{Binding}" />
     </DataTemplate>
     <Style TargetType="dev:DevToolsResourcesView">
         <Setter Property="Background" Value="{DynamicResource DevTools.Surface}" /><Setter Property="ClipToBounds" Value="True" />

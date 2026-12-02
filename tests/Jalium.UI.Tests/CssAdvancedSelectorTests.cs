@@ -59,6 +59,35 @@ public class CssAdvancedSelectorTests
         Assert.Equal(30, third.Width);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ChildScopedPositionalSelectorsFollowChangesInTheParentList(bool transparentParent)
+    {
+        var first = new Border();
+        var content = new Border();
+        var retained = new Border { Child = content };
+        var items = Make(first, retained);
+        if (transparentParent)
+            items.SetTemplatedParent(Make(items));
+
+        Css.SetStyleSheet(retained,
+            ":scope:first-child { opacity:.5 } :scope:first-child > Border { width:30px }");
+        Flush(items);
+        Assert.Equal(1, retained.Opacity);
+        Assert.True(double.IsNaN(content.Width));
+
+        items.Children.Remove(first);
+        Flush(items);
+        Assert.Equal(.5, retained.Opacity);
+        Assert.Equal(30, content.Width);
+
+        items.Children.Insert(0, first);
+        Flush(items);
+        Assert.Equal(1, retained.Opacity);
+        Assert.True(double.IsNaN(content.Width));
+    }
+
     [Fact]
     public void Functions_HaveCorrectSpecificityAndNestedCommaHandling()
     {

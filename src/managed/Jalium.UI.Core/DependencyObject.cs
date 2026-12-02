@@ -1,6 +1,9 @@
+using System.Buffers;
+using System.Runtime.CompilerServices;
 using Jalium.UI.Data;
 using Jalium.UI.Media;
 using Jalium.UI.Threading;
+using PropertyChangedHandler = System.Action<Jalium.UI.DependencyProperty, object?, object?>;
 
 namespace Jalium.UI;
 
@@ -13,6 +16,10 @@ public class DependencyObject : DispatcherObject
     [ThreadStatic]
     private static HashSet<(DependencyObject owner, DependencyProperty property)>? t_activeCoercions;
 
+    // Empty and shared. Simple drawing objects keep their constructor values
+    // inline until an operation needs the complete dependency-property store.
+    private static readonly DependencyValueStore s_deferredDrawingValues = new();
+
     // All non-default base-value layers share one sparse property index. A property with a
     // single source stays inline; only genuine precedence conflicts allocate layered storage.
     // Keeping the whole store null preserves the zero-allocation path for render primitives.
@@ -22,6 +29,74 @@ public class DependencyObject : DispatcherObject
     // Once published the state remains attached, so reentrant mutations and
     // concurrent event subscriptions always operate on the same container.
     private OptionalState? _optionalState;
+
+    internal bool CanReadDeferredDrawingValues =>
+        _optionalState is null && ReferenceEquals(_valueStore, s_deferredDrawingValues);
+
+    internal void InitializeDeferredDrawingValues(DependencyProperty property)
+    {
+        System.Diagnostics.Debug.Assert((this is RectangleGeometry or LineSegment) &&
+            _valueStore is null && _optionalState is null && HasDeferredDrawingValue(property));
+        _valueStore = s_deferredDrawingValues;
+        NotifyDeferredLocalValue(property);
+    }
+
+    internal void NotifyDeferredLocalValue(DependencyProperty property)
+    {
+        property.InvalidateInheritedSources();
+        OnEffectiveValueSourceChanged(property);
+    }
+
+    internal void MaterializeDeferredDrawingValues()
+    {
+        if (ReferenceEquals(_valueStore, s_deferredDrawingValues))
+            CreateDrawingValueStore();
+    }
+
+    internal bool TryCopyDeferredDrawingValuesTo(DependencyObject target)
+    {
+        if (!CanReadDeferredDrawingValues)
+            return false;
+
+        if (this is RectangleGeometry rectangle && target is RectangleGeometry targetRectangle)
+        {
+            targetRectangle.InitializeDeferredRectangle(rectangle.DeferredRectangleValue);
+            return true;
+        }
+        return this is LineSegment line && target is LineSegment targetLine &&
+            line.TryCopyDeferredValuesTo(targetLine);
+    }
+
+    private bool HasDeferredDrawingValue(DependencyProperty property) =>
+        this is RectangleGeometry ? ReferenceEquals(property, RectangleGeometry.RectProperty)
+            : ((LineSegment)this).HasDeferredValue(property);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private DependencyValueStore? GetValueStore(DependencyProperty property)
+    {
+        var store = _valueStore;
+        return ReferenceEquals(store, s_deferredDrawingValues) && HasDeferredDrawingValue(property)
+            ? CreateDrawingValueStore()
+            : store;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private DependencyValueStore? GetValueStore()
+    {
+        var store = _valueStore;
+        return ReferenceEquals(store, s_deferredDrawingValues) ? CreateDrawingValueStore() : store;
+    }
+
+    private DependencyValueStore? CreateDrawingValueStore()
+    {
+        var store = new DependencyValueStore();
+        if (this is RectangleGeometry rectangle)
+            store.SetLayer(RectangleGeometry.RectProperty, DependencyValueStore.Layer.Local, rectangle.DeferredRectangleValue);
+        else
+            ((LineSegment)this).CopyDeferredValuesTo(store);
+        var previous = Interlocked.CompareExchange(ref _valueStore, store, s_deferredDrawingValues);
+        return ReferenceEquals(previous, s_deferredDrawingValues) ? store : previous;
+    }
 
     private sealed class OptionalState
     {
@@ -33,14 +108,112 @@ public class DependencyObject : DispatcherObject
         public Action<DependencyProperty>? ValueSourceInvalidated;
         public WeakReference<FrameworkElement>? BindingMentor;
         public List<WeakReference<DependencyObject>>? BindingMentees;
-        public event Action<DependencyProperty, object?, object?>? PropertyChanged;
+        private volatile PropertyChangedHandler? _propertyChanged;
         public event Action? CssCornerRadiusChanged;
         public event Action? CssBorderChanged;
 
+        public void AddPropertyChanged(PropertyChangedHandler handler, bool reuseListeners = false)
+        {
+            lock (this)
+            {
+                var subscribers = _propertyChanged;
+                if (subscribers?.Target is PropertyChangedHandlers listeners)
+                {
+                    listeners.Append(handler);
+                    listeners.Snapshot = null;
+                }
+                else if (reuseListeners && subscribers is { HasSingleTarget: false })
+                {
+                    listeners = new PropertyChangedHandlers(this);
+                    listeners.Append(subscribers);
+                    listeners.Append(handler);
+                    _propertyChanged = listeners.Notify;
+                }
+                else
+                {
+                    _propertyChanged = subscribers + handler;
+                }
+            }
+        }
+
+        public void RemovePropertyChanged(PropertyChangedHandler handler)
+        {
+            lock (this)
+            {
+                var subscribers = _propertyChanged;
+                if (subscribers?.Target is not PropertyChangedHandlers listeners)
+                    _propertyChanged = subscribers - handler;
+                else if (listeners.RemoveLast(handler))
+                {
+                    listeners.Snapshot = null;
+                    if (listeners.Count <= 2)
+                    {
+                        _propertyChanged = listeners.Count switch
+                        {
+                            0 => null,
+                            1 => listeners[0],
+                            _ => listeners[0] + listeners[1],
+                        };
+                    }
+                }
+            }
+        }
+
         public void NotifyPropertyChanged(DependencyProperty property, object? oldValue, object? newValue)
-            => PropertyChanged?.Invoke(property, oldValue, newValue);
+            => _propertyChanged?.Invoke(property, oldValue, newValue);
+
         public void NotifyCssCornerRadiusChanged() => CssCornerRadiusChanged?.Invoke();
         public void NotifyCssBorderChanged() => CssBorderChanged?.Invoke();
+    }
+
+    private sealed class PropertyChangedHandlers(OptionalState owner) : List<PropertyChangedHandler>
+    {
+        public volatile PropertyChangedHandler[]? Snapshot;
+
+        public void Notify(DependencyProperty property, object? oldValue, object? newValue)
+        {
+            // Rebinding can replace many subscriptions between property changes.
+            // Publish one snapshot on demand and keep it valid for reentrant callbacks.
+            var snapshot = Snapshot ?? CaptureListeners();
+            foreach (var handler in snapshot)
+                handler(property, oldValue, newValue);
+        }
+
+        private PropertyChangedHandler[] CaptureListeners()
+        {
+            lock (owner)
+                return Snapshot ??= ToArray();
+        }
+
+        public void Append(PropertyChangedHandler handler)
+        {
+            foreach (var callback in Delegate.EnumerateInvocationList(handler))
+                Add(callback);
+        }
+
+        public bool RemoveLast(PropertyChangedHandler handler)
+        {
+            if (handler.HasSingleTarget)
+            {
+                int index = LastIndexOf(handler);
+                if (index < 0) return false;
+                RemoveAt(index);
+                return true;
+            }
+
+            var callbacks = handler.GetInvocationList();
+            for (int start = Count - callbacks.Length; start >= 0; start--)
+            {
+                int matched = 0;
+                while (matched < callbacks.Length && this[start + matched].Equals(callbacks[matched]))
+                    matched++;
+                if (matched != callbacks.Length) continue;
+                RemoveRange(start, callbacks.Length);
+                return true;
+            }
+
+            return false;
+        }
     }
 
     private OptionalState EnsureOptionalState()
@@ -190,9 +363,13 @@ public class DependencyObject : DispatcherObject
     /// </summary>
     internal event Action<DependencyProperty, object?, object?>? PropertyChangedInternal
     {
-        add { if (value is not null) EnsureOptionalState().PropertyChanged += value; }
-        remove { if (_optionalState is { } state) state.PropertyChanged -= value; }
+        add { if (value is not null) EnsureOptionalState().AddPropertyChanged(value); }
+        remove { if (value is not null) _optionalState?.RemovePropertyChanged(value); }
     }
+
+    internal void AddBindingPropertyChangedHandler(PropertyChangedHandler handler) =>
+        EnsureOptionalState().AddPropertyChanged(handler, reuseListeners: true);
+
     internal event Action<DependencyProperty>? ValueSourceInvalidatedInternal
     {
         add { if (value is not null) EnsureOptionalState().ValueSourceInvalidated += value; }
@@ -222,12 +399,12 @@ public class DependencyObject : DispatcherObject
     }
 
     internal DependencyValueStore.Layer? GetEffectiveValueLayer(DependencyProperty property)
-        => _valueStore is { } store && store.TryGetEffectiveLayer(property, out var layer) ? layer : null;
+        => GetValueStore(property) is { } store && store.TryGetEffectiveLayer(property, out var layer) ? layer : null;
 
     internal bool TryGetValueWithoutCss(DependencyProperty property, out object? value)
     {
         ArgumentNullException.ThrowIfNull(property);
-        if (_valueStore is { } store) return store.TryGetWithoutCss(property, out value);
+        if (GetValueStore(property) is { } store) return store.TryGetWithoutCss(property, out value);
         value = null;
         return false;
     }
@@ -372,7 +549,7 @@ public class DependencyObject : DispatcherObject
             return default;
         AnimatedPropertyValue? animation = null;
         _optionalState?.AnimatedValues?.TryGetValue(dp, out animation);
-        return new(true, _valueStore?.CaptureProperty(dp) ?? default, animation);
+        return new(true, GetValueStore(dp)?.CaptureProperty(dp) ?? default, animation);
     }
 
     private object? GetValueAfterMutation(DependencyProperty dp, ValueMutationState state, bool baseValue = false)
@@ -382,7 +559,7 @@ public class DependencyObject : DispatcherObject
         {
             if (state.CanReject)
             {
-                var store = _valueStore ??= new DependencyValueStore();
+                var store = GetValueStore() ?? (_valueStore = new DependencyValueStore());
                 store.RestoreProperty(dp, state.Entry);
                 if (store.Count == 0) _valueStore = null;
                 if (state.Animation is null)
@@ -420,7 +597,7 @@ public class DependencyObject : DispatcherObject
     {
         ArgumentNullException.ThrowIfNull(dp);
         object? value;
-        if (!dp.MayCoerce)
+        if (!dp.MayCoerceOnRead(this))
         {
             // Layout only needs the effective value. Avoid constructing the
             // diagnostic ValueState and probing binding/expression flags on
@@ -432,7 +609,7 @@ public class DependencyObject : DispatcherObject
                      (source != BaseValueSource.Default || !dp.MayInherit))
                 value = stored;
             else
-                value = dp.MayInherit
+                value = dp.InheritanceVersion != 0 && dp.MayInherit
                     ? GetUncoercedBaseValueInternal(dp).value
                     : dp.GetEffectiveDefaultValue(GetType());
         }
@@ -557,7 +734,7 @@ public class DependencyObject : DispatcherObject
     public bool HasLocalValue(DependencyProperty dp)
     {
         ArgumentNullException.ThrowIfNull(dp);
-        return _valueStore?.ContainsLayer(dp, DependencyValueStore.Layer.Local) == true;
+        return GetValueStore(dp)?.ContainsLayer(dp, DependencyValueStore.Layer.Local) == true;
     }
 
     /// <summary>
@@ -568,7 +745,7 @@ public class DependencyObject : DispatcherObject
     public object? ReadLocalValue(DependencyProperty dp)
     {
         ArgumentNullException.ThrowIfNull(dp);
-        if (_valueStore?.TryGetLayer(
+        if (GetValueStore(dp)?.TryGetLayer(
                 dp,
                 DependencyValueStore.Layer.Local,
                 out var value,
@@ -710,7 +887,7 @@ public class DependencyObject : DispatcherObject
         // StyleSetter/StyleTrigger layer where it stays shadowed by the CSS layer. Write back to
         // the owning CSS layer instead — the next CSS re-evaluation overwrites it, matching the
         // "style reapplication overwrites SetCurrentValue" semantics.
-        if (_valueStore is { } cssProbe &&
+        if (GetValueStore(dp) is { } cssProbe &&
             cssProbe.TryGetEffectiveLayer(dp, out var effectiveLayer))
         {
             if (effectiveLayer == DependencyValueStore.Layer.CssBase)
@@ -1044,27 +1221,33 @@ public class DependencyObject : DispatcherObject
         // 无条件写入：非展开期 epoch 为 0，写 0 等于把戳清掉，下次展开不会误判为已算过。
         _bindingReactivationEpoch = t_currentBindingReactivationEpoch;
 
-        if (_optionalState?.Bindings is { } bindings)
+        if (_optionalState?.Bindings is { Count: > 0 } bindings)
         {
             // Updating a target can run property callbacks that replace bindings
-            // on this same object. Ignore retired expressions from the snapshot.
-            foreach (var (property, expression) in bindings.ToArray())
+            // on this same object. Keep a separate snapshot for each call.
+            int count = bindings.Count;
+            var pool = ArrayPool<KeyValuePair<DependencyProperty, BindingExpressionBase>>.Shared;
+            var snapshot = pool.Rent(count);
+            try
             {
-                if (_optionalState?.Bindings?.TryGetValue(property, out var current) != true || !ReferenceEquals(current, expression))
-                    continue;
-                expression.OnTreeContextChanged();
-                if (_optionalState?.Bindings?.TryGetValue(property, out current) != true || !ReferenceEquals(current, expression))
-                    continue;
-                // Only reactivate if not already active (deferred bindings that couldn't activate earlier)
-                if (!expression.IsActive)
+                ((ICollection<KeyValuePair<DependencyProperty, BindingExpressionBase>>)bindings).CopyTo(snapshot, 0);
+                for (int index = 0; index < count; index++)
                 {
-                    expression.Activate();
+                    var (property, expression) = snapshot[index];
+                    if (_optionalState?.Bindings?.TryGetValue(property, out var current) != true || !ReferenceEquals(current, expression))
+                        continue;
+                    expression.OnTreeContextChanged();
+                    if (_optionalState?.Bindings?.TryGetValue(property, out current) != true || !ReferenceEquals(current, expression))
+                        continue;
+                    if (expression.IsActive)
+                        expression.UpdateTarget();
+                    else
+                        expression.Activate();
                 }
-                else
-                {
-                    // For already active bindings, update the target to get latest value
-                    expression.UpdateTarget();
-                }
+            }
+            finally
+            {
+                pool.Return(snapshot, clearArray: true);
             }
         }
 
@@ -1154,7 +1337,7 @@ public class DependencyObject : DispatcherObject
     /// </summary>
     public LocalValueEnumerator GetLocalValueEnumerator()
     {
-        var entries = _valueStore?
+        var entries = GetValueStore()?
             .SnapshotLayer(DependencyValueStore.Layer.Local)
             .Select(static pair => new LocalValueEntry(pair.Key, pair.Value))
             .ToArray() ?? Array.Empty<LocalValueEntry>();
@@ -1179,10 +1362,7 @@ public class DependencyObject : DispatcherObject
     /// Determines whether a property currently has a locally serializable value.
     /// </summary>
     protected internal virtual bool ShouldSerializeProperty(DependencyProperty dp)
-    {
-        ArgumentNullException.ThrowIfNull(dp);
-        return _valueStore?.ContainsLayer(dp, DependencyValueStore.Layer.Local) == true;
-    }
+        => HasLocalValue(dp);
 
     /// <summary>
     /// Moves local values to the specified non-local layer.
@@ -1197,7 +1377,7 @@ public class DependencyObject : DispatcherObject
             foreach (var expression in bindings.Values)
                 expression.TargetValueLayer = source;
 
-        if (_valueStore is not { Count: > 0 } valueStore)
+        if (GetValueStore() is not { Count: > 0 } valueStore)
             return;
 
         var mappedSource = MapLayerValueSource(source);
@@ -1588,14 +1768,14 @@ public class DependencyObject : DispatcherObject
             state.IsExpression,
             state.IsAnimated,
             state.IsCoerced,
-            _valueStore?.ContainsLayer(dp, DependencyValueStore.Layer.Current) == true);
+            GetValueStore(dp)?.ContainsLayer(dp, DependencyValueStore.Layer.Current) == true);
     }
 
     internal bool HasValueAboveInherited(DependencyProperty dp)
     {
         ArgumentNullException.ThrowIfNull(dp);
         if (_optionalState?.AnimatedValues?.ContainsKey(dp) == true || _optionalState?.CssAnimatedValues?.ContainsKey(dp) == true ||
-            _valueStore?.HasAnyLayer(dp) == true)
+            GetValueStore(dp)?.HasAnyLayer(dp) == true)
             return true;
 
         return false;
@@ -1607,11 +1787,28 @@ public class DependencyObject : DispatcherObject
         out object? value)
     {
         ArgumentNullException.ThrowIfNull(dp);
-        if (_valueStore is { } store)
+        if (GetValueStore(dp) is { } store)
             return store.TryGetLayer(dp, MapStoreLayer(source), out value, out _);
 
         value = null;
         return false;
+    }
+
+    internal void SetTemplateBindingValue(DependencyProperty property, object? value)
+    {
+        // Template refresh can repeat an identical content or text assignment after the source
+        // notification already transferred it. A sole template layer cannot mask a current value.
+        if ((property.PropertyType == typeof(string) || property.PropertyType == typeof(object)) &&
+            !property.MayInherit && !property.MayCoerce && property.ValidateValueCallback is null &&
+            _optionalState?.ValueSourceInvalidated is null &&
+            GetValueStore(property)?.HasOnlyLayerValue(property, DependencyValueStore.LayerMask.ParentTemplate, value) == true &&
+            (this is not UIElement element ||
+             (!element.ShouldAutomaticallyTransition(property) && !element.HasCssTransition(property))))
+        {
+            return;
+        }
+
+        SetLayerValue(property, value, LayerValueSource.ParentTemplate);
     }
 
     internal void SetLayerValue(DependencyProperty dp, object? value, LayerValueSource source)
@@ -1702,7 +1899,7 @@ public class DependencyObject : DispatcherObject
     {
         // The store maintains the winning precedence contribution as layers mutate,
         // reducing this render/layout hot path to one property-index lookup.
-        if (_valueStore?.TryGetEffective(dp, out var value, out var source) == true)
+        if (GetValueStore(dp)?.TryGetEffective(dp, out var value, out var source) == true)
             return (value, source);
 
         // GetEffectiveDefaultValue (not the raw metadata DefaultValue) guarantees a non-nullable
@@ -1980,7 +2177,7 @@ public class DependencyObject : DispatcherObject
     // the generated CLR accessor unboxes it (e.g. (Thickness)GetValue(BorderThicknessProperty)) and
     // throws NullReferenceException during layout. Reference types and Nullable<T> accept null.
     private static bool IsNullForNonNullableValueType(DependencyProperty dp, object? value)
-        => value is null && dp.PropertyType.IsValueType && Nullable.GetUnderlyingType(dp.PropertyType) is null;
+        => value is null && !dp.AcceptsNull;
 
     private void SetLayerValueCore(DependencyProperty dp, object? value, LayerValueSource source)
     {
@@ -2025,13 +2222,14 @@ public class DependencyObject : DispatcherObject
         object? value,
         BaseValueSource currentSource = BaseValueSource.Unknown)
     {
-        (_valueStore ??= new DependencyValueStore()).SetLayer(dp, layer, value, currentSource);
+        var store = GetValueStore() ?? (_valueStore = new DependencyValueStore());
+        store.SetLayer(dp, layer, value, currentSource);
         dp.InvalidateInheritedSources();
     }
 
     private bool RemoveStoredValue(DependencyProperty dp, DependencyValueStore.Layer layer)
     {
-        var store = _valueStore;
+        var store = GetValueStore(dp);
         if (store is null || !store.RemoveLayer(dp, layer))
             return false;
 
@@ -2094,7 +2292,7 @@ public class DependencyObject : DispatcherObject
     // Transform…) 的属性几乎都经 CLR 包装器 SetValue 落到 _localValues，因此 base 克隆
     // 枚举 _localValues 即与 WPF 行为一致。返回 (dp, 原始 base 值) 包含显式 null。
     internal KeyValuePair<DependencyProperty, object?>[] GetLocalValueEntriesInternal()
-        => _valueStore?.SnapshotLayer(DependencyValueStore.Layer.Local)
+        => GetValueStore()?.SnapshotLayer(DependencyValueStore.Layer.Local)
            ?? Array.Empty<KeyValuePair<DependencyProperty, object?>>();
 
     // CloneCurrentValue / FreezeCore 需要"所有高于默认值的有效属性"集合，对应 WPF 的
@@ -2102,7 +2300,7 @@ public class DependencyObject : DispatcherObject
     // （Freezable 极少参与属性继承），但保留 SetCurrentValue 写出的 modified-default。
     internal EffectivePropertySnapshot GetEffectiveSetPropertiesInternal()
     {
-        var properties = _valueStore?.SnapshotEffectiveProperties() ?? default;
+        var properties = GetValueStore()?.SnapshotEffectiveProperties() ?? default;
         // 值仓里的键已经唯一；没有动画时无需再建集合和复制数组。
         if (_optionalState?.AnimatedValues is not { Count: > 0 } animatedValues)
             return properties;

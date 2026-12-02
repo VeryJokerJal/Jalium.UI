@@ -327,6 +327,7 @@ public:
         uint64_t* graveyard) override;
     uint64_t DebugDevicePointer() override;
     bool DebugInOffscreenCapture() override;
+    uint32_t DebugActiveColorSampleCount() const;
 
 private:
     struct Impl;

@@ -25,11 +25,14 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
     }
 
     private const int MaxTextWidthCacheEntries = 256;
+    private const int MaxRetainedLayoutLines = 16;
     private static readonly SolidColorBrush s_defaultSelectionBrush = new(Color.FromArgb(180, 0x1E, 0x79, 0x3F));
 
     private readonly Dictionary<string, TextMeasurementCacheEntry> _textWidthCache = new(StringComparer.Ordinal);
     private InlineCollection? _inlines;
     private List<InlineDecorationRange>? _inlineDecorationRanges;
+    // Callers only inspect the ranges. Plain text never needs a per-layout list.
+    private static readonly List<InlineTextRange> s_emptyInlineTextRanges = [];
     private List<InlineTextRange>? _inlineTextRanges;
     private string _displayText = string.Empty;
     private bool _synchronizingTextAndInlines;
@@ -908,7 +911,9 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
             return PhysicalTextSize(new Size(Math.Max(0, horizontalPadding), Math.Max(0, verticalPadding)));
         }
 
-        EnsureLayout(GetLayoutConstraintWidth(availableSize.Width),
+        var wrapping = EffectiveTextWrapping();
+        var contentWidth = GetContentWidth(availableSize.Width, insets);
+        EnsureLayout(GetLayoutConstraintWidth(availableSize.Width, wrapping, contentWidth),
             intrinsic: availableSize.Width == 0 && (UsesCssWrapMode() || CssIntrinsicMeasure || cssBody));
         if (CssLineClampLayout.Limit(this) is { Count: 0 }) return default;
 
@@ -917,7 +922,7 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
         for (int i = 0; i < _layoutLines.Count; i++)
         {
             var line = _layoutLines[i];
-            var indent = ResolveTextIndent(line.IndentApplies, GetContentWidth(availableSize.Width));
+            var indent = ResolveTextIndent(line.IndentApplies, contentWidth);
             maxLineWidth = Math.Max(maxLineWidth,
                 line.Width + Math.Max(0, indent) + line.StartPadding + line.EndPadding);
             measuredLineHeight += line.Height;
@@ -929,9 +934,9 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
         var measuredWidth = maxLineWidth + horizontalPadding + measurementSlack;
         var measuredHeight = Math.Max(measuredLineHeight, GetLineHeight()) + verticalPadding + measurementSlack;
 
-        if (TextTrimming != TextTrimming.None &&
-            EffectiveTextWrapping() == TextWrapping.NoWrap &&
-            !double.IsInfinity(availableSize.Width))
+        if (wrapping == TextWrapping.NoWrap &&
+            !double.IsInfinity(availableSize.Width) &&
+            TextTrimming != TextTrimming.None)
         {
             measuredWidth = Math.Min(measuredWidth, availableSize.Width);
         }
@@ -1041,6 +1046,9 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
             var fontWeight = FontWeight.ToOpenTypeWeight();
             var fontStyle = FontStyle.ToOpenTypeStyle();
             var fontStretch = FontStretch.ToOpenTypeStretch();
+            var trimming = TextTrimming;
+            if (trimming != TextTrimming.None && EffectiveTextWrapping() != TextWrapping.NoWrap)
+                trimming = TextTrimming.None;
 
             _cachedFormattedLines ??= new List<FormattedText>(_layoutLines.Count);
             _cachedFormattedLines.Clear();
@@ -1065,32 +1073,17 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
                 var formattedText = line.FormattedText ?? new FormattedText(
                     PaintSlice(line.StartIndex, line.Length),
                     fontFamily,
-                    fontSize)
+                    fontSize, initializeApproximateMetrics: false)
                 {
-                    Foreground = Foreground,
-                    // Each _layoutLines entry is already a final, pre-broken visual
-                    // line (wrapping was decided in FindWrapLength). Render it with
-                    // no wrapping constraint so DirectWrite can never re-break the
-                    // fragment onto a hidden second row that MaxTextHeight = lineHeight
-                    // would clip — the symptom behind "viewer with" collapsing to a
-                    // clipped first line. Horizontal alignment is applied separately
-                    // via GetLineOriginX, so MaxTextWidth only governs wrapping here;
-                    // genuine overflow (the rare single-word-too-long fallback) is
-                    // clipped at the edge by the OnRender PushClip — visible, not
-                    // silently swallowed.
-                    MaxTextWidth = double.MaxValue,
-                    MaxTextHeight = TextPaintHeight(line),
                     FontWeight = fontWeight,
                     FontStyle = fontStyle,
-                    FontStretch = fontStretch,
-                    Trimming = EffectiveTextWrapping() == TextWrapping.NoWrap ? TextTrimming : TextTrimming.None
+                    FontStretch = fontStretch
                 };
-                // Layout already measured this exact fragment. Reuse that object
-                // and add only the drawing-specific constraints here.
+                // The layout already broke this fragment into a visual line.
+                // An unbounded paint width keeps the backend from wrapping it again.
                 formattedText.Foreground = Foreground;
-                formattedText.MaxTextWidth = double.MaxValue;
-                formattedText.MaxTextHeight = TextPaintHeight(line);
-                formattedText.Trimming = EffectiveTextWrapping() == TextWrapping.NoWrap ? TextTrimming : TextTrimming.None;
+                formattedText.SetLayoutConstraints(double.MaxValue, TextPaintHeight(line));
+                formattedText.Trimming = trimming;
                 // Pull TextOptions.{TextRenderingMode,TextFormattingMode,TextHintingMode}
                 // off the TextBlock so the native glyph atlas can honour per-element
                 // overrides. Defaults are Auto/Ideal/Auto — same effective behaviour
@@ -1160,7 +1153,7 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
             }
         }
         var totalDecorationInlineSize = decorationSizePrefix?[^1] ?? -1;
-        var inlineInsetWidths = new Dictionary<TextElement, double[]>(ReferenceEqualityComparer.Instance);
+        Dictionary<TextElement, double[]>? inlineInsetWidths = null;
         for (int i = 0; i < _cachedFormattedLines.Count; i++)
         {
             var line = _layoutLines[i];
@@ -1212,12 +1205,34 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
                     i == firstDecoratedLine, i == lastDecoratedLine,
                     inlineSizeBefore, inlineSizeAfter);
                 DrawInlineTextDecorations(dc, line, lineOriginX, currentY, line.Height,
-                    i, inlineInsetWidths);
+                    i, ref inlineInsetWidths);
                 DrawTextEmphasis(dc,line,lineOriginX,currentY);
             }
-            if (TryDrawInlineTextShadows(dc, line, lineOriginX, currentY,
-                    DrawLineContent))
+            if (GetInlineShadowSegments(dc, line) is { } shadowSegments)
+            {
+                var height = Math.Max(1, line.Height);
+                var bounds = new Rect(0, currentY - height,
+                    Math.Max(1, TextContentSize.Width), 3 * height);
+                foreach (var segment in shadowSegments)
+                {
+                    if (segment.Effect?.HasEffect != true) continue;
+                    var left = GetInlineBoundaryX(line, lineOriginX, segment.Start);
+                    var right = GetInlineBoundaryX(line, lineOriginX, segment.End);
+                    if (right <= left) continue;
+                    var capture = CssTextShadowPainter.Begin(dc, segment.Effect, bounds, shadowsOnly: true);
+                    if (capture is null) continue;
+                    dc.PushClip(new RectangleGeometry(new Rect(left, currentY - height, right - left, 3 * height)));
+                    try { DrawLineContent(); }
+                    finally
+                    {
+                        dc.Pop();
+                        capture.Value.End();
+                    }
+                }
+                // Paint the glyphs and their decorations above all of their shadows.
+                DrawLineContent();
                 continue;
+            }
             var shadowCapture = CssTextShadowPainter.Begin(dc, this,
                 new Rect(0, currentY - line.Height, Math.Max(1, TextContentSize.Width),
                     3 * Math.Max(1, line.Height)));
@@ -1304,12 +1319,12 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
 
     private List<InlineTextRange> GetInlineTextRanges()
     {
+        if (_inlines is null) return s_emptyInlineTextRanges;
         if (_inlineTextRanges is not null) return _inlineTextRanges;
         var ranges = new List<InlineTextRange>();
         var offset = 0;
-        if (_inlines is not null)
-            foreach (var inline in _inlines)
-                CollectInlineTextRanges(inline, ref offset, ranges);
+        foreach (var inline in _inlines)
+            CollectInlineTextRanges(inline, ref offset, ranges);
         return _inlineTextRanges = ranges;
     }
 
@@ -1432,7 +1447,7 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
 
     private void DrawInlineTextDecorations(DrawingContext context, in TextLayoutLine line,
         double lineOriginX, double lineY, double lineHeight,
-        int lineIndex, Dictionary<TextElement, double[]> insetWidthCache)
+        int lineIndex, ref Dictionary<TextElement, double[]>? insetWidthCache)
     {
         if ((_inlines is null && this is not InlineSourceText) || line.Length == 0 ||
             line.Width + line.HangingStart + line.HangingEnd <= 0) return;
@@ -1480,7 +1495,7 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
                             (CssTextDecorationProperties.UnderlinePosition(range.Source) & CssTextUnderlinePosition.Under) != 0
                                 ? GetInlineDecorationUnderEdge(line, start, end, baseline, lineY)
                                 : lineY + line.GlyphHeight;
-                        var prefix = GetInlineDecorationSizePrefix(range, insetWidthCache);
+                        var prefix = GetInlineDecorationSizePrefix(range, ref insetWidthCache);
                         CssTextDecorationPainter.Draw(context, range.Source, this, brush,
                             range.CssLines, startX, endX, sourceLineTop, baseline, sourceFontSize,
                             underEdge, prefix?[^1] ?? -1,
@@ -1513,10 +1528,11 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
     }
 
     private double[]? GetInlineDecorationSizePrefix(in InlineDecorationRange range,
-        Dictionary<TextElement, double[]> cache)
+        ref Dictionary<TextElement, double[]>? cache)
     {
         if (CssTextDecorationProperties.Inset(range.Source) == CssTextDecorationInset.Zero)
             return null;
+        cache ??= new(ReferenceEqualityComparer.Instance);
         if (cache.TryGetValue(range.Source, out var prefix)) return prefix;
         prefix = new double[_layoutLines.Count + 1];
         for (var index = 0; index < _layoutLines.Count; index++)
@@ -2345,7 +2361,7 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
 
         var visibleLength = line.Length;
         var fragmented = _usesInlineFontLayout;
-        if (TryGetTrimmedLine(line, GetContentWidth(TextContentSize.Width), out var trimmed))
+        if (TryGetTrimmedLine(line, GetContentWidth(TextContentSize.Width), out var trimmed, measurePrefixWidth: true))
         {
             visibleLength = trimmed.PrefixLength;
             fragmented = trimmed.Fragmented;
@@ -2497,7 +2513,12 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
         _layoutRubyFontArea = CssRubyBoxMetrics.IsFontArea(this);
         ClearNativeBidiLines();
         _cssLineInkPadding = 0;
-        _layoutLines = new List<TextLayoutLine>();
+        // Recycled labels usually lay out a few lines. Keep that buffer and
+        // release larger buffers when the next layout may be much shorter.
+        if (_layoutLines.Capacity <= MaxRetainedLayoutLines)
+            _layoutLines.Clear();
+        else
+            _layoutLines = [];
         _groupAlignmentCacheWidth = double.NaN;
         RebuildTextCombine();
         RebuildVisualWhitespace();
@@ -2624,19 +2645,19 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
             TryAppendPaintWrapLines(lineStart, lineLength, hasLineBreakAfter,
                 wrapWidth, indentPercentBasis, firstLogicalLine, indent, intrinsic))
             return;
-        if (EffectiveTextWrapping() == TextWrapping.NoWrap || double.IsInfinity(wrapWidth) || wrapWidth < 0)
+        if (double.IsInfinity(wrapWidth) || wrapWidth < 0 || EffectiveTextWrapping() == TextWrapping.NoWrap)
         {
             var lineText = PaintSlice(lineStart, lineLength);
             var measurement = _usesInlineFontLayout ? default : MeasureText(lineText);
             var cssWhitespace = HasAuthoredWhiteSpace();
-            var tabOrigin = ResolveTextIndent(firstIndentApplies, indentPercentBasis) +
-                GetLineStartPadding(lineStart, lineStart + lineLength);
+            var indentOffset = ResolveTextIndent(firstIndentApplies, indentPercentBasis);
+            var tabOrigin = indentOffset + GetLineStartPadding(lineStart, lineStart + lineLength);
             var lineWidth = TryMeasureCssBidiRange(lineStart, lineLength, cssWhitespace || _countTrailingWhitespace, out var bidiWidth, tabOrigin) ? bidiWidth
                 : _usesInlineFontLayout || _hasWordSpacing || _hasLetterSpacing || _usesCapsShaping || _usesAutospaceShaping || WantsShapedJustification || ContainsPreservedTab(lineStart, lineLength)
                 ? MeasureInlineRange(lineStart, lineLength, includeTrailingWhitespace: cssWhitespace || _countTrailingWhitespace, tabOrigin: tabOrigin)
                 : cssWhitespace || _countTrailingWhitespace ? measurement.WidthIncludingTrailingWhitespace : measurement.Width;
             lineWidth = UsedCssWhitespaceAdvance(lineStart, lineLength, lineWidth,
-                wrapWidth - ResolveTextIndent(firstIndentApplies, indentPercentBasis), true, tabOrigin);
+                wrapWidth - indentOffset, true, tabOrigin);
             _layoutLines.Add(CreateTextLayoutLine(
                 lineStart,
                 lineLength,
@@ -2644,8 +2665,7 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
                 hasLineBreakAfter,
                 measurement.FormattedText,
                 indentApplies: firstIndentApplies,
-                availableWidth: wrapWidth - ResolveTextIndent(firstIndentApplies,
-                    indentPercentBasis)));
+                availableWidth: wrapWidth - indentOffset));
             return;
         }
 
@@ -3164,11 +3184,20 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
 
     private static bool UsesChineseOrJapaneseWritingSystem(string tag)
     {
-        var subtags = tag.Split('-');
-        if (subtags.Length > 1 && subtags[1].Length == 4)
-            return subtags[1] is "hant" or "hans" or "hani" or "hanb" or "bopo" or
-                "jpan" or "hrkt" or "hira" or "kana";
-        return subtags[0] is "zh" or "ja";
+        var language = tag.AsSpan();
+        var separator = language.IndexOf('-');
+        if (separator >= 0)
+        {
+            var script = language[(separator + 1)..];
+            var scriptSeparator = script.IndexOf('-');
+            if (scriptSeparator >= 0)
+                script = script[..scriptSeparator];
+            if (script.Length == 4)
+                return script is "hant" or "hans" or "hani" or "hanb" or "bopo" or
+                    "jpan" or "hrkt" or "hira" or "kana";
+            language = language[..separator];
+        }
+        return language is "zh" or "ja";
     }
 
     private static bool IsIterationMark(Rune rune) => rune.Value is
@@ -3215,20 +3244,19 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
             0xFF01 or 0xFF09 or 0xFF0C or 0xFF0E or 0xFF1A or 0xFF1B or 0xFF1F or 0xFF3D or 0xFF5D;
     }
 
-    private double GetLayoutConstraintWidth(double availableWidth)
+    private double GetLayoutConstraintWidth(double availableWidth, TextWrapping? wrapping = null,
+        double? contentWidth = null)
     {
-        if (EffectiveTextWrapping() == TextWrapping.NoWrap)
+        if (!double.IsFinite(availableWidth) || availableWidth < 0 ||
+            (wrapping ?? EffectiveTextWrapping()) == TextWrapping.NoWrap)
         {
             return double.PositiveInfinity;
         }
 
-        if (availableWidth == 0 && (UsesCssWrapMode() || CssIntrinsicMeasure || UsesCssTextBody)) return 0;
-        if (double.IsNaN(availableWidth) || double.IsInfinity(availableWidth) || availableWidth <= 0)
-        {
-            return double.PositiveInfinity;
-        }
+        if (availableWidth == 0)
+            return UsesCssWrapMode() || CssIntrinsicMeasure || UsesCssTextBody ? 0 : double.PositiveInfinity;
 
-        return GetContentWidth(availableWidth);
+        return contentWidth ?? GetContentWidth(availableWidth);
     }
 
     private bool UsesCssWrapMode()
@@ -3300,14 +3328,14 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
         };
     }
 
-    private double GetContentWidth(double width)
+    private double GetContentWidth(double width, Thickness? textInsets = null)
     {
         if (double.IsPositiveInfinity(width))
         {
             return width;
         }
 
-        var insets = GetTextInsets();
+        var insets = textInsets ?? GetTextInsets();
         return Math.Max(0, width - insets.Left - insets.Right);
     }
 
@@ -3334,24 +3362,19 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
             return default;
         }
 
-        var fontFamily = FontFamily.GetRenderingSource(this);
-        var fontSize = FontSize;
-        var fontWeight = FontWeight.ToOpenTypeWeight();
-        var fontStyle = FontStyle.ToOpenTypeStyle();
-        var fontStretch = FontStretch.ToOpenTypeStretch();
-
-        if (!string.Equals(_cachedFontFamily, fontFamily, StringComparison.Ordinal) ||
-            Math.Abs(_cachedFontSize - fontSize) > 0.001 ||
-            _cachedFontWeight != fontWeight ||
-            _cachedFontStyle != fontStyle ||
-            _cachedFontStretch != fontStretch)
+        var font = GetMeasurementFont();
+        if (!string.Equals(_cachedFontFamily, font.Family, StringComparison.Ordinal) ||
+            Math.Abs(_cachedFontSize - font.Size) > 0.001 ||
+            _cachedFontWeight != font.Weight ||
+            _cachedFontStyle != font.Style ||
+            _cachedFontStretch != font.Stretch)
         {
             _textWidthCache.Clear();
-            _cachedFontFamily = fontFamily;
-            _cachedFontSize = fontSize;
-            _cachedFontWeight = fontWeight;
-            _cachedFontStyle = fontStyle;
-            _cachedFontStretch = fontStretch;
+            _cachedFontFamily = font.Family;
+            _cachedFontSize = font.Size;
+            _cachedFontWeight = font.Weight;
+            _cachedFontStyle = font.Style;
+            _cachedFontStretch = font.Stretch;
         }
 
         if (_textWidthCache.TryGetValue(text, out var cached))
@@ -3359,13 +3382,7 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
             return cached;
         }
 
-        var formattedText = new FormattedText(text, fontFamily, fontSize)
-        {
-            FontWeight = fontWeight,
-            FontStyle = fontStyle,
-            FontStretch = fontStretch
-        };
-
+        var formattedText = font.CreateForMeasurement(text);
         double width;
         double widthIncludingTrailingWhitespace;
         if (TextMeasurement.MeasureText(formattedText) && formattedText.IsMeasured)
@@ -3377,10 +3394,10 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
         }
         else
         {
-            widthIncludingTrailingWhitespace = EstimateTextWidth(text, fontSize);
+            widthIncludingTrailingWhitespace = EstimateTextWidth(text, font.Size);
             width = EstimateTextWidth(
                 text,
-                fontSize,
+                font.Size,
                 GetTextLengthWithoutTrailingLayoutWhitespace(text));
         }
         cached = new TextMeasurementCacheEntry(
@@ -3399,6 +3416,20 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
 
         _textWidthCache[text] = cached;
         return cached;
+    }
+
+    internal MeasurementFont GetMeasurementFont() => new(FontFamily.GetRenderingSource(this), FontSize,
+        FontWeight.ToOpenTypeWeight(), FontStyle.ToOpenTypeStyle(), FontStretch.ToOpenTypeStretch());
+
+    internal readonly record struct MeasurementFont(string Family, double Size, int Weight, int Style, int Stretch)
+    {
+        // The caller immediately measures through TextMeasurement, which also supplies fallback metrics.
+        internal FormattedText CreateForMeasurement(string text) => new(text, Family, Size, initializeApproximateMetrics: Size == 0)
+        {
+            FontWeight = Weight,
+            FontStyle = Style,
+            FontStretch = Stretch,
+        };
     }
 
     /// <summary>
@@ -3560,7 +3591,7 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
         return width;
     }
 
-    private double GetLineHeight()
+    private double GetLineHeight(double? measuredFontSize = null, in TextMetrics measuredFontMetrics = default)
     {
         var contextGeneration = RenderContext.Current is { IsValid: true } context ? context.Generation : 0;
         var metricsEpoch = TextMeasurement.MetricsCacheEpoch;
@@ -3579,31 +3610,27 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
         _lineHeightMetricsEpoch = metricsEpoch;
         _lineHeightInputVersions = inputVersions;
 
-        var fontFamily = FontFamily.GetRenderingSource(this);
-        var fontSize = FontSize;
-        var naturalLineHeight = TextMeasurement.GetLineHeight(
-            fontFamily,
-            fontSize,
-            FontWeight.ToOpenTypeWeight(),
-            FontStyle.ToOpenTypeStyle());
+        var fontSize = measuredFontSize ?? FontSize;
+        var fontMetrics = measuredFontSize.HasValue ? measuredFontMetrics : TextMeasurement.GetFontMetrics(
+            FontFamily.GetRenderingSource(this), fontSize, FontWeight.ToOpenTypeWeight(), FontStyle.ToOpenTypeStyle());
         if (CssRubyBoxMetrics.IsFontArea(this))
         {
-            var fontMetrics = TextMeasurement.GetFontMetrics(fontFamily, fontSize, FontWeight.ToOpenTypeWeight(), FontStyle.ToOpenTypeStyle());
             _cachedLineHeight = CssRubyBoxMetrics.FontBounds(fontSize, fontMetrics).Height;
             return _cachedLineHeight.Value;
         }
-        if (double.IsNaN(LineHeight))
+        var naturalLineHeight = TextMeasurement.GetLineHeight(fontMetrics);
+        var explicitLineHeight = LineHeight;
+        if (double.IsNaN(explicitLineHeight))
         {
             _cachedLineHeight = naturalLineHeight;
             return naturalLineHeight;
         }
 
         var lineHeight = UsesCssLineMetrics
-            ? CssComputedLineHeightValue.LayoutBounds(this, fontSize,
-                TextMeasurement.GetFontMetrics(fontFamily, fontSize, FontWeight.ToOpenTypeWeight(), FontStyle.ToOpenTypeStyle())).Height
+            ? CssComputedLineHeightValue.LayoutBounds(this, fontSize, fontMetrics).Height
             : LineStackingStrategy == LineStackingStrategy.MaxHeight
-            ? Math.Max(naturalLineHeight, LineHeight)
-            : Math.Max(0, LineHeight);
+            ? Math.Max(naturalLineHeight, explicitLineHeight)
+            : Math.Max(0, explicitLineHeight);
         _cachedLineHeight = lineHeight;
         return lineHeight;
     }

@@ -16,6 +16,8 @@ namespace Jalium.UI.Rendering;
 /// </summary>
 public sealed class DirtyRegionAggregator
 {
+    private const int DefaultCapacity = 32;
+
     private readonly List<Rect> _rects;
     private readonly int _capacity;
     private readonly double _mergeWasteRatio;
@@ -40,7 +42,7 @@ public sealed class DirtyRegionAggregator
     /// touching — collapses anti-aliasing / margin gaps. Default 1.0.
     /// </param>
     public DirtyRegionAggregator(
-        int capacity = 32,
+        int capacity = DefaultCapacity,
         double mergeWasteRatio = 0.3,
         double adjacencyEpsilon = 1.0)
     {
@@ -162,7 +164,9 @@ public sealed class DirtyRegionAggregator
             return;
         }
 
-        var inflated = new List<Rect>(_rects.Count);
+        int count = _rects.Count;
+        Span<Rect> inflated = count <= DefaultCapacity ? stackalloc Rect[count] : new Rect[count];
+        int validCount = 0;
         foreach (var r in _rects)
         {
             var x = r.X - margin;
@@ -171,11 +175,11 @@ public sealed class DirtyRegionAggregator
             var h = r.Height + margin * 2;
             var ir = new Rect(x, y, w, h);
             if (clampBounds is { } cb) ir = Rect.Intersect(ir, cb);
-            if (!ir.IsEmpty && ir.Width > 0 && ir.Height > 0) inflated.Add(ir);
+            if (!ir.IsEmpty && ir.Width > 0 && ir.Height > 0) inflated[validCount++] = ir;
         }
 
         _rects.Clear();
-        foreach (var r in inflated) Add(r);
+        foreach (var r in inflated[..validCount]) Add(r);
     }
 
     /// <summary>
@@ -209,14 +213,17 @@ public sealed class DirtyRegionAggregator
         if (n == 0) return 0;
         if (n == 1) return _rects[0].Width * _rects[0].Height;
 
-        // Coordinate compression on Y.
-        var ys = new double[n * 2];
+        // Coordinate compression on Y. Reuse the interval buffer for every band.
+        Span<double> ys = n <= DefaultCapacity ? stackalloc double[n * 2] : new double[n * 2];
+        Span<(double Left, double Right)> intervals = n <= DefaultCapacity
+            ? stackalloc (double, double)[n]
+            : new (double, double)[n];
         for (int i = 0; i < n; i++)
         {
             ys[i * 2] = _rects[i].Y;
             ys[i * 2 + 1] = _rects[i].Y + _rects[i].Height;
         }
-        Array.Sort(ys);
+        ys.Sort();
 
         double total = 0;
         for (int i = 0; i < ys.Length - 1; i++)
@@ -228,7 +235,7 @@ public sealed class DirtyRegionAggregator
 
             // Collect active X-intervals at this Y strip and merge them in 1D
             // to get the covered horizontal length.
-            double coveredX = ComputeCoveredXLength(y0, y1);
+            double coveredX = ComputeCoveredXLength(y0, y1, intervals);
             total += coveredX * dy;
         }
         return total;
@@ -242,24 +249,24 @@ public sealed class DirtyRegionAggregator
 
     // ── Internals ──────────────────────────────────────────────────────────
 
-    private double ComputeCoveredXLength(double yLo, double yHi)
+    private double ComputeCoveredXLength(double yLo, double yHi, Span<(double Left, double Right)> intervals)
     {
         // Gather X intervals of rects that span this Y strip.
-        var intervals = new List<(double x0, double x1)>();
+        int count = 0;
         for (int i = 0; i < _rects.Count; i++)
         {
             var r = _rects[i];
             if (r.Y >= yHi || r.Y + r.Height <= yLo) continue;
-            intervals.Add((r.X, r.X + r.Width));
+            intervals[count++] = (r.X, r.X + r.Width);
         }
-        if (intervals.Count == 0) return 0;
+        if (count == 0) return 0;
 
-        intervals.Sort(static (a, b) => a.x0.CompareTo(b.x0));
+        intervals[..count].Sort(static (a, b) => a.Left.CompareTo(b.Left));
 
         double total = 0;
-        double curX0 = intervals[0].x0;
-        double curX1 = intervals[0].x1;
-        for (int i = 1; i < intervals.Count; i++)
+        double curX0 = intervals[0].Left;
+        double curX1 = intervals[0].Right;
+        for (int i = 1; i < count; i++)
         {
             var (x0, x1) = intervals[i];
             if (x0 <= curX1)

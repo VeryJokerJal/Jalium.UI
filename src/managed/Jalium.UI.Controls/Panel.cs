@@ -151,6 +151,8 @@ public abstract class Panel : FrameworkElement
 
     private int[]? _zOrderMap;
     private bool _zOrderDirty = true;
+    private int _visualChildUpdateDepth;
+    private bool _visualChildInvalidationPending;
 
     private void InvalidateZOrder()
     {
@@ -159,6 +161,33 @@ public abstract class Panel : FrameworkElement
     }
 
     internal void InvalidateCssFlowOrder() => InvalidateZOrder();
+
+    internal void BeginVisualChildUpdates() => _visualChildUpdateDepth++;
+
+    internal void EndVisualChildUpdates()
+    {
+        if (--_visualChildUpdateDepth == 0 && _visualChildInvalidationPending)
+        {
+            _visualChildInvalidationPending = false;
+            InvalidateVisual();
+        }
+    }
+
+    private void InvalidateVisualChildOrder()
+    {
+        // Layout and hit testing can still inspect the current children while
+        // a panel is recycling rows. Coalesce only the repaint request.
+        _zOrderDirty = true;
+        if (_visualChildUpdateDepth != 0)
+        {
+            SetRenderDirty();
+            _visualChildInvalidationPending = true;
+        }
+        else
+        {
+            InvalidateVisual();
+        }
+    }
 
     private int[]? _zIndexValues;
     private int[]? _cssPaintRanks;
@@ -363,18 +392,21 @@ public abstract class Panel : FrameworkElement
         base.OnRender(drawingContext);
         if (CssInlineBoxPainter.Background(this, BackgroundProperty, Background, drawingContext)) return;
 
-        if (Background == null)
+        if (Background is not { } background)
         {
             return;
         }
-        var dc = drawingContext;
-
         var renderSize = RenderSize;
         if (renderSize.Width <= 0 || renderSize.Height <= 0)
         {
             return;
         }
 
+        DrawPanelBackground(drawingContext, background, renderSize);
+    }
+
+    private void DrawPanelBackground(DrawingContext drawingContext, Brush background, Size renderSize)
+    {
         var bounds = new Rect(renderSize);
         var (border, padding) = CssBoxMetrics.BackgroundInsets(this,
             CssLayout?.ContainingWidthCache ?? renderSize.Width);
@@ -383,12 +415,12 @@ public abstract class Panel : FrameworkElement
         var rounded = cssRadius is null ? null : new CssRoundedRectangleGeometry(bounds, radii);
         void DrawShape(Brush brush)
         {
-            if (rounded is null) dc.DrawRectangle(brush, null, bounds);
-            else dc.DrawGeometry(brush, null, rounded);
+            if (rounded is null) drawingContext.DrawRectangle(brush, null, bounds);
+            else drawingContext.DrawGeometry(brush, null, rounded);
         }
-        if (!CssBackgroundPainter.TryDraw(this, BackgroundProperty, Background, dc,
+        if (!CssBackgroundPainter.TryDraw(this, BackgroundProperty, background, drawingContext,
                 bounds, radii, border, padding, DrawShape))
-            DrawShape(Background);
+            DrawShape(background);
     }
 
     /// <inheritdoc />
@@ -420,7 +452,7 @@ public abstract class Panel : FrameworkElement
     internal void AddVisualChildInternal(UIElement child)
     {
         AddVisualChild(child);
-        InvalidateZOrder();
+        InvalidateVisualChildOrder();
     }
 
     /// <summary>
@@ -446,7 +478,7 @@ public abstract class Panel : FrameworkElement
     internal void RemoveVisualChildInternal(UIElement child)
     {
         RemoveVisualChild(child);
-        InvalidateZOrder();
+        InvalidateVisualChildOrder();
     }
 }
 
@@ -760,12 +792,27 @@ public class UIElementCollection : System.Collections.IList
     /// <summary>
     /// Returns the index of a specific element.
     /// </summary>
-    public virtual int IndexOf(UIElement item) => _items.FindIndex(child => ReferenceEquals(child, item));
+    public virtual int IndexOf(UIElement item)
+    {
+        for (int i = 0; i < _items.Count; i++)
+        {
+            if (ReferenceEquals(_items[i], item))
+                return i;
+        }
+
+        return -1;
+    }
 
     /// <summary>
     /// Inserts an element at the specified index.
     /// </summary>
-    public virtual void Insert(int index, UIElement item)
+    public virtual void Insert(int index, UIElement item) => InsertCore(index, item, invalidateMeasure: true);
+
+    // The panel's active measure will consume this child. Keep tree and paint
+    // notifications while omitting the redundant invalidation of the panel.
+    internal void InsertDuringMeasure(int index, UIElement item) => InsertCore(index, item, invalidateMeasure: false);
+
+    private void InsertCore(int index, UIElement item, bool invalidateMeasure)
     {
         ArgumentNullException.ThrowIfNull(item);
         if (!PrepareIncomingChild(item)) return; // already our child — idempotent no-op
@@ -779,7 +826,8 @@ public class UIElementCollection : System.Collections.IList
         else
         {
             AddVisualChild(item, batch: false);
-            _parent.InvalidateMeasure();
+            if (invalidateMeasure)
+                _parent.InvalidateMeasure();
         }
     }
 
@@ -808,13 +856,18 @@ public class UIElementCollection : System.Collections.IList
     /// <summary>
     /// Removes the element at the specified index.
     /// </summary>
-    public virtual void RemoveAt(int index)
+    public virtual void RemoveAt(int index) => RemoveAtCore(index);
+
+    // The running measure already excludes this child and updates its extent.
+    internal void RemoveAtDuringMeasure(int index) => RemoveAtCore(index, invalidateMeasure: false);
+
+    private void RemoveAtCore(int index, bool invalidateMeasure = true)
     {
         var item = _items[index];
         _items.RemoveAt(index);
         RemoveVisualChild(item);
         ClearLogicalParent(item);
-        if (!IsBatchUpdating) _parent.InvalidateMeasure();
+        if (invalidateMeasure && !IsBatchUpdating) _parent.InvalidateMeasure();
     }
 
     /// <summary>Removes up to <paramref name="count"/> elements starting at the given index.</summary>
@@ -836,7 +889,14 @@ public class UIElementCollection : System.Collections.IList
             return;
         }
 
-        UIElement[] removed = _items.GetRange(index, count).ToArray();
+        if (count == 1)
+        {
+            RemoveAtCore(index);
+            return;
+        }
+
+        var removed = new UIElement[count];
+        _items.CopyTo(index, removed, 0, count);
         _items.RemoveRange(index, count);
         foreach (UIElement element in removed)
         {

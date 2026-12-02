@@ -160,14 +160,18 @@ internal static class CssReplacedContent
     {
         if (visual is not FrameworkElement owner || !(IsActive(owner) || CssContainmentProperties.IsContentSkipped(owner))) return false;
         var property = CssDependencyPropertyLookup.Find(owner.GetType(), "Background");
-        var background = property is null ? null : owner.GetValue(property) as Brush;
-        if (background is null) return true;
+        if (property is not null && owner.GetValue(property) is Brush background)
+            PaintBackground(owner, property, background, context);
+        return true;
+    }
+
+    private static void PaintBackground(FrameworkElement owner, DependencyProperty property, Brush background, DrawingContext context)
+    {
         var radii = Radii(owner);
         var geometry = new CssRoundedRectangleGeometry(new(owner.RenderSize), radii);
         void Shape(Brush brush) => context.DrawGeometry(brush, null, geometry);
         var (border, padding) = CssBoxMetrics.BackgroundInsets(owner, owner.CssLayout?.ContainingWidthCache ?? owner.RenderSize.Width);
-        if (!CssBackgroundPainter.TryDraw(owner, property!, background, context, new(owner.RenderSize), radii, border, padding, Shape)) Shape(background);
-        return true;
+        if (!CssBackgroundPainter.TryDraw(owner, property, background, context, new(owner.RenderSize), radii, border, padding, Shape)) Shape(background);
     }
     internal static bool Border(Visual visual, DrawingContext context)
     {

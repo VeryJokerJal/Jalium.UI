@@ -16,7 +16,7 @@ public class PopupWindowRenderSchedulingTests
     private const int RenderFlag_DirtyBetween = 1 << 3;
 
     [Fact]
-    public void InvalidateWindow_BanksDirtyUntilFrameStartingSchedulesRender()
+    public void InvalidateWindow_BanksDirtyUntilFrameReadySchedulesRender()
     {
         var parentWindow = new Window
         {
@@ -36,7 +36,7 @@ public class PopupWindowRenderSchedulingTests
             Assert.True(HasRenderFlag(popupWindow, RenderFlag_DirtyBetween));
             Assert.False(HasRenderFlag(popupWindow, RenderFlag_Scheduled));
 
-            InvokePrivateMethod(popupWindow, "OnFrameStarting");
+            InvokePrivateMethod(popupWindow, "OnFrameReady");
 
             Assert.False(HasRenderFlag(popupWindow, RenderFlag_DirtyBetween));
             Assert.True(HasRenderFlag(popupWindow, RenderFlag_Scheduled));
@@ -62,7 +62,7 @@ public class PopupWindowRenderSchedulingTests
 
         SetPrivateField(popupWindow, "_hwnd", new nint(0x2205));
         popupWindow.InvalidateWindow();
-        InvokePrivateMethod(popupWindow, "OnFrameStarting");
+        InvokePrivateMethod(popupWindow, "OnFrameReady");
 
         var generation = GetPrivateField<int>(popupWindow, "_renderLifecycleGeneration");
         var operation = GetPrivateField<DispatcherOperation>(popupWindow, "_scheduledRenderOperation");
@@ -100,7 +100,7 @@ public class PopupWindowRenderSchedulingTests
         SetPrivateField(popupWindow, "_hwnd", hwnd);
         popupWindows.Add(hwnd, popupWindow);
         popupWindow.InvalidateWindow();
-        InvokePrivateMethod(popupWindow, "OnFrameStarting");
+        InvokePrivateMethod(popupWindow, "OnFrameReady");
 
         var generation = GetPrivateField<int>(popupWindow, "_renderLifecycleGeneration");
         var operation = GetPrivateField<DispatcherOperation>(popupWindow, "_scheduledRenderOperation");

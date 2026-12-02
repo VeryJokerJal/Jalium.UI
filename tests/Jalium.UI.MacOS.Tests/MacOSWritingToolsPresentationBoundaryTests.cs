@@ -26,6 +26,17 @@ public sealed class MacOSWritingToolsPresentationBoundaryTests
             var clipped = new FormattedText(source.Text[5..12], "Helvetica Neue", 18);
             MacOSWritingToolsPresentation.ApplyGlyphRanges(owner, clipped, 5);
             Assert.Equal(new uint[] { 0, 7 }, clipped.GlyphRanges);
+
+            var retained = new FormattedText(source.Text[5..12], "Helvetica Neue", 18);
+            var filtered = MacOSWritingToolsPresentation.WithGlyphRanges(owner, retained, 5);
+            Assert.NotSame(retained, filtered);
+            Assert.Equal(2, filtered.GlyphVisibility);
+            Assert.Equal(clipped.GlyphRanges, filtered.GlyphRanges);
+            Assert.Equal(0, retained.GlyphVisibility);
+            Assert.Null(retained.GlyphRanges);
+
+            MacOSWritingToolsPresentation.Clear(owner);
+            Assert.Same(retained, MacOSWritingToolsPresentation.WithGlyphRanges(owner, retained, 5));
         }
         finally { MacOSWritingToolsPresentation.Clear(owner); }
     }

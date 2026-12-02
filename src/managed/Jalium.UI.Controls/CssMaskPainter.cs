@@ -101,9 +101,20 @@ internal static class CssMaskPainter
         {
             defaultBox = new Rect(owner.RenderSize);
         }
-        var bounds = images.Brushes.Any(brush => brush is ImageBrush { ImageSource: SvgMaskImage }) ||
-            Enumerable.Range(0, images.Brushes.Length).Any(i => clips.At(i) == CssMaskBox.NoClip)
-            ? capture : defaultBox;
+        var bounds = defaultBox;
+        if (images.Brushes.Any(static brush => brush is ImageBrush { ImageSource: SvgMaskImage }))
+        {
+            bounds = capture;
+        }
+        else
+        {
+            for (var i = 0; i < images.Brushes.Length; i++)
+            {
+                if (clips.At(i) != CssMaskBox.NoClip) continue;
+                bounds = capture;
+                break;
+            }
+        }
         if (CssMaskBorderProperties.Active(owner))
         {
             var border = CssBoxMetrics.BackgroundInsets(owner, owner.RenderSize.Width).Border;

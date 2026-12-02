@@ -299,6 +299,7 @@ public sealed class InkLayerBitmapContextLifetimeTests : IDisposable
             }));
 
         Assert.True(nativeUseEntered.Wait(TimeSpan.FromSeconds(10)));
+        using var paragraphLease = Assert.IsType<NativeTextFormat.NativeLease>(format.RetainForParagraph());
 
         var disposals = Enumerable.Range(0, 8)
             .Select(_ => Task.Run(format.Dispose))
@@ -310,9 +311,15 @@ public sealed class InkLayerBitmapContextLifetimeTests : IDisposable
         Assert.Equal(nativeContextHandle, context.Handle);
         Assert.Equal(1, GetActiveResourceCount(context));
 
+        Assert.Null(format.RetainForParagraph());
+        Assert.Throws<ObjectDisposedException>(() => format.InvokeWithNativeUseForTesting(_ => { }));
+
         releaseNativeUse.Set();
         await inFlightUse.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(paragraphLease.Handle, format.Handle);
+        Assert.Equal(nativeContextHandle, context.Handle);
 
+        paragraphLease.Dispose();
         Assert.Equal(nint.Zero, format.Handle);
         Assert.Equal(nint.Zero, context.Handle);
         Assert.Equal(0, GetActiveResourceCount(context));

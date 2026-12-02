@@ -9,6 +9,33 @@ namespace Jalium.UI.Tests;
 public sealed class CssStateInvalidationTests
 {
     [Fact]
+    public void ReentrantCssFlushPreservesOtherNodesInTheOuterBatch()
+    {
+        var first = new Border();
+        var nested = new Border();
+        var last = new Border();
+        foreach (var border in new[] { first, nested, last })
+            Css.SetStyleSheet(border, ".changed { opacity: .4; }");
+        Flush();
+
+        double nestedOpacity = 0;
+        first.PropertyChangedInternal += (property, _, _) =>
+        {
+            if (property != UIElement.OpacityProperty) return;
+            Css.SetClass(nested, "changed");
+            CssEvaluationScheduler.FlushIfPending(nested.Dispatcher);
+            nestedOpacity = nested.Opacity;
+        };
+        Css.SetClass(first, "changed");
+        Css.SetClass(last, "changed");
+        Flush();
+
+        Assert.Equal(.4, first.Opacity);
+        Assert.Equal(.4, nestedOpacity);
+        Assert.Equal(.4, last.Opacity);
+    }
+
+    [Fact]
     public void UnrelatedAttributeSelectorDoesNotRecascadeWindowWhenScrollbarMoves()
     {
         var root = new StackPanel();

@@ -760,6 +760,7 @@ public static class TypeConverterRegistry
             [typeof(Color)] = new ColorConverter(),
             [typeof(GridLength)] = new GridLengthConverter(),
             [typeof(DataGridLength)] = new ComponentModelValueConverter(new DataGridLengthConverter()),
+            [typeof(VirtualizationCacheLength)] = new ComponentModelValueConverter(new VirtualizationCacheLengthConverter()),
             [typeof(RowDefinitionCollection)] = new RowDefinitionCollectionConverter(),
             [typeof(ColumnDefinitionCollection)] = new ColumnDefinitionCollectionConverter(),
             [typeof(HorizontalAlignment)] = new HorizontalAlignmentConverter(),

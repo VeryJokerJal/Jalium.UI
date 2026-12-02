@@ -980,7 +980,7 @@ internal sealed class DeferredTemplateBindingExpression : BindingExpressionBase
             return;
         }
 
-        Target.SetLayerValue(TargetProperty, effectiveValue, DependencyObject.LayerValueSource.ParentTemplate);
+        Target.SetTemplateBindingValue(TargetProperty, effectiveValue);
         TransferCssRadius();
         TransferCssBorder();
     }

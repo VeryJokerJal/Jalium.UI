@@ -16,9 +16,113 @@
 #include <limits>
 #include <vector>
 #include <unordered_map>
+#include <type_traits>
 #pragma comment(lib, "d3dcompiler.lib")
 
 namespace jalium {
+
+struct D3D12PipelineCompilation {
+    ComPtr<ID3D12PipelineState> pipeline;
+    HRESULT result = E_FAIL;
+    std::atomic<bool> completed{false};
+};
+
+namespace {
+constexpr wchar_t kEffectPipelineReadyMessage[] = L"Jalium.UI.D3D12.EffectPipelineReady";
+
+template<class Description>
+HRESULT CreateEffectPipeline(ID3D12Device* device, const Description& description,
+    ComPtr<ID3D12PipelineState>& pipeline)
+{
+    if constexpr (std::is_same_v<Description, D3D12_GRAPHICS_PIPELINE_STATE_DESC>)
+        return device->CreateGraphicsPipelineState(&description, IID_PPV_ARGS(&pipeline));
+    else
+        return device->CreateComputePipelineState(&description, IID_PPV_ARGS(&pipeline));
+}
+
+template<class Description>
+struct EffectPipelineRequest {
+    std::shared_ptr<D3D12PipelineCompilation> compilation;
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12RootSignature> rootSignature;
+    Description description;
+    HWND window;
+    HANDLE token;
+    UINT message;
+    HMODULE module = nullptr;
+
+    static void CALLBACK Run(PTP_CALLBACK_INSTANCE instance, void* context)
+    {
+        std::unique_ptr<EffectPipelineRequest> request(static_cast<EffectPipelineRequest*>(context));
+        if (request->module)
+            FreeLibraryWhenCallbackReturns(instance, request->module);
+        CallbackMayRunLong(instance);
+
+        auto& compilation = *request->compilation;
+        compilation.result =
+            CreateEffectPipeline(request->device.Get(), request->description, compilation.pipeline);
+        compilation.completed.store(true, std::memory_order_release);
+
+        // The owner can close during compilation. Its HWND token also guards
+        // against a notification reaching a newly created window on reuse.
+        while (GetPropW(request->window, kEffectPipelineReadyMessage) == request->token) {
+            if (PostMessageW(request->window, request->message,
+                    reinterpret_cast<WPARAM>(request->token), 0) ||
+                GetLastError() != ERROR_NOT_ENOUGH_QUOTA)
+                break;
+            Sleep(1);
+        }
+    }
+};
+
+// Only built-in descriptions with embedded shader bytecode enter this path.
+// The request retains the device and root signature without retaining a renderer.
+template<class Description>
+HRESULT PrepareEffectPipeline(HWND window, ID3D12Device* device, const Description& description,
+    std::shared_ptr<D3D12PipelineCompilation>& pending, ComPtr<ID3D12PipelineState>& pipeline)
+{
+    if (pending) {
+        if (!pending->completed.load(std::memory_order_acquire))
+            return E_PENDING;
+
+        HRESULT result = pending->result;
+        pipeline = std::move(pending->pipeline);
+        pending.reset();
+        return result;
+    }
+
+    HANDLE token = window ? GetPropW(window, kEffectPipelineReadyMessage) : nullptr;
+    if (!token)
+        return CreateEffectPipeline(device, description, pipeline);
+
+    static const UINT message = RegisterWindowMessageW(kEffectPipelineReadyMessage);
+    if (!message)
+        return CreateEffectPipeline(device, description, pipeline);
+
+    using Request = EffectPipelineRequest<Description>;
+    try {
+        auto compilation = std::make_shared<D3D12PipelineCompilation>();
+        auto request = std::make_unique<Request>(Request{
+            compilation, device, description.pRootSignature, description, window, token, message});
+#if !defined(JALIUM_STATIC)
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(&Request::Run), &request->module))
+            return CreateEffectPipeline(device, description, pipeline);
+#endif
+        auto* callbackContext = request.release();
+        if (TrySubmitThreadpoolCallback(&Request::Run, callbackContext, nullptr)) {
+            pending = std::move(compilation);
+            return E_PENDING;
+        }
+        request.reset(callbackContext);
+        if (request->module)
+            FreeLibrary(request->module);
+    } catch (const std::bad_alloc&) {
+        // Preserve synchronous drawing when the worker request cannot be allocated.
+    }
+    return CreateEffectPipeline(device, description, pipeline);
+}
+} // namespace
 
 // ── QPC helpers for frame-pacing instrumentation ──────────────────────────
 // Cached on first use. QueryPerformanceFrequency is documented as fixed for
@@ -191,9 +295,10 @@ static uint64_t HashShaderBytecode(const uint8_t* data, uint32_t size)
 // Construction / Destruction
 // ============================================================================
 
-D3D12DirectRenderer::D3D12DirectRenderer(D3D12Backend* backend)
+D3D12DirectRenderer::D3D12DirectRenderer(D3D12Backend* backend, HWND window)
     : backend_(backend)
     , device_(backend ? backend->GetDevice() : nullptr)
+    , window_(window)
 {
 }
 
@@ -3891,7 +3996,10 @@ void D3D12DirectRenderer::UploadInstances()
         auto handle = srvCpuBase;
         handle.ptr += srvDescriptorSize_;
         if (glyphAtlas_) {
-            glyphAtlasUploadRecordedThisFrame_ |= glyphAtlas_->FlushToGpu(commandList_.Get());
+            // BeginFrame waits for this slot. After the first copy is recorded,
+            // further copies take separate storage until the next frame.
+            auto* frameUpload = glyphAtlasUploadRecordedThisFrame_ ? nullptr : std::addressof(fr.glyphUploadBuffer);
+            glyphAtlasUploadRecordedThisFrame_ |= glyphAtlas_->FlushToGpu(commandList_.Get(), frameUpload);
             // Flush records CopyTextureRegion into the still-open main list.
             // Bind the one-shot upload allocation to this frame slot's actual
             // submission fence; the backend graveyard can be overtaken by an
@@ -4719,33 +4827,25 @@ bool D3D12DirectRenderer::EnsureBlurResources()
     if (blurResourcesReady_) return true;
     if (blurResourcesInitAttempted_) return false;
 
+    HRESULT result = CreateBlurResources();
+    if (result == E_PENDING) return false;
+
     blurResourcesInitAttempted_ = true;
-    if (CreateBlurResources()) return true;
+    if (SUCCEEDED(result)) return true;
 
     // CreateBlurResources publishes members incrementally. Drop any partial
     // objects so a failed optional effect does not retain startup memory.
     blurCpuHeap_.Reset();
     blurPSO_.Reset();
     blurRootSignature_.Reset();
-    blurCS_.Reset();
     blurResourcesReady_ = false;
     OutputDebugStringA(
         "[D3D12DirectRenderer] Lazy blur resource init failed; using fallback overlay\n");
     return false;
 }
 
-bool D3D12DirectRenderer::CreateBlurResources()
+bool D3D12DirectRenderer::CreateBlurRootSignature()
 {
-    if (!device_) return false;
-
-    // Use pre-compiled bytecode for Gaussian blur compute shader.
-    {
-        using namespace shader_bytecode;
-        HRESULT hr = D3DCreateBlob(kgaussian_blur_csSize, &blurCS_);
-        if (FAILED(hr)) return false;
-        memcpy(blurCS_->GetBufferPointer(), kgaussian_blur_cs, kgaussian_blur_csSize);
-    }
-
     // --- Root signature for blur compute ---
     // [0] Root 32-bit constants (16 x uint32 = BlurConstants)
     // [1] Descriptor table: SRV t0
@@ -4803,27 +4903,30 @@ bool D3D12DirectRenderer::CreateBlurResources()
         if (error) OutputDebugStringA((const char*)error->GetBufferPointer());
         return false;
     }
-    if (FAILED(device_->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
-            IID_PPV_ARGS(&blurRootSignature_))))
-        return false;
+    return SUCCEEDED(device_->CreateRootSignature(
+        0, signature->GetBufferPointer(), signature->GetBufferSize(), IID_PPV_ARGS(&blurRootSignature_)));
+}
 
-    // --- Compute PSO ---
+HRESULT D3D12DirectRenderer::CreateBlurResources()
+{
+    if (!device_ || (!blurRootSignature_ && !CreateBlurRootSignature())) return E_FAIL;
+
     D3D12_COMPUTE_PIPELINE_STATE_DESC cpsoDesc = {};
     cpsoDesc.pRootSignature = blurRootSignature_.Get();
-    cpsoDesc.CS = { blurCS_->GetBufferPointer(), blurCS_->GetBufferSize() };
-    if (FAILED(device_->CreateComputePipelineState(&cpsoDesc, IID_PPV_ARGS(&blurPSO_))))
-        return false;
+    cpsoDesc.CS = { shader_bytecode::kgaussian_blur_cs, shader_bytecode::kgaussian_blur_csSize };
+    HRESULT result = PrepareEffectPipeline(window_, device_, cpsoDesc, blurCompilation_, blurPSO_);
+    if (FAILED(result)) return result;
 
     // --- CPU-side descriptor heap for blur SRV/UAV creation (4 descriptors) ---
     D3D12_DESCRIPTOR_HEAP_DESC cpuHeapDesc = {};
     cpuHeapDesc.NumDescriptors = 4;
     cpuHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     cpuHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE; // not shader-visible
-    if (FAILED(device_->CreateDescriptorHeap(&cpuHeapDesc, IID_PPV_ARGS(&blurCpuHeap_))))
-        return false;
+    result = device_->CreateDescriptorHeap(&cpuHeapDesc, IID_PPV_ARGS(&blurCpuHeap_));
+    if (FAILED(result)) return result;
 
     blurResourcesReady_ = true;
-    return true;
+    return S_OK;
 }
 
 // ============================================================================
@@ -6822,6 +6925,9 @@ bool D3D12DirectRenderer::ReclaimIdleResources()
         completed < nextFenceValue_ - 1) return false;
 
     if (velloRenderer_) velloRenderer_->ReclaimIdleResources();
+    for (auto& frame : frames_) {
+        frame.glyphUploadBuffer.Reset();
+    }
     coverageInstances_.Release();
     lastFrameSubmissionTickMs_ = 0;
     return true;
@@ -6906,11 +7012,13 @@ void D3D12DirectRenderer::ClearCustomShaderCache()
     ReclaimRetiredPipelineStates(fence_->GetCompletedValue());
 }
 
-ID3D12PipelineState* D3D12DirectRenderer::GetOrCreateCustomShaderPSO(const uint8_t* shaderBytecode, uint32_t shaderBytecodeSize)
+ID3D12PipelineState* D3D12DirectRenderer::GetOrCreateCustomShaderPSO(
+    const uint8_t* shaderBytecode, uint32_t shaderBytecodeSize, bool prepareBackdrop)
 {
     if (!device_ || !rootSignature_ || !customEffectVS_ || !shaderBytecode || shaderBytecodeSize == 0) {
         return nullptr;
     }
+    if (prepareBackdrop && backdropPipelineFailed_) return nullptr;
 
     const uint64_t hash = HashShaderBytecode(shaderBytecode, shaderBytecodeSize);
     for (auto& entry : customShaderCache_) {
@@ -6923,7 +7031,9 @@ ID3D12PipelineState* D3D12DirectRenderer::GetOrCreateCustomShaderPSO(const uint8
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
     psoDesc.pRootSignature = rootSignature_.Get();
-    psoDesc.VS = { customEffectVS_->GetBufferPointer(), customEffectVS_->GetBufferSize() };
+    psoDesc.VS = prepareBackdrop
+        ? D3D12_SHADER_BYTECODE{ shader_bytecode::kcustom_effect_vs, shader_bytecode::kcustom_effect_vsSize }
+        : D3D12_SHADER_BYTECODE{ customEffectVS_->GetBufferPointer(), customEffectVS_->GetBufferSize() };
     psoDesc.PS = { shaderBytecode, shaderBytecodeSize };
 
     psoDesc.BlendState.RenderTarget[0].BlendEnable = TRUE;
@@ -6947,8 +7057,12 @@ ID3D12PipelineState* D3D12DirectRenderer::GetOrCreateCustomShaderPSO(const uint8
     psoDesc.SampleDesc.Count = 1;
 
     ComPtr<ID3D12PipelineState> pso;
-    HRESULT hr = device_->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pso));
+    HRESULT hr = prepareBackdrop
+        ? PrepareEffectPipeline(window_, device_, psoDesc, backdropCompilation_, pso)
+        : CreateEffectPipeline(device_, psoDesc, pso);
+    if (prepareBackdrop && hr == E_PENDING) return nullptr;
     if (FAILED(hr)) {
+        if (prepareBackdrop) backdropPipelineFailed_ = true;
         LogDeviceRemovedReason("CreateCustomShaderPSO", device_, hr);
         return nullptr;
     }
@@ -7342,11 +7456,6 @@ bool D3D12DirectRenderer::TryDrawDesktopBackdropQuad(float x, float y, float w, 
 bool D3D12DirectRenderer::BlurSnapshotRegion(const JaliumBackdropMaterialDesc& m,
                                              BackdropBlurRegion& out)
 {
-    if (!inFrame_ || !snapshotValid_ || !snapshotTexture_ ||
-        snapshotW_ == 0 || snapshotH_ == 0 || viewportWidth_ == 0 || viewportHeight_ == 0) {
-        return false;
-    }
-
     // DIP -> physical. The old single-pass route fed DIPs to a physical-texel
     // kernel, so 150% DPI lost a third of every radius before the 8-texel clamp
     // took the rest.
@@ -7354,45 +7463,52 @@ bool D3D12DirectRenderer::BlurSnapshotRegion(const JaliumBackdropMaterialDesc& m
     if (physRadius < 0.5f) {
         return false;   // nothing to blur: the caller resamples the snapshot directly
     }
-    if (!EnsureBlurResources()) return false;
-
     // Downsample tier from the physical radius (same thresholds as the Vulkan
     // backend): the kernel then runs over 1/4 or 1/16 of the pixels and large
     // radii stay inside the 64-texel compute kernel.
     const uint32_t ds = physRadius >= 32.0f ? 4u : (physRadius >= 12.0f ? 2u : 1u);
+
+    const float kernelRadius = (std::min)(physRadius / (float)ds, 64.0f);
+    float sigma = 0.0f;
+    if (m.blurType == JALIUM_BACKDROP_BLUR_BOX) {
+        // The box-equivalent Gaussian keeps the same variance across backends.
+        sigma = kernelRadius / 1.7320508f;
+    } else if (m.blurSigma > 0.0f) {
+        sigma = (std::min)(m.blurSigma * dpiScale_ / (float)ds, 64.0f);
+    }
+
+    return BlurSnapshotRegion(m.x * dpiScale_, m.y * dpiScale_,
+        (m.x + m.width) * dpiScale_, (m.y + m.height) * dpiScale_, physRadius, sigma, ds, out);
+}
+
+bool D3D12DirectRenderer::BlurSnapshotRegion(float left, float top, float right, float bottom,
+                                             float radius, float sigma, uint32_t ds,
+                                             BackdropBlurRegion& out)
+{
+    if (!inFrame_ || !snapshotValid_ || !snapshotTexture_ ||
+        snapshotW_ == 0 || snapshotH_ == 0 || viewportWidth_ == 0 || viewportHeight_ == 0) {
+        return false;
+    }
 
     // Source region = panel + kernel apron, clamped to the captured viewport
     // (CaptureSnapshot copies exactly viewportWidth_ x viewportHeight_ into the
     // top-left of the grow-only allocation).
     const float capW = (float)(std::min)(snapshotW_, viewportWidth_);
     const float capH = (float)(std::min)(snapshotH_, viewportHeight_);
-    const float apron = std::ceil(physRadius) + 1.0f;
-    const float rx0 = std::clamp(std::floor(m.x * dpiScale_ - apron), 0.0f, capW);
-    const float ry0 = std::clamp(std::floor(m.y * dpiScale_ - apron), 0.0f, capH);
-    const float rx1 = std::clamp(std::ceil((m.x + m.width) * dpiScale_ + apron), 0.0f, capW);
-    const float ry1 = std::clamp(std::ceil((m.y + m.height) * dpiScale_ + apron), 0.0f, capH);
-    if (rx1 - rx0 < 1.0f || ry1 - ry0 < 1.0f) {
+    const float apron = std::ceil(radius) + 1.0f;
+    const float rx0 = std::clamp(std::floor(left - apron), 0.0f, capW);
+    const float ry0 = std::clamp(std::floor(top - apron), 0.0f, capH);
+    const float rx1 = std::clamp(std::ceil(right + apron), 0.0f, capW);
+    const float ry1 = std::clamp(std::ceil(bottom + apron), 0.0f, capH);
+    if (!(rx1 - rx0 >= 1.0f && ry1 - ry0 >= 1.0f)) {
         return false;
     }
 
     const uint32_t outW = (uint32_t)std::ceil((rx1 - rx0) / (float)ds);
     const uint32_t outH = (uint32_t)std::ceil((ry1 - ry0) / (float)ds);
-    if (outW == 0 || outH == 0) {
-        return false;
-    }
+    const float kernelRadius = (std::min)(radius / (float)ds, 64.0f);
 
-    // Per-pass kernel in scratch texels. Box arrives as the box-equivalent
-    // Gaussian (sigma = extent / sqrt(3)) so every backend renders the same
-    // softness from one kernel; an explicit material sigma is honoured;
-    // otherwise the shader's radius / 3 convention applies (sigma = 0).
-    const float kernelRadius = (std::min)(physRadius / (float)ds, 64.0f);
-    float sigma = 0.0f;
-    if (m.blurType == JALIUM_BACKDROP_BLUR_BOX) {
-        sigma = kernelRadius / 1.7320508f;
-    } else if (m.blurSigma > 0.0f) {
-        sigma = (std::min)(m.blurSigma * dpiScale_ / (float)ds, 64.0f);
-    }
-
+    if (!EnsureBlurResources()) return false;
     if (!FlushGraphicsForCompute()) return false;  // device lost — frame will abort
 
     // Scratch at full snapshot size: every region fits, so a frame with several
@@ -7404,22 +7520,20 @@ bool D3D12DirectRenderer::BlurSnapshotRegion(const JaliumBackdropMaterialDesc& m
     if (blurTempW_ < outW || blurTempH_ < outH) {
         return false;
     }
-    blurTempsUsedThisFrame_ = true;
-
-    auto* cl = commandList_.Get();
-    const DXGI_FORMAT fmt = swapChainFormat_;
-
     // Per-call descriptors from the frame ring (the fixed tail slots that
     // BlurRegion uses always hold blurTempA_/B_; this pass binds the snapshot
     // as the compute source, so it must not rewrite those shared slots).
     const UINT frameSrvBase = currentFrame_ * frameSrvRegionSize_;
     const UINT frameSrvEnd = frameSrvBase + frameSrvRegionSize_;
-    UINT slot = srvAllocOffset_;
+    const UINT slot = srvAllocOffset_;
     if (slot < frameSrvBase || slot + 4 > frameSrvEnd) {
-        slot = frameSrvBase;
+        return false;
     }
     srvAllocOffset_ = slot + 4;
+    blurTempsUsedThisFrame_ = true;
 
+    auto* cl = commandList_.Get();
+    const DXGI_FORMAT fmt = swapChainFormat_;
     auto srvCpuBase = srvHeap_->GetCPUDescriptorHandleForHeapStart();
     auto srvGpuBase = srvHeap_->GetGPUDescriptorHandleForHeapStart();
     auto cpuAt = [&](UINT index) {
@@ -7544,7 +7658,7 @@ bool D3D12DirectRenderer::TryDrawSnapshotBackdropQuad(const JaliumBackdropMateri
     }
 
     auto* pso = GetOrCreateCustomShaderPSO(
-        shader_bytecode::ksnapshot_backdrop_ps, shader_bytecode::ksnapshot_backdrop_psSize);
+        shader_bytecode::ksnapshot_backdrop_ps, shader_bytecode::ksnapshot_backdrop_psSize, true);
     if (!pso) {
         return false;
     }
@@ -7991,213 +8105,15 @@ bool D3D12DirectRenderer::BlurOffscreenSlot(int slot, float radius)
 }
 
 // ============================================================================
-// BlurSnapshotForGlass — blur full snapshot into blurTempA_ for liquid glass
-// ============================================================================
-
-bool D3D12DirectRenderer::BlurSnapshotForGlass(float blurRadius)
-{
-    if (!snapshotValid_ || !snapshotTexture_) return false;
-    if (blurRadius <= 0) return false;
-    if (!EnsureBlurResources()) return false;
-
-    UINT w = snapshotW_;
-    UINT h = snapshotH_;
-
-    DXGI_FORMAT fmt = swapChainFormat_;
-    if (!EnsureBlurTemps(w, h)) {
-        return false;
-    }
-    blurTempsUsedThisFrame_ = true;
-
-    auto* cl = commandList_.Get();
-
-    // Step 1: Transition snapshot to COPY_SOURCE, blurTempA to COPY_DEST
-    {
-        D3D12_RESOURCE_BARRIER barriers[2];
-        barriers[0] = MakeTransitionBarrier(snapshotTexture_.Get(),
-            snapshotState_, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        barriers[1] = MakeTransitionBarrier(blurTempA_.Get(),
-            blurTempAState_, D3D12_RESOURCE_STATE_COPY_DEST);
-        cl->ResourceBarrier(2, barriers);
-        snapshotState_ = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        blurTempAState_ = D3D12_RESOURCE_STATE_COPY_DEST;
-    }
-
-    // Copy snapshot -> blurTempA (full texture)
-    {
-        D3D12_TEXTURE_COPY_LOCATION srcLoc = {};
-        srcLoc.pResource = snapshotTexture_.Get();
-        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
-        dstLoc.pResource = blurTempA_.Get();
-        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        D3D12_BOX srcBox = { 0, 0, 0, w, h, 1 };
-        cl->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &srcBox);
-    }
-
-    // Step 2: Horizontal blur  blurTempA -> blurTempB
-    {
-        D3D12_RESOURCE_BARRIER barriers[2];
-        barriers[0] = MakeTransitionBarrier(blurTempA_.Get(),
-            blurTempAState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        barriers[1] = MakeTransitionBarrier(blurTempB_.Get(),
-            blurTempBState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        cl->ResourceBarrier(2, barriers);
-        blurTempAState_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        blurTempBState_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    }
-
-    const UINT blurSrvSlot = kMaxSrvDescriptors - 8;
-    const UINT blurUavSlot = kMaxSrvDescriptors - 7;
-    auto srvCpuBase = srvHeap_->GetCPUDescriptorHandleForHeapStart();
-    auto srvGpuBase = srvHeap_->GetGPUDescriptorHandleForHeapStart();
-
-    // SRV for blurTempA
-    {
-        D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-        srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srvDesc.Format = fmt;
-        srvDesc.Texture2D.MipLevels = 1;
-        auto handle = srvCpuBase;
-        handle.ptr += blurSrvSlot * srvDescriptorSize_;
-        device_->CreateShaderResourceView(blurTempA_.Get(), &srvDesc, handle);
-    }
-    // UAV for blurTempB
-    {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
-        uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        uavDesc.Format = fmt;
-        auto handle = srvCpuBase;
-        handle.ptr += blurUavSlot * srvDescriptorSize_;
-        device_->CreateUnorderedAccessView(blurTempB_.Get(), nullptr, &uavDesc, handle);
-    }
-
-    cl->SetComputeRootSignature(blurRootSignature_.Get());
-    ID3D12DescriptorHeap* heaps[] = { srvHeap_.Get() };
-    cl->SetDescriptorHeaps(1, heaps);
-    cl->SetPipelineState(blurPSO_.Get());
-
-    BlurConstants hConstants;
-    hConstants.direction = 0;
-    hConstants.radius = blurRadius;
-    hConstants.texWidth = w;
-    hConstants.texHeight = h;
-    cl->SetComputeRoot32BitConstants(0, sizeof(BlurConstants) / 4, &hConstants, 0);
-
-    {
-        auto srvGpu = srvGpuBase;
-        srvGpu.ptr += blurSrvSlot * srvDescriptorSize_;
-        cl->SetComputeRootDescriptorTable(1, srvGpu);
-        auto uavGpu = srvGpuBase;
-        uavGpu.ptr += blurUavSlot * srvDescriptorSize_;
-        cl->SetComputeRootDescriptorTable(2, uavGpu);
-    }
-
-    UINT groupsX = (w + 255) / 256;
-    cl->Dispatch(groupsX, h, 1);
-
-    // Step 3: Vertical blur  blurTempB -> blurTempA
-    {
-        D3D12_RESOURCE_BARRIER barriers[2];
-        barriers[0] = MakeTransitionBarrier(blurTempB_.Get(),
-            blurTempBState_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        barriers[1] = MakeTransitionBarrier(blurTempA_.Get(),
-            blurTempAState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        cl->ResourceBarrier(2, barriers);
-        blurTempBState_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        blurTempAState_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    }
-
-    const UINT blurSrvSlot2 = kMaxSrvDescriptors - 6;
-    const UINT blurUavSlot2 = kMaxSrvDescriptors - 5;
-    {
-        D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-        srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srvDesc.Format = fmt;
-        srvDesc.Texture2D.MipLevels = 1;
-        auto handle = srvCpuBase;
-        handle.ptr += blurSrvSlot2 * srvDescriptorSize_;
-        device_->CreateShaderResourceView(blurTempB_.Get(), &srvDesc, handle);
-    }
-    {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
-        uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        uavDesc.Format = fmt;
-        auto handle = srvCpuBase;
-        handle.ptr += blurUavSlot2 * srvDescriptorSize_;
-        device_->CreateUnorderedAccessView(blurTempA_.Get(), nullptr, &uavDesc, handle);
-    }
-
-    BlurConstants vConstants;
-    vConstants.direction = 1;
-    vConstants.radius = blurRadius;
-    vConstants.texWidth = w;
-    vConstants.texHeight = h;
-    cl->SetComputeRoot32BitConstants(0, sizeof(BlurConstants) / 4, &vConstants, 0);
-
-    {
-        auto srvGpu = srvGpuBase;
-        srvGpu.ptr += blurSrvSlot2 * srvDescriptorSize_;
-        cl->SetComputeRootDescriptorTable(1, srvGpu);
-        auto uavGpu = srvGpuBase;
-        uavGpu.ptr += blurUavSlot2 * srvDescriptorSize_;
-        cl->SetComputeRootDescriptorTable(2, uavGpu);
-    }
-
-    UINT groupsY = (h + 255) / 256;
-    cl->Dispatch(groupsY, w, 1);
-
-    // Step 4: Transition blurTempA to PIXEL_SHADER_RESOURCE, blurTempB to COMMON
-    {
-        D3D12_RESOURCE_BARRIER barriers[2];
-        barriers[0] = MakeTransitionBarrier(blurTempA_.Get(),
-            blurTempAState_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        barriers[1] = MakeTransitionBarrier(blurTempB_.Get(),
-            blurTempBState_, D3D12_RESOURCE_STATE_COMMON);
-        cl->ResourceBarrier(2, barriers);
-        blurTempAState_ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        blurTempBState_ = D3D12_RESOURCE_STATE_COMMON;
-    }
-
-    // Restore snapshot to PIXEL_SHADER_RESOURCE
-    {
-        auto barrier = MakeTransitionBarrier(snapshotTexture_.Get(),
-            snapshotState_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        cl->ResourceBarrier(1, &barrier);
-        snapshotState_ = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    }
-
-    return true;
-}
-
-// ============================================================================
 // Liquid Glass — Full Effect Rendering
 // ============================================================================
 
-bool D3D12DirectRenderer::CreateLiquidGlassResources()
+bool D3D12DirectRenderer::CreateLiquidGlassRootSignature()
 {
-    if (!device_ || lgResourcesReady_) return lgResourcesReady_;
-
-    // Use build-time bytecode so the first LiquidGlass draw never spends
-    // hundreds of milliseconds running the O3 HLSL compiler on the UI thread.
-    auto wrapBytecode = [](const unsigned char* data, unsigned int size, ID3DBlob** blob) -> bool {
-        HRESULT hr = D3DCreateBlob(size, blob);
-        if (FAILED(hr)) return false;
-        memcpy((*blob)->GetBufferPointer(), data, size);
-        return true;
-    };
-
-    using namespace liquid_glass_shader_bytecode;
-
-    if (!wrapBytecode(kLiquidGlassVS, kLiquidGlassVSSize, &lgVS_)) return false;
-    if (!wrapBytecode(kLiquidGlassPS, kLiquidGlassPSSize, &lgPS_)) return false;
-
     // --- Root signature for liquid glass ---
     // [0] Root CBV b0 — FrameConstants (screenSize, invScreenSize)
-    // [1] Root CBV b1 — LiquidGlassParams (192 bytes)
-    // [2] Root CBV b2 — LiquidGlassGeom (16 bytes, for VS)
+    // [1] Root CBV b1 — LiquidGlassParams
+    // [2] Root constants b2 — LiquidGlassGeom (16 bytes, for VS)
     // [3] Descriptor table — SRV t1 (snapshot texture)
     // Static sampler s0 — linear clamp
 
@@ -8254,15 +8170,23 @@ bool D3D12DirectRenderer::CreateLiquidGlassResources()
         if (error) OutputDebugStringA((const char*)error->GetBufferPointer());
         return false;
     }
-    if (FAILED(device_->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
-                                            IID_PPV_ARGS(&lgRootSignature_))))
-        return false;
+    return SUCCEEDED(device_->CreateRootSignature(
+        0, signature->GetBufferPointer(), signature->GetBufferSize(), IID_PPV_ARGS(&lgRootSignature_)));
+}
 
-    // --- PSO ---
+bool D3D12DirectRenderer::EnsureLiquidGlassResources()
+{
+    if (lgResourcesReady_ || lgResourcesInitAttempted_) return lgResourcesReady_;
+    if (!device_ || (!lgRootSignature_ && !CreateLiquidGlassRootSignature())) {
+        lgResourcesInitAttempted_ = true;
+        return false;
+    }
+
+    using namespace liquid_glass_shader_bytecode;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
     psoDesc.pRootSignature = lgRootSignature_.Get();
-    psoDesc.VS = { lgVS_->GetBufferPointer(), lgVS_->GetBufferSize() };
-    psoDesc.PS = { lgPS_->GetBufferPointer(), lgPS_->GetBufferSize() };
+    psoDesc.VS = { kLiquidGlassVS, kLiquidGlassVSSize };
+    psoDesc.PS = { kLiquidGlassPS, kLiquidGlassPSSize };
 
     // Premultiplied alpha blending
     psoDesc.BlendState.RenderTarget[0].BlendEnable = TRUE;
@@ -8284,19 +8208,12 @@ bool D3D12DirectRenderer::CreateLiquidGlassResources()
     psoDesc.RTVFormats[0] = swapChainFormat_;
     psoDesc.SampleDesc.Count = 1;
 
-    if (FAILED(device_->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&lgPSO_))))
+    HRESULT result = PrepareEffectPipeline(window_, device_, psoDesc, glassCompilation_, lgPSO_);
+    if (result == E_PENDING) return false;
+    lgResourcesInitAttempted_ = true;
+    if (FAILED(result)) {
+        lgRootSignature_.Reset();
         return false;
-
-    // --- Constants upload buffer (persistently mapped) ---
-    {
-        auto heapProps = MakeHeapProps(D3D12_HEAP_TYPE_UPLOAD);
-        // 256-byte aligned for CBV
-        auto bufDesc = MakeBufferDesc(256);
-        if (FAILED(device_->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &bufDesc,
-                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&lgConstantsBuffer_))))
-            return false;
-        lgConstantsBuffer_->SetName(L"JaliumLiquidGlassConstants");  // [JALIUM-921 diag]
-        lgConstantsBuffer_->Map(0, nullptr, &lgConstantsMapped_);
     }
 
     lgResourcesReady_ = true;
@@ -8316,8 +8233,19 @@ void D3D12DirectRenderer::DrawLiquidGlass(
     if (!inFrame_ || w <= 0 || h <= 0) return;
     if (!snapshotValid_ || !snapshotTexture_) return;
 
+    const D3D12_RECT scissor = scissorStack_.empty()
+        ? D3D12_RECT{ 0, 0, (LONG)viewportWidth_, (LONG)viewportHeight_ }
+        : scissorStack_.top();
+    // Match the padded quad in kLiquidGlassVS, including fusion bridges and shadows.
+    constexpr float padding = 32.0f;
+    const float left = (std::max)({0.0f, (x - padding) * dpiScale_, (float)scissor.left});
+    const float top = (std::max)({0.0f, (y - padding) * dpiScale_, (float)scissor.top});
+    const float right = (std::min)({(float)viewportWidth_, (x + w + padding) * dpiScale_, (float)scissor.right});
+    const float bottom = (std::min)({(float)viewportHeight_, (y + h + padding) * dpiScale_, (float)scissor.bottom});
+    if (!(right > left && bottom > top)) return;
+
     // Ensure liquid glass resources are created
-    if (!lgResourcesReady_ && !CreateLiquidGlassResources()) {
+    if (!(blurRadius > 0.0f) || !EnsureLiquidGlassResources()) {
         // Fallback to simple blur + tint
         DrawSnapshotBlurred(x, y, w, h, blurRadius, tintR, tintG, tintB, tintOpacity, cornerRadius);
         return;
@@ -8325,6 +8253,12 @@ void D3D12DirectRenderer::DrawLiquidGlass(
 
     // Flush pending batched draws before compute blur + liquid glass pipeline
     if (!FlushGraphicsForCompute()) return;  // device lost — frame will abort
+
+    // The regional compute passes use four descriptors followed by the glass SRV.
+    // Leave earlier commands' descriptors intact if this frame has used its range.
+    constexpr UINT glassDescriptorCount = 5;
+    const UINT frameSrvEnd = (currentFrame_ + 1) * frameSrvRegionSize_;
+    if (srvAllocOffset_ + glassDescriptorCount > frameSrvEnd) return;
 
     // Reserve per-call constant buffer space before mutating blur temp states.
     auto& fr = frames_[currentFrame_];
@@ -8340,9 +8274,24 @@ void D3D12DirectRenderer::DrawLiquidGlass(
         }
     }
 
-    // Blur the snapshot for refraction sampling
-    bool hasBlurred = BlurSnapshotForGlass(blurRadius);
-    if (!hasBlurred) {
+    // A refraction sample can travel by the displacement and the outermost
+    // spectral offset. Bound the latter using the visible padded quad's
+    // distance from the panel center, then let the blur add its kernel apron.
+    float reach = refractionAmount;
+    if (chromaticAberration > 0.01f) {
+        const float centerX = x + w * 0.5f;
+        const float centerY = y + h * 0.5f;
+        const float maxX = (std::max)(std::abs(left / dpiScale_ - centerX), std::abs(right / dpiScale_ - centerX));
+        const float maxY = (std::max)(std::abs(top / dpiScale_ - centerY), std::abs(bottom / dpiScale_ - centerY));
+        reach *= 1.0f + chromaticAberration * maxX * maxY / (std::max)(w * h * 0.25f, 1.0f);
+    }
+    reach *= dpiScale_;
+    const bool crop = std::isfinite(reach) && reach >= 0.0f;
+    BackdropBlurRegion region;
+    // Preserve the glass kernel's existing radius in physical texels and full sampling resolution.
+    if (!BlurSnapshotRegion(crop ? left - reach : 0.0f, crop ? top - reach : 0.0f,
+            crop ? right + reach : (float)viewportWidth_, crop ? bottom + reach : (float)viewportHeight_,
+            (std::min)(blurRadius, 64.0f), blurRadius / 3.0f, 1, region)) {
         // Fallback: draw blur+tint directly
         DrawSnapshotBlurred(x, y, w, h, blurRadius, tintR, tintG, tintB, tintOpacity, cornerRadius);
         return;
@@ -8375,9 +8324,10 @@ void D3D12DirectRenderer::DrawLiquidGlass(
     // Blur texture dimensions for UV mapping (DIP-equivalent so DIP coords produce correct UVs)
     cb.blurTexW = (float)blurTempW_ / dpiScale_;
     cb.blurTexH = (float)blurTempH_ / dpiScale_;
-
-    cb.scrW = (float)viewportWidth_ / dpiScale_;
-    cb.scrH = (float)viewportHeight_ / dpiScale_;
+    cb.blurOriginX = region.srcX / dpiScale_;
+    cb.blurOriginY = region.srcY / dpiScale_;
+    cb.blurMaxU = ((float)region.outW - 0.5f) / (float)blurTempW_;
+    cb.blurMaxV = ((float)region.outH - 0.5f) / (float)blurTempH_;
     cb.shapeType = (float)shapeType;
     cb.shapeN = shapeExponent;
 
@@ -8418,14 +8368,9 @@ void D3D12DirectRenderer::DrawLiquidGlass(
     // for the outer shadow ring; with a hardcoded full-viewport scissor every
     // partial frame that redraws the glass over-blends that ring OUTSIDE the
     // dirty region (dst × (1-α) each time): nothing clears or repaints those
-    // pixels afterwards, so the shadow compounds frame over frame ("infinitely
-    // growing shadow"). Full frames (empty stack) are byte-identical. The same
-    // clamped rect is re-applied by the state restore at the end — the batch
-    // loop re-sets its own per-batch scissor anyway.
+    // pixels afterwards, so the shadow compounds frame over frame. The state
+    // restore at the end re-applies the same scissor.
     D3D12_VIEWPORT vp = { 0, 0, (float)viewportWidth_, (float)viewportHeight_, 0, 1 };
-    D3D12_RECT scissor = scissorStack_.empty()
-        ? D3D12_RECT{ 0, 0, (LONG)viewportWidth_, (LONG)viewportHeight_ }
-        : scissorStack_.top();
     cl->RSSetViewports(1, &vp);
     cl->RSSetScissorRects(1, &scissor);
 
@@ -8467,11 +8412,7 @@ void D3D12DirectRenderer::DrawLiquidGlass(
     cl->SetDescriptorHeaps(1, heaps);
 
     // Allocate SRV slot within the current frame's region to avoid cross-frame descriptor races
-    UINT frameSrvBase = currentFrame_ * frameSrvRegionSize_;
-    UINT frameSrvEnd = frameSrvBase + frameSrvRegionSize_;
-    UINT lgSrvOffset = srvAllocOffset_;
-    if (lgSrvOffset + 1 > frameSrvEnd) lgSrvOffset = frameSrvBase;
-    srvAllocOffset_ = lgSrvOffset + 1;
+    const UINT lgSrvOffset = srvAllocOffset_++;
 
     auto srvCpu = srvHeap_->GetCPUDescriptorHandleForHeapStart();
     srvCpu.ptr += lgSrvOffset * srvDescriptorSize_;

@@ -324,6 +324,7 @@ public class PresentHandshakeTests
         var (window, native) = CreateWindowWithWaitable(new nint(0x9009));
         window.IsPresentHandshakeEnabled = true;
         native.ResizePreservesPendingPresentsValue = false;
+        SetPrivateField(window, "_lastSwapBufferCount", 3);
 
         InvokePrivate(window, "NoteSuccessfulPresent");
         Assert.Equal(1, window.LastQueuedFrameSerial);
@@ -343,6 +344,7 @@ public class PresentHandshakeTests
         Assert.Equal("Completed", result!.ToString());
         Assert.Equal(0, serialSeenByNativeResize);
         Assert.Equal(0, window.LastQueuedFrameSerial);
+        Assert.Equal(0, GetPrivateField<int>(window, "_lastSwapBufferCount"));
         Assert.Equal((400, 300), (native.ResizeSizes[0].Width, native.ResizeSizes[0].Height));
     }
 
@@ -355,6 +357,7 @@ public class PresentHandshakeTests
         // Pending presents keep their pairing — clearing here would mislabel
         // the NEXT present's serial with the old frame's retire signal.
         native.ResizePreservesPendingPresentsValue = true;
+        SetPrivateField(window, "_lastSwapBufferCount", 3);
 
         InvokePrivate(window, "NoteSuccessfulPresent");
         Assert.Equal(1, window.LastQueuedFrameSerial);
@@ -371,6 +374,7 @@ public class PresentHandshakeTests
         Assert.Equal("Completed", result!.ToString());
         Assert.Equal(1, serialSeenByNativeResize);
         Assert.Equal(1, window.LastQueuedFrameSerial);
+        Assert.Equal(3, GetPrivateField<int>(window, "_lastSwapBufferCount"));
     }
 
     [Fact]

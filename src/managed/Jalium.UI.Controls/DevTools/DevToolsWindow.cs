@@ -2777,8 +2777,11 @@ public partial class DevToolsWindow : Window
 
     partial void OnPerfTabActivated()
     {
-        RenderDiagnostics.ApiStatsEnabled = true;
         RenderDiagnostics.StatsOwner = _targetWindow;
+        RenderDiagnostics.ApiStatsEnabled = true;
+        // Produce a fresh sample when the inspected window was idle.
+        _targetWindow.RequestFullInvalidation();
+        _targetWindow.InvalidateWindow();
         _perfLastCapture = null; _perfLastGraphStamp = -1; _perfLastGraphCount = -1;
         RefreshPerfStats();
         if (_perfRefreshTimer == null)
@@ -3181,6 +3184,7 @@ public partial class DevToolsWindow : Window
         _resourcesView.ScopeCount = snapshot.ScopeCount;
         _resourcesView.DeclarationCount = snapshot.DeclarationCount;
         _resourcesView.WinnerCount = snapshot.WinnerCount;
+        _resourcesView.SchedulePreviewTextWarmup(snapshot.Rows);
     }
 
     #endregion

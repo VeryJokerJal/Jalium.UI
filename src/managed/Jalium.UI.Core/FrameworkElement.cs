@@ -20,6 +20,9 @@ namespace Jalium.UI;
 [Markup.XmlLangProperty(nameof(Language))]
 public partial class FrameworkElement : UIElement, IFrameworkInputElement, Markup.IQueryAmbient, ISupportInitialize
 {
+    internal CssXmlIdentity.Metadata? CssMarkupMetadata;
+    internal CssNode? CssStyleNode;
+
     private static readonly ConditionalWeakTable<
         Jalium.UI.Threading.Dispatcher,
         PendingLoadedQueue> PendingLoadedQueues = new();
@@ -29,7 +32,7 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
     // refresh styles/resources/bindings, but that work is redundant (and very expensive) when
     // the resource scope is provably unchanged. The marker is opt-in and is set only by a
     // recycling panel immediately before it removes a container.
-    private DependencyObject? _virtualizationRecycleParent;
+    private WeakReference<DependencyObject>? _virtualizationRecycleParent;
     private int _virtualizationRecycleResourceGeneration;
     private ulong _virtualizationRecycleScopeFingerprint;
 
@@ -636,6 +639,7 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
     private static long s_inheritanceTreeVersion;
     internal static long InheritanceTreeVersion => Volatile.Read(ref s_inheritanceTreeVersion);
     private Dictionary<DependencyProperty, InheritedSourceEntry>? _inheritedSources;
+    private WeakReference<FrameworkElement>? _inheritedProviderReference;
     private readonly record struct InheritedSourceEntry(
         long PropertyVersion, long TreeVersion, WeakReference<FrameworkElement>? Source);
 
@@ -665,9 +669,9 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
             if (_logicalParent is null && Styling.CssNode.ContentInheritanceParent(this) is { } docParent &&
                 docParent.GetValueSourceInternal(dp).BaseValueSource != BaseValueSource.Default)
                 return new ValueSource(BaseValueSource.Inherited, localSource.IsExpression, localSource.IsAnimated, localSource.IsCoerced);
-            if (FrameworkParent is FrameworkElement parent)
+            if (dp.InheritanceVersion != 0 && FrameworkParent is FrameworkElement parent)
             {
-                var source = FindInheritedSource(parent, dp);
+                var source = parent.FindInheritedSource(dp);
                 if (source != null && TryGetInheritedBaseValue(source, dp, out _))
                     return new ValueSource(BaseValueSource.Inherited, localSource.IsExpression, localSource.IsAnimated, localSource.IsCoerced);
             }
@@ -681,7 +685,7 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
         ArgumentNullException.ThrowIfNull(dp);
 
         var localValue = base.GetUncoercedBaseValueInternal(dp);
-        if (localValue.source != BaseValueSource.Default)
+        if (localValue.source != BaseValueSource.Default || dp.InheritanceVersion == 0)
         {
             return localValue;
         }
@@ -697,7 +701,7 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
 
             if (FrameworkParent is FrameworkElement parent)
             {
-                var source = FindInheritedSource(parent, dp);
+                var source = parent.FindInheritedSource(dp);
                 if (source != null && TryGetInheritedBaseValue(source, dp, out var inheritedValue))
                 {
                     return (inheritedValue, BaseValueSource.Inherited);
@@ -708,7 +712,9 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
         return localValue;
     }
 
-    private FrameworkElement? FindInheritedSource(FrameworkElement parent, DependencyProperty dp)
+    // The nearest provider depends on this ancestry and the property. Children
+    // that inherit through this element can share the result.
+    private FrameworkElement? FindInheritedSource(DependencyProperty dp)
     {
         long propertyVersion = dp.InheritanceVersion;
         long treeVersion = InheritanceTreeVersion;
@@ -719,7 +725,7 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
             if (cached.Source.TryGetTarget(out var source)) return source;
         }
 
-        FrameworkElement? current = parent;
+        FrameworkElement? current = this;
         while (current != null)
         {
             if (current.HasValueAboveInherited(dp)) break;
@@ -731,12 +737,12 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
             current = current.FrameworkParent;
         }
 
-        // Cache the provider, not its value: animated values and coercion on
-        // that provider must still be evaluated on every read. Weak ownership
-        // also prevents a detached child from retaining its former window.
+        // Each read still evaluates the provider's animations and coercion.
+        // Descendants share the provider's weak handle across cache refreshes.
+        var providerReference = current is null ? null :
+            (current._inheritedProviderReference ??= new WeakReference<FrameworkElement>(current));
         (_inheritedSources ??= new())[dp] = new InheritedSourceEntry(
-            propertyVersion, treeVersion,
-            current is null ? null : new WeakReference<FrameworkElement>(current));
+            propertyVersion, treeVersion, providerReference);
         return current;
     }
 
@@ -1761,6 +1767,33 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
 
     #region Hit Testing
 
+    [ThreadStatic]
+    private static (UIElement? Parent, long HitTestEpoch, long ScreenOffsetEpoch) s_checkedHitTestParent;
+
+    private readonly struct HitTestParentScope : IDisposable
+    {
+        private readonly (UIElement? Parent, long HitTestEpoch, long ScreenOffsetEpoch) _previous;
+
+        public HitTestParentScope(UIElement parent, long hitTestEpoch, long screenOffsetEpoch)
+        {
+            _previous = s_checkedHitTestParent;
+            s_checkedHitTestParent = (parent, hitTestEpoch, screenOffsetEpoch);
+        }
+
+        public void Dispose() => s_checkedHitTestParent = _previous;
+    }
+
+    private bool IsHitTestVisibleInTraversal()
+    {
+        if (!IsLocallyHitTestVisible) return false;
+        if (VisualParent is not UIElement parent) return true;
+        var checkedParent = s_checkedHitTestParent;
+        return (ReferenceEquals(parent, checkedParent.Parent) &&
+            checkedParent.HitTestEpoch == HitTestEpoch &&
+            checkedParent.ScreenOffsetEpoch == ScreenOffsetEpoch) ||
+            parent.IsHitTestVisible;
+    }
+
     /// <summary>VisualTreeHelper supplies local coordinates; the native point
     /// overload below receives coordinates in the element's parent.</summary>
     protected override HitTestResult? HitTestCore(PointHitTestParameters hitTestParameters)
@@ -1773,8 +1806,20 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
     /// <inheritdoc />
     protected override HitTestResult? HitTestCore(Point point)
     {
+        // A leaf outside its own box has no descendant that can reach the point.
+        // Promoted and preserve-3d content can be tested outside this box.
+        if (!_visualBounds.Contains(point) &&
+            InternalVisualChildrenCount == 0 &&
+            !Styling.CssPositionedLayout.HasPromotedChildren(this) &&
+            !Styling.CssTransform3D.IsEffectivePreserve3D(this))
+        {
+            return null;
+        }
+
+        var hitTestEpoch = HitTestEpoch;
+        var screenOffsetEpoch = ScreenOffsetEpoch;
         // 整个子树的"接收输入"开关：Visibility 不可见或显式拒收 → 子和自己都不会被命中。
-        if (Visibility != Visibility.Visible || !IsHitTestVisible ||
+        if (Visibility != Visibility.Visible || !IsHitTestVisibleInTraversal() ||
             Styling.CssDisplayProperties.IsCollapsedFlexItem(this) ||
             Styling.CssDisplayProperties.IsExitInert(this))
         {
@@ -1824,10 +1869,13 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
             if (hit3D != null)
                 return hit3D;
         }
-        else if (!Styling.CssTransform3D.SuppressesChildrenOf(this))
+        else if (!Styling.CssTransform3D.SuppressesChildrenOf(this) && IsPointInsideChildLayoutClip(localPoint))
         {
-            var positionedChildren = Styling.CssPositionedLayout.PaintChildren(this);
-            var hitTestChildCount = IsPointInsideChildLayoutClip(localPoint) ? positionedChildren?.Count ?? InternalVisualChildrenCount : 0;
+            // Children can reuse the parent visibility check during this walk.
+            // A reentrant visibility or tree change makes them check their ancestors again.
+            using var parentScope = new HitTestParentScope(this, hitTestEpoch, screenOffsetEpoch);
+            using var positionedChildren = Styling.CssPositionedLayout.PaintChildren(this);
+            var hitTestChildCount = positionedChildren?.Count ?? InternalVisualChildrenCount;
             for (int i = hitTestChildCount - 1; i >= 0; i--)
             {
                 var promoted = positionedChildren is not null && positionedChildren[i].Promoted;
@@ -1859,7 +1907,7 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
                     }
                     if (!CssContentsLayout.IsContents(fe))
                     {
-                        if (!Styling.CssTransform3D.TryMapParentPointToChildLocal(fe, parentPoint, out var childLocal))
+                        if (!Styling.CssTransform3D.TryMapParentPointToChildLocal(fe, parentPoint, out var childLocal, childIsFlat: true))
                             continue;
                         parentPoint = new Point(childLocal.X + fe._visualBounds.X, childLocal.Y + fe._visualBounds.Y);
                     }
@@ -1873,17 +1921,15 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
             }
         }
 
-        if (this is Jalium.UI.Styling.ICssStyledBox or Controls.FlowDocumentPresentation { PassThroughSelfHit: true } ||
-            CssContentsLayout.IsContents(this) || CssContentsLayout.Suppressed(this) ||
-            Styling.CssDisplayProperties.EffectiveVisibility(this) != Visibility.Visible ||
-            Styling.CssPointerEventsProperties.Effective(this) == Styling.CssPointerEventsMode.None)
-            return null;
-
         // children 没命中 → 再判定 self：必须落在自己的 _visualBounds 内才算命中 self。
         // 与 WPF 一致：self bounds 决定的是"是否命中 self"，不参与决定"能否递归 children"。
         // Panel 等无 Background 控件还有第二层过滤 (Panel.HitTestCore override)，把"hit 自己
         // 又无 Background"的情况进一步丢弃，让下层 z-order sibling 接住空白点击。
-        if (!_visualBounds.Contains(point))
+        if (!_visualBounds.Contains(point) ||
+            this is Jalium.UI.Styling.ICssStyledBox or Controls.FlowDocumentPresentation { PassThroughSelfHit: true } ||
+            CssContentsLayout.IsContents(this) || CssContentsLayout.Suppressed(this) ||
+            Styling.CssDisplayProperties.EffectiveVisibility(this) != Visibility.Visible ||
+            Styling.CssPointerEventsProperties.Effective(this) == Styling.CssPointerEventsMode.None)
         {
             return null;
         }
@@ -2086,7 +2132,7 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
             return;
         }
 
-        _virtualizationRecycleParent = expectedParent;
+        _virtualizationRecycleParent = new(expectedParent);
         _virtualizationRecycleResourceGeneration = ResourceLookup.CacheGeneration;
         _virtualizationRecycleScopeFingerprint = ComputeResourceScopeFingerprint(expectedParent);
     }
@@ -2098,7 +2144,8 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
     /// </summary>
     private bool CanPreserveVirtualizationResourceScope(DependencyObject parent)
     {
-        return ReferenceEquals(_virtualizationRecycleParent, parent) &&
+        return _virtualizationRecycleParent?.TryGetTarget(out var expectedParent) == true &&
+               ReferenceEquals(expectedParent, parent) &&
                _virtualizationRecycleResourceGeneration == ResourceLookup.CacheGeneration &&
                _virtualizationRecycleScopeFingerprint == ComputeResourceScopeFingerprint(parent);
     }
@@ -2157,7 +2204,7 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
         Controls.TextBlock.RetireInitialLetterScope(this);
         if (CssInlineBox is { } fragments) ReleaseCssInlineFrame(fragments.Owner);
         Interlocked.Increment(ref s_inheritanceTreeVersion);
-        _inheritedSources = null;
+        _inheritedSources?.Clear();
         base.OnVisualParentChanged(oldParent);
         if (Jalium.UI.Styling.CssEngine.IsActive)
         {
@@ -2254,10 +2301,8 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
                 MarkDescendantLayoutInvalidForReattach(this);
             }
 
-            // Reparented elements must be re-measured/re-arranged in the new host tree.
+            // Measuring in the new host also invalidates arrangement and painting.
             InvalidateMeasure();
-            InvalidateArrange();
-            InvalidateVisual();
 
             // A subtree becomes loaded only when its new framework parent is already
             // connected to a presentation host. Window/PopupWindow set their own root
@@ -3177,6 +3222,20 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
 
     public event EventHandler? Initialized;
 
+    private int IndexOfLogicalChild(object child)
+    {
+        if (_logicalChildren is not { } children)
+            return -1;
+
+        for (int i = 0; i < children.Count; i++)
+        {
+            if (ReferenceEquals(children[i], child))
+                return i;
+        }
+
+        return -1;
+    }
+
     protected internal void AddLogicalChild(object? child)
     {
         if (child == null)
@@ -3189,11 +3248,11 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
             throw new InvalidOperationException("An element cannot be its own logical child.");
         }
 
-        _logicalChildren ??= new List<object>();
-        if (_logicalChildren.Any(candidate => ReferenceEquals(candidate, child)))
+        if (IndexOfLogicalChild(child) >= 0)
         {
             return;
         }
+        _logicalChildren ??= new List<object>();
 
         var preservesVirtualizationResourceScope =
             child is FrameworkElement candidate &&
@@ -3218,7 +3277,7 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
 
             element._logicalParent = this;
             Interlocked.Increment(ref s_inheritanceTreeVersion);
-            element._inheritedSources = null;
+            element._inheritedSources?.Clear();
             element.ReactivateBindings();
             if (IsLoaded)
             {
@@ -3239,14 +3298,17 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
         }
 
         _logicalChildren.Add(child);
-        if (!preservesVirtualizationResourceScope)
+        bool changesAncestry = child is FrameworkElement or FrameworkContentElement;
+        // Data items have no framework parent link. Custom redirects may still
+        // inspect the logical contents when choosing a lookup ancestor.
+        if (!preservesVirtualizationResourceScope && (changesAncestry || ResourceLookup.HasCustomAncestorRedirect))
         {
             ResourceLookup.InvalidateResourceCache();
         }
 
-        if (Jalium.UI.Styling.CssEngine.IsActive && child is FrameworkElement or FrameworkContentElement)
+        if (Jalium.UI.Styling.CssEngine.IsActive && changesAncestry)
         {
-            Jalium.UI.Styling.CssEngine.InvalidateSelectorDependents(this);
+            Jalium.UI.Styling.CssEngine.InvalidateSelectorDependents(this, childListChanged: true);
             Jalium.UI.Styling.CssRegisteredProperties.Invalidate(this);
             Jalium.UI.Styling.CssEvaluationScheduler.InvalidateSubtree(Jalium.UI.Styling.CssNode.Get((DependencyObject)child));
         }
@@ -3277,7 +3339,7 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
 
     protected internal void RemoveLogicalChild(object? child)
     {
-        int index = child == null ? -1 : _logicalChildren?.FindIndex(candidate => ReferenceEquals(candidate, child)) ?? -1;
+        int index = child == null ? -1 : IndexOfLogicalChild(child);
         if (index < 0)
         {
             return;
@@ -3297,7 +3359,7 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
 
             element._logicalParent = null;
             Interlocked.Increment(ref s_inheritanceTreeVersion);
-            element._inheritedSources = null;
+            element._inheritedSources?.Clear();
         }
 
         if (child is FrameworkContentElement contentChild && ReferenceEquals(contentChild.Parent, this))
@@ -3306,14 +3368,15 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
             contentChild.SetContentParent(null);
         }
 
-        if (!preservesVirtualizationResourceScope)
+        bool changesAncestry = child is FrameworkElement or FrameworkContentElement;
+        if (!preservesVirtualizationResourceScope && (changesAncestry || ResourceLookup.HasCustomAncestorRedirect))
         {
             ResourceLookup.InvalidateResourceCache();
         }
 
-        if (Jalium.UI.Styling.CssEngine.IsActive && child is FrameworkElement or FrameworkContentElement)
+        if (Jalium.UI.Styling.CssEngine.IsActive && changesAncestry)
         {
-            Jalium.UI.Styling.CssEngine.InvalidateSelectorDependents(this);
+            Jalium.UI.Styling.CssEngine.InvalidateSelectorDependents(this, childListChanged: true);
             Jalium.UI.Styling.CssRegisteredProperties.Invalidate(this);
             Jalium.UI.Styling.CssEvaluationScheduler.InvalidateSubtree(Jalium.UI.Styling.CssNode.Get((DependencyObject)child));
         }
@@ -3393,7 +3456,12 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
 
         _isLoaded = loaded;
         var routedEvent = loaded ? LoadedEvent : UnloadedEvent;
-        RaiseEvent(new RoutedEventArgs(routedEvent, this));
+        if (HasRoutedEventHandler(routedEvent)
+            || EventManager.GetClassHandlers(routedEvent, GetType()).Length != 0
+            || Diagnostics.RoutedEventDiagnostics.IsRecording)
+        {
+            RaiseEvent(new RoutedEventArgs(routedEvent, this));
+        }
 
         if (loaded)
         {
@@ -3414,9 +3482,9 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
 
         if (_logicalChildren != null)
         {
-            foreach (var child in _logicalChildren.OfType<FrameworkElement>())
+            foreach (var item in _logicalChildren)
             {
-                if (child.VisualParent == null)
+                if (item is FrameworkElement child && child.VisualParent is null)
                 {
                     child.SetLoadedState(loaded);
                 }

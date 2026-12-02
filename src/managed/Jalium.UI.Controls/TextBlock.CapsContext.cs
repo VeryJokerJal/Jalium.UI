@@ -21,16 +21,23 @@ public partial class TextBlock
             (CssCapsVariant)range.Run.GetValue(CssFontCaps.VariantProperty)! != CssCapsVariant.Normal);
         _hasPositionRequest = (CssPositionVariant)GetValue(CssFontPosition.VariantProperty)! != CssPositionVariant.Normal ||
             ranges.Any(range => (CssPositionVariant)range.Run.GetValue(CssFontPosition.VariantProperty)! != CssPositionVariant.Normal);
-        _hasEmojiRequest = _visualText.IndexOfAny(['\ufe0e', '\ufe0f']) >= 0;
+        _hasEmojiRequest = _visualText.AsSpan().IndexOfAny('\ufe0e', '\ufe0f') >= 0;
         var ownerEmoji = (CssEmojiVariant)GetValue(CssFontEmoji.VariantProperty)!;
-        int emojiAt = 0, emojiRange = 0;
-        foreach (var rune in _visualText.EnumerateRunes())
+        if (!_hasEmojiRequest && (ownerEmoji != CssEmojiVariant.Normal || ranges.Count > 0))
         {
-            while (emojiRange < ranges.Count && ranges[emojiRange].End <= emojiAt) emojiRange++;
-            var variant = emojiRange < ranges.Count && ranges[emojiRange].Start <= emojiAt
-                ? (CssEmojiVariant)ranges[emojiRange].Run.GetValue(CssFontEmoji.VariantProperty)! : ownerEmoji;
-            if (variant != CssEmojiVariant.Normal && CssEmojiData.IsParticipating(rune.Value)) { _hasEmojiRequest = true; break; }
-            emojiAt += rune.Utf16SequenceLength;
+            int emojiAt = 0, emojiRange = 0;
+            foreach (var rune in _visualText.EnumerateRunes())
+            {
+                while (emojiRange < ranges.Count && ranges[emojiRange].End <= emojiAt) emojiRange++;
+                var variant = emojiRange < ranges.Count && ranges[emojiRange].Start <= emojiAt
+                    ? (CssEmojiVariant)ranges[emojiRange].Run.GetValue(CssFontEmoji.VariantProperty)! : ownerEmoji;
+                if (variant != CssEmojiVariant.Normal && CssEmojiData.IsParticipating(rune.Value))
+                {
+                    _hasEmojiRequest = true;
+                    break;
+                }
+                emojiAt += rune.Utf16SequenceLength;
+            }
         }
         bool unicase = ownerCaps == CssCapsVariant.Unicase || ranges.Any(range =>
             (CssCapsVariant)range.Run.GetValue(CssFontCaps.VariantProperty)! == CssCapsVariant.Unicase);

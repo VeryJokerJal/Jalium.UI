@@ -52,7 +52,7 @@ internal sealed partial class WindowInputDispatcher
                 if (capture is not null && SameCapture())
                     Notify(() => HandleNativeCaptureChangedIfCurrent(0, _host.Self.Handle, SameCapture));
             }
-            ClearDetachedPressedChain(pressed, _mousePressedChain, _keyboardPressedChain, Notify);
+            ClearDetachedPressedChain(pressed, _mousePressedChain, _keyboardPressedChain, error => failure ??= error);
             if (cancel is not null) Notify(cancel);
         }
         if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();

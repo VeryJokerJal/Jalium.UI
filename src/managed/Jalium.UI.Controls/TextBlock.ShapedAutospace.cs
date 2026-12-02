@@ -67,6 +67,10 @@ public partial class TextBlock
 
     private bool CouldShapeAutospace()
     {
+        // ASCII without punctuation has no ideographic or punctuation spacing.
+        if (Ascii.IsValid(_visualText) && _visualText.AsSpan().IndexOfAny(";!?:") < 0)
+            return false;
+
         bool ideograph = false, alpha = false, numeric = false, punctuation = false;
         foreach (var rune in _visualText.EnumerateRunes())
         {
@@ -85,7 +89,17 @@ public partial class TextBlock
                 punctuation && (mode & CssTextAutospace.Punctuation) != 0 && UsesFrenchPunctuation(owner);
         }
         var ranges = GetInlineTextRanges();
-        if (!Enabled(this) && !ranges.Any(range => Enabled(range.Run))) return false;
+        var enabled = Enabled(this);
+        if (!enabled)
+        {
+            foreach (var range in ranges)
+            {
+                if (!Enabled(range.Run)) continue;
+                enabled = true;
+                break;
+            }
+        }
+        if (!enabled) return false;
         if (_autospaceReplacementWidths.Count > 0) return true;
         // Non-ASCII non-wide text and explicit directional controls may expose
         // different visual neighbors. Plain text without an eligible boundary

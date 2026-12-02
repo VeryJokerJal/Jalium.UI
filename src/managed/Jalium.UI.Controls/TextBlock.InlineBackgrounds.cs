@@ -14,7 +14,8 @@ public partial class TextBlock
 
     private void DrawInlineBackgrounds(DrawingContext context)
     {
-        foreach (var range in GetInlineBackgroundRanges())
+        if (GetInlineBackgroundRanges() is not { } ranges) return;
+        foreach (var range in ranges)
         {
             if (range.Element.Background is { } brush)
             {
@@ -43,7 +44,7 @@ public partial class TextBlock
     internal CssInlineBoxFragment[] GetDocumentDecorationFragments(Inline element)
     {
         EnsureLayout(GetLayoutConstraintWidth(TextContentSize.Width));
-        var fragments = GetInlineBackgroundRanges().FirstOrDefault(range => ReferenceEquals(range.Element, element))?.Fragments ?? [];
+        var fragments = GetInlineBackgroundRanges()?.FirstOrDefault(range => ReferenceEquals(range.Element, element))?.Fragments ?? [];
         var offset = TextContentOffset;
         if (offset == default && !IsVerticalTextLayout) return fragments;
         return fragments.Select(fragment =>
@@ -72,14 +73,14 @@ public partial class TextBlock
         return Ink(_inlines);
     }
 
-    private List<InlineBackgroundRange> GetInlineBackgroundRanges()
+    private List<InlineBackgroundRange>? GetInlineBackgroundRanges()
     {
-        var ranges = new List<InlineBackgroundRange>();
-        if (_inlines is null) return ranges;
+        if (_inlines is null) return null;
+        List<InlineBackgroundRange>? ranges = null;
         var offset = 0;
         foreach (var inline in _inlines)
-            CollectInlineBackgroundRanges(inline, ref offset, 0, ranges);
-        if (ranges.Count == 0) return ranges;
+            CollectInlineBackgroundRanges(inline, ref offset, 0, ref ranges);
+        if (ranges is null) return null;
         ranges.Sort(static (left, right) =>
         {
             var depth = left.Depth.CompareTo(right.Depth);
@@ -146,7 +147,7 @@ public partial class TextBlock
     }
 
     private static void CollectInlineBackgroundRanges(Inline inline, ref int offset,
-        int depth, List<InlineBackgroundRange> ranges)
+        int depth, ref List<InlineBackgroundRange>? ranges)
     {
         var start = offset;
         switch (inline)
@@ -159,10 +160,10 @@ public partial class TextBlock
                 break;
             case Span span:
                 foreach (var child in span.Inlines)
-                    CollectInlineBackgroundRanges(child, ref offset, depth + 1, ranges);
+                    CollectInlineBackgroundRanges(child, ref offset, depth + 1, ref ranges);
                 break;
         }
         if (offset > start && !CssDisplayProperties.SuppressesBoxTree(inline) && (inline.Background is not null || inline.GetValue(CssBorderImageProperties.SourceProperty) is not null))
-            ranges.Add(new InlineBackgroundRange(inline, start, offset, depth));
+            (ranges ??= new()).Add(new InlineBackgroundRange(inline, start, offset, depth));
     }
 }

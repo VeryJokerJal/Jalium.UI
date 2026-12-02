@@ -9,10 +9,12 @@ internal readonly struct DrawCommandBuffer : IEnumerable<DrawCommand>
 {
     private const int SegmentShift = 9;
     private const int SegmentSize = 1 << SegmentShift;
+    private const int MaxCachedSmallCommandCount = 4;
+    private const int MinimumPooledSize = 32;
+    private static readonly DrawCommand[]?[] s_smallBuffers = new DrawCommand[]?[MaxCachedSmallCommandCount];
     private readonly DrawCommand[]? _single;
     private readonly DrawCommand[][]? _segments;
     private readonly bool _pooled;
-    private const int MinimumPooledSize = 32;
 
     internal int Length { get; }
 
@@ -52,16 +54,24 @@ internal readonly struct DrawCommandBuffer : IEnumerable<DrawCommand>
 
     internal static DrawCommandBuffer CopyFrom(List<DrawCommand> commands)
     {
-        if (commands.Count <= SegmentSize)
+        int count = commands.Count;
+        if (count > 0 && count <= MaxCachedSmallCommandCount)
         {
-            if (commands.Count < MinimumPooledSize)
-                return new DrawCommandBuffer(commands.ToArray());
-            var single = ArrayPool<DrawCommand>.Shared.Rent(commands.Count);
+            // Many visuals record just a rectangle or a clipped text run.
+            // Reuse an exact-sized array to keep long-lived visual caches small.
+            var single = Interlocked.Exchange(ref s_smallBuffers[count - 1], null) ?? new DrawCommand[count];
             commands.CopyTo(single);
-            return new DrawCommandBuffer(single, commands.Count, pooled: true);
+            return new DrawCommandBuffer(single, count, pooled: true);
+        }
+        if (count <= SegmentSize)
+        {
+            if (count < MinimumPooledSize)
+                return new DrawCommandBuffer(commands.ToArray());
+            var single = ArrayPool<DrawCommand>.Shared.Rent(count);
+            commands.CopyTo(single);
+            return new DrawCommandBuffer(single, count, pooled: true);
         }
 
-        int count = commands.Count;
         var segments = new DrawCommand[(count + SegmentSize - 1) >> SegmentShift][];
         for (int i = 0, start = 0; i < segments.Length; i++, start += SegmentSize)
         {
@@ -79,7 +89,16 @@ internal readonly struct DrawCommandBuffer : IEnumerable<DrawCommand>
         if (!_pooled) return;
         if (_single is not null)
         {
-            ArrayPool<DrawCommand>.Shared.Return(_single, clearArray: true);
+            if (_single.Length <= MaxCachedSmallCommandCount)
+            {
+                Array.Clear(_single);
+                // The last holder can release on the render thread.
+                Interlocked.CompareExchange(ref s_smallBuffers[_single.Length - 1], _single, null);
+            }
+            else
+            {
+                ArrayPool<DrawCommand>.Shared.Return(_single, clearArray: true);
+            }
             return;
         }
         for (int i = 0, remaining = Length; remaining > 0; i++, remaining -= SegmentSize)
@@ -113,9 +132,9 @@ internal readonly struct DrawCommandBuffer : IEnumerable<DrawCommand>
 /// <para>
 /// Each visual cache, parent recording, and queued/working frame owns a
 /// reference. Replay borrows its root until completion. The last release
-/// returns large command buffers to the pool; released drawings must not be
-/// read or replayed. Small snapshots keep exact-sized arrays to avoid padding
-/// long-lived one-command visual caches to the pool's minimum bucket.
+/// returns reusable command buffers to their pools; released drawings must not
+/// be read or replayed. Small snapshots keep exact-sized arrays to avoid padding
+/// long-lived one-command visual caches to the array pool's minimum bucket.
 /// Payload snapshotting/canonicalization is performed by the recorder before
 /// publication and is independent of command-buffer ownership.
 /// </para>

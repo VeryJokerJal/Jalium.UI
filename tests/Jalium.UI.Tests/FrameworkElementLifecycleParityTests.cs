@@ -74,6 +74,18 @@ public class FrameworkElementLifecycleParityTests
     }
 
     [Fact]
+    public void LoadedState_NotifiesClassHandlersWithoutInstanceListeners()
+    {
+        var element = new ClassHandledLifecycleElement();
+
+        element.SetLoadedState(true);
+        element.SetLoadedState(false);
+
+        Assert.Equal(1, element.LoadedCount);
+        Assert.Equal(1, element.UnloadedCount);
+    }
+
+    [Fact]
     public void LayoutStateProperties_InvalidateAndAffectDesiredSizeAndCursorResolution()
     {
         var parent = new ProbeElement(default)
@@ -207,6 +219,20 @@ public class FrameworkElementLifecycleParityTests
         {
             ExceptionDispatchInfo.Capture(failure).Throw();
         }
+    }
+
+    private sealed class ClassHandledLifecycleElement : FrameworkElement
+    {
+        static ClassHandledLifecycleElement()
+        {
+            EventManager.RegisterClassHandler(typeof(ClassHandledLifecycleElement), LoadedEvent,
+                new RoutedEventHandler(static (sender, _) => ((ClassHandledLifecycleElement)sender).LoadedCount++));
+            EventManager.RegisterClassHandler(typeof(ClassHandledLifecycleElement), UnloadedEvent,
+                new RoutedEventHandler(static (sender, _) => ((ClassHandledLifecycleElement)sender).UnloadedCount++));
+        }
+
+        public int LoadedCount { get; private set; }
+        public int UnloadedCount { get; private set; }
     }
 
     private sealed class ProbeElement : FrameworkElement

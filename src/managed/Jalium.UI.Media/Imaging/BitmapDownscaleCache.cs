@@ -162,8 +162,8 @@ internal static class BitmapDownscaleCache
             {
                 byte[] thumbPixels = BoxFilterDownscale(
                     snap.Pixels, snap.Width, snap.Height, snap.Stride, bw, bh);
-                var newThumb = BitmapImage.FromPixels(thumbPixels, bw, bh, bw * 4);
-                if (newThumb == null) return;
+                var newThumb = BitmapImage.FromDecodedImage(new DecodedImage(
+                    thumbPixels, bw, bh, bw * 4, snap.Format, bufferIsExclusive: true));
 
                 long newBytes = (long)bw * bh * 4;
                 int evictedCount = 0;
@@ -235,48 +235,50 @@ internal static class BitmapDownscaleCache
     }
 
     /// <summary>
-    /// Scalar 2D box-filter downscale (BGRA8 → BGRA8)。源是 packed 像素 + stride,目标是
-    /// tight-packed bucketW × bucketH × 4。每个 dst 像素平均其覆盖的所有 src 像素。SIMD 优化
-    /// 可后续叠加;scalar 版本一次性 box-filter 在 ms 级别(几十张 1.3MB 图 ~50ms),够用。
+    /// Averages each covered rectangle of four-channel pixels, preserving channel order.
     /// </summary>
     internal static byte[] BoxFilterDownscale(
         byte[] src, int srcW, int srcH, int srcStride, int dstW, int dstH)
     {
         var dst = new byte[(long)dstW * dstH * 4];
-        for (int dy = 0; dy < dstH; ++dy)
+        if (dst.Length == 0) return dst;
+
+        // Every row uses the same horizontal partition. Compute byte offsets once.
+        const int stackColumnLimit = 512;
+        Span<int> sourceColumns = dstW < stackColumnLimit ? stackalloc int[dstW + 1] : new int[dstW + 1];
+        for (var x = 0; x <= dstW; x++)
+            sourceColumns[x] = (int)((long)x * srcW / dstW) * 4;
+
+        var destination = 0;
+        for (var y = 0; y < dstH; y++)
         {
-            long sy0 = (long)dy * srcH / dstH;
-            long sy1 = ((long)dy + 1) * srcH / dstH;
-            if (sy1 <= sy0) sy1 = sy0 + 1;
-            if (sy1 > srcH) sy1 = srcH;
+            var firstRow = (int)((long)y * srcH / dstH);
+            var endRow = Math.Max(firstRow + 1, (int)(((long)y + 1) * srcH / dstH));
 
-            for (int dx = 0; dx < dstW; ++dx)
+            for (var x = 0; x < dstW; x++)
             {
-                long sx0 = (long)dx * srcW / dstW;
-                long sx1 = ((long)dx + 1) * srcW / dstW;
-                if (sx1 <= sx0) sx1 = sx0 + 1;
-                if (sx1 > srcW) sx1 = srcW;
-
-                long b = 0, g = 0, r = 0, a = 0, count = 0;
-                for (long yy = sy0; yy < sy1; ++yy)
+                var firstColumn = sourceColumns[x];
+                // A bucket can be wider than the source when only the height shrinks.
+                var endColumn = Math.Max(firstColumn + 4, sourceColumns[x + 1]);
+                var pixelCount = (long)(endRow - firstRow) * ((endColumn - firstColumn) / 4);
+                long c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+                for (var row = firstRow; row < endRow; row++)
                 {
-                    long rowOff = yy * srcStride;
-                    for (long xx = sx0; xx < sx1; ++xx)
+                    var rowOffset = row * srcStride;
+                    var end = rowOffset + endColumn;
+                    for (var source = rowOffset + firstColumn; source < end; source += 4)
                     {
-                        long o = rowOff + xx * 4;
-                        b += src[o];
-                        g += src[o + 1];
-                        r += src[o + 2];
-                        a += src[o + 3];
-                        ++count;
+                        c0 += src[source];
+                        c1 += src[source + 1];
+                        c2 += src[source + 2];
+                        c3 += src[source + 3];
                     }
                 }
-                long doff = ((long)dy * dstW + dx) * 4;
-                if (count == 0) count = 1;
-                dst[doff]     = (byte)(b / count);
-                dst[doff + 1] = (byte)(g / count);
-                dst[doff + 2] = (byte)(r / count);
-                dst[doff + 3] = (byte)(a / count);
+
+                dst[destination++] = (byte)(c0 / pixelCount);
+                dst[destination++] = (byte)(c1 / pixelCount);
+                dst[destination++] = (byte)(c2 / pixelCount);
+                dst[destination++] = (byte)(c3 / pixelCount);
             }
         }
         return dst;

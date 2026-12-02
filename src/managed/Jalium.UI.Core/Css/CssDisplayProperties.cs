@@ -150,8 +150,7 @@ internal static class CssDisplayProperties
     internal static Visibility EffectiveVisibility(DependencyObject target)
     {
         if (CssRubyVisibility.Suppressed(target)) return Visibility.Collapsed;
-        if (CssTableLayout.ColumnSuppressed(target)) return Visibility.Collapsed;
-        if (CssTableLayout.TrackSuppressed(target)) return Visibility.Collapsed;
+        if (CssTableLayout.SuppressesVisibility(target)) return Visibility.Collapsed;
         if (CssReplacedContent.IsSuppressed(target)) return Visibility.Collapsed;
         if (CssContentsLayout.Suppressed(target)) return Visibility.Collapsed;
         if (!HasVisibilityDeclarations) return Visibility.Visible;
@@ -265,13 +264,12 @@ internal static class CssDisplayProperties
         if (!CssEngine.IsActive) return false;
         for (Visual? node = element; node is not null; node = node.VisualParent)
         {
-            if (node is not UIElement current ||
-                current.HasLocalValue(UIElement.VisibilityProperty) ||
-                current.HasExplicitAnimation(UIElement.VisibilityProperty)) continue;
-            if (current is FrameworkElement { CssRuntimeState.Applied: { } applied } &&
+            if (node is FrameworkElement { CssRuntimeState.Applied: { } applied } current &&
+                current.HasAutomaticTransition(SpecificationProperty) &&
                 applied.TryGetValue(SpecificationProperty, out var value) &&
                 value.Value is CssDisplaySpecification { None: true } &&
-                current.HasAutomaticTransition(SpecificationProperty))
+                !current.HasLocalValue(UIElement.VisibilityProperty) &&
+                !current.HasExplicitAnimation(UIElement.VisibilityProperty))
                 return true;
         }
         return false;

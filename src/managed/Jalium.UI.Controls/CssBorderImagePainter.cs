@@ -6,12 +6,12 @@ namespace Jalium.UI.Controls;
 /// <summary>Nine-slice CSS border-image painting. The center and edge phases preserve content stacking.</summary>
 internal static partial class CssBorderImagePainter
 {
-    internal static bool Active(FrameworkElement owner, Rect bounds, Thickness border)
+    internal static bool Active(FrameworkElement owner, Size size)
     {
         var style = StyleOwner(owner);
         return !CssTableLayout.CollapsedStructure(style) &&
             !(style is FrameworkElement element && CssRubyBoxMetrics.IsStructural(element)) &&
-            style.GetValue(CssBorderImageProperties.SourceProperty) is CssBorderImageSource source && source.Resolve(owner, bounds.Size) is not null;
+            style.GetValue(CssBorderImageProperties.SourceProperty) is CssBorderImageSource source && source.Resolve(owner, size) is not null;
     }
     internal readonly record struct Axis(double Start, double Tile, double Step, int Count);
     internal static Axis Tiles(double start, double extent, double tile, CssBorderImageRepeat repeat)

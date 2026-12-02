@@ -1,5 +1,6 @@
 using System.Reflection;
 using Jalium.UI.Media;
+using Jalium.UI.Styling;
 
 namespace Jalium.UI.Tests;
 
@@ -54,6 +55,30 @@ public class RenderBoundsTransformTests
         Place(el, 50, 60, 100, 40);
 
         Assert.Equal(el.GetScreenBounds(), el.GetRenderBounds());
+    }
+
+    [Fact]
+    public void ProjectionChainTracksChangingInputsOnAnAncestor()
+    {
+        var ancestor = new TestElement();
+        var child = new TestElement();
+        ancestor.AddChild(child);
+        Assert.False(CssTransform3D.ChainHas3DTransform(child));
+
+        CssTransform3D.SetPerspective(ancestor, 600);
+        Assert.True(CssTransform3D.ChainHas3DTransform(child));
+        Assert.False(CssTransform3D.ChainHas3DTransform(child, stopAt: ancestor));
+
+        CssTransform3D.SetTransformStyle(ancestor, CssTransformStyle.Preserve3D);
+        ancestor.ClearValue(CssTransform3D.PerspectiveProperty);
+        Assert.True(CssTransform3D.ChainHas3DTransform(child));
+
+        ancestor.SetAnimatedValue(CssTransform3D.OriginZProperty, 20d, holdEndValue: false);
+        ancestor.ClearValue(CssTransform3D.TransformStyleProperty);
+        Assert.True(CssTransform3D.ChainHas3DTransform(child));
+
+        ancestor.ClearAnimatedValue(CssTransform3D.OriginZProperty);
+        Assert.False(CssTransform3D.ChainHas3DTransform(child));
     }
 
     [Fact]

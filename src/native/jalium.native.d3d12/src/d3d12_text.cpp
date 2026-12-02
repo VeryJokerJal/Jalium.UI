@@ -4,8 +4,36 @@
 #include "jalium_dwrite_font_math.h"
 #include "jalium_dwrite_font_features.h"
 #include <algorithm>
+#include <cmath>
 
 namespace jalium {
+namespace {
+
+constexpr uint64_t kLayoutHashBasis = 0xCBF29CE484222325ull;
+
+void MixLayoutHash(uint64_t& hash, const void* data, size_t size) noexcept
+{
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= bytes[i];
+        hash *= 0x100000001B3ull;
+    }
+}
+
+bool DrawFitsSingleLine(IDWriteTextLayout* layout, float oldWidth, float oldHeight,
+                         float width, float height)
+{
+    if (!std::isfinite(width) || !std::isfinite(height) || width <= 0 || height <= 0) {
+        return false;
+    }
+
+    DWRITE_TEXT_METRICS metrics{};
+    return SUCCEEDED(layout->GetMetrics(&metrics)) && metrics.lineCount == 1 &&
+        metrics.widthIncludingTrailingWhitespace <= std::min(oldWidth, width) &&
+        metrics.height <= std::min(oldHeight, height);
+}
+
+} // namespace
 
 D3D12TextFormat::D3D12TextFormat(
     IDWriteFactory* factory,
@@ -31,6 +59,21 @@ D3D12TextFormat::D3D12TextFormat(
         fontSize,
         L"",  // Locale
         &format_);
+
+    if (format_ && !registeredFont_) {
+        ComPtr<IDWriteFontCollection> systemFonts;
+        if (SUCCEEDED(format_->GetFontCollection(&systemFonts)) && systemFonts) {
+            auto* collectionIdentity = systemFonts.Get();
+            auto key = kLayoutHashBasis;
+            MixLayoutHash(key, &factory_, sizeof(factory_));
+            MixLayoutHash(key, &collectionIdentity, sizeof(collectionIdentity));
+            MixLayoutHash(key, fontFamily, wcslen(fontFamily) * sizeof(wchar_t));
+            MixLayoutHash(key, &fontSize_, sizeof(fontSize_));
+            MixLayoutHash(key, &weight, sizeof(weight));
+            MixLayoutHash(key, &style, sizeof(style));
+            defaultLayoutStyleKey_ = key;
+        }
+    }
 }
 
 void D3D12TextFormat::SetAlignment(int32_t alignment) {
@@ -55,8 +98,10 @@ void D3D12TextFormat::SetAlignment(int32_t alignment) {
             break;
     }
 
-    format_->SetTextAlignment(textAlignment);
-    InvalidateLayoutCache();
+    if (format_->GetTextAlignment() != textAlignment) {
+        format_->SetTextAlignment(textAlignment);
+        InvalidateLayoutCache();
+    }
 }
 
 void D3D12TextFormat::SetParagraphAlignment(int32_t alignment) {
@@ -177,23 +222,21 @@ JaliumResult D3D12TextFormat::SetFontFeatures(const JaliumFontFeature* features,
 uint64_t D3D12TextFormat::HashLayoutKey(
     const wchar_t* text, uint32_t textLength) const noexcept
 {
-    uint64_t h = 0xCBF29CE484222325ull;  // FNV-1a 64-bit
-    auto mix = [&h](const void* p, size_t n) {
-        const uint8_t* b = static_cast<const uint8_t*>(p);
-        for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 0x100000001B3ull; }
-    };
-    mix(&textLength, sizeof(textLength));
+    auto h = kLayoutHashBasis;
+    MixLayoutHash(h, &textLength, sizeof(textLength));
     if (text && textLength)
-        mix(text, static_cast<size_t>(textLength) * sizeof(wchar_t));
-    mix(&maxLines_, sizeof(maxLines_));
-    if (!fontFeatures_.empty()) mix(fontFeatures_.data(), fontFeatures_.size() * sizeof(JaliumFontFeature));
+        MixLayoutHash(h, text, static_cast<size_t>(textLength) * sizeof(wchar_t));
+    MixLayoutHash(h, &maxLines_, sizeof(maxLines_));
+    if (!fontFeatures_.empty())
+        MixLayoutHash(h, fontFeatures_.data(), fontFeatures_.size() * sizeof(JaliumFontFeature));
     return h;
 }
 
 void D3D12TextFormat::InvalidateLayoutCache() noexcept
 {
-    layoutMap_.clear();
-    layoutLru_.clear();
+    defaultLayoutStyleKey_ = 0;
+    layoutCache_.byKey.clear();
+    layoutCache_.lru.clear();
 }
 
 void D3D12TextFormat::ApplyMaxLinesClamp(IDWriteTextLayout* layout) const noexcept
@@ -251,7 +294,7 @@ HRESULT D3D12TextFormat::CreateLayout(
     if (!factory_ || !format_) return E_FAIL;
 
     // Two-tier key design:
-    //   - `key` (text + maxLines only) drives the physical layoutMap_ cache.
+    //   - The layout cache uses the text and layout-affecting font settings.
     //     SetMaxWidth/SetMaxHeight can replay the cached shaped layout against
     //     any new dimensions without re-running DirectWrite's heavy text
     //     analysis + glyph shaping, so width/height fluctuations no longer
@@ -266,34 +309,50 @@ HRESULT D3D12TextFormat::CreateLayout(
         uint64_t gk = key;
         gk ^= (uint64_t)reinterpret_cast<uintptr_t>(this)
               + 0x9E3779B97F4A7C15ull + (gk << 6) + (gk >> 2);
-        auto mixGk = [&gk](const void* p, size_t n) {
-            const uint8_t* b = static_cast<const uint8_t*>(p);
-            for (size_t i = 0; i < n; ++i) { gk ^= b[i]; gk *= 0x100000001B3ull; }
-        };
-        mixGk(&maxWidth,  sizeof(maxWidth));
-        mixGk(&maxHeight, sizeof(maxHeight));
+        MixLayoutHash(gk, &maxWidth, sizeof(maxWidth));
+        MixLayoutHash(gk, &maxHeight, sizeof(maxHeight));
         *outKey = gk;
     }
-    if (auto it = layoutMap_.find(key); it != layoutMap_.end()) {
-        // Hit. Promote to MRU and re-apply the caller's dimensions to the
-        // cached layout (cheap: just invalidates the layout's internal layout
-        // calc — the heavy text-analysis / shaping work is preserved).
-        layoutLru_.splice(layoutLru_.begin(), layoutLru_, it->second);
-        IDWriteTextLayout* cached = it->second->layout.Get();
+
+    // The measurement and rendering formats can differ in antialiasing and
+    // hinting. Their default DirectWrite layout settings are identical.
+    // Keep shared layouts on one thread since resizing a layout mutates it.
+    const bool shared = defaultLayoutStyleKey_ != 0 && textLength <= kSharedLayoutTextLimit;
+    auto* cache = &layoutCache_;
+    auto cacheKey = key;
+    if (shared) {
+        static thread_local LayoutCache defaultLayouts;
+        cache = &defaultLayouts;
+        MixLayoutHash(cacheKey, &defaultLayoutStyleKey_, sizeof(defaultLayoutStyleKey_));
+    }
+
+    if (auto it = cache->byKey.find(cacheKey); it != cache->byKey.end()) {
+        cache->lru.splice(cache->lru.begin(), cache->lru, it->second);
+        auto& entry = *it->second;
+        IDWriteTextLayout* cached = entry.layout.Get();
         if (cached) {
-            cached->SetMaxWidth(maxWidth);
-            cached->SetMaxHeight(maxHeight);
-            // Re-apply the maxLines clamp: SetMaxHeight(maxHeight) above just
-            // overwrote any clamp baked in on a prior call, and the cache key
-            // excludes maxWidth so a width change still lands here as a hit.
-            ApplyMaxLinesClamp(cached);
+            const bool resize = maxLines_ != 0 || !entry.hasDimensions ||
+                entry.width != maxWidth || entry.height != maxHeight;
+            // A leading, top-aligned line that fits both boxes has the same
+            // glyph positions in either box. Reuse the measured positions for
+            // painting. Measurement and caret queries use the requested size.
+            if (resize && !(shared && outKey && entry.hasDimensions &&
+                    DrawFitsSingleLine(cached, entry.width, entry.height, maxWidth, maxHeight))) {
+                const auto widthResult = cached->SetMaxWidth(maxWidth);
+                const auto heightResult = cached->SetMaxHeight(maxHeight);
+                ApplyMaxLinesClamp(cached);
+                entry.hasDimensions = SUCCEEDED(widthResult) && SUCCEEDED(heightResult);
+                entry.width = maxWidth;
+                entry.height = maxHeight;
+            }
             cached->AddRef();
             *layout = cached;
             jalium::text_stats::AddLayoutHit();
             return S_OK;
         }
         // Defensive: empty slot — drop and fall through to recreate.
-        layoutMap_.erase(it);
+        cache->lru.erase(it->second);
+        cache->byKey.erase(it);
     }
 
     jalium::text_stats::AddLayoutMiss();
@@ -313,13 +372,18 @@ HRESULT D3D12TextFormat::CreateLayout(
         // Insert final (post-maxLines) layout. ComPtr's raw-pointer ctor
         // AddRefs, so the cache owns its own ref while *layout keeps the
         // caller's +1 from CreateTextLayout. Evict LRU tail at capacity.
-        if (layoutLru_.size() >= kLayoutCacheCap) {
-            layoutMap_.erase(layoutLru_.back().key);
-            layoutLru_.pop_back();
+        if (cache->lru.size() >= (shared ? kSharedLayoutCacheCap : kLayoutCacheCap)) {
+            cache->byKey.erase(cache->lru.back().key);
+            cache->lru.pop_back();
             jalium::text_stats::AddLayoutEviction(1);
         }
-        layoutLru_.push_front({ key, ComPtr<IDWriteTextLayout>(*layout) });
-        layoutMap_[key] = layoutLru_.begin();
+        cache->lru.push_front({ cacheKey, ComPtr<IDWriteTextLayout>(*layout), maxWidth, maxHeight, true });
+        try {
+            cache->byKey.emplace(cacheKey, cache->lru.begin());
+        } catch (...) {
+            cache->lru.pop_front();
+            throw;
+        }
     }
 
     return hr;

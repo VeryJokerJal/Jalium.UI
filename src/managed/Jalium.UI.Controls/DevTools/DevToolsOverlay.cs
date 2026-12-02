@@ -16,6 +16,7 @@ internal sealed class DevToolsOverlay
 {
     private readonly Window _targetWindow;
     private FrameworkElement? _highlightedElement;
+    private (Rect Bounds, Rect? Margin, Rect? Padding)? _lastDrawnHighlight;
     private readonly SolidColorBrush _marginBrush;
     private readonly SolidColorBrush _paddingBrush;
 
@@ -162,6 +163,12 @@ internal sealed class DevToolsOverlay
                     _animationStopwatch.Restart();
                 }
             }
+            else if (_animationStopwatch.Elapsed.TotalMilliseconds >= AnimationDurationMs)
+            {
+                // The selected element remains highlighted once the pulse
+                // settles. An idle inspected window can stop repainting.
+                StopAnimation();
+            }
 
             _targetWindow.RequestFullInvalidation();
             _targetWindow.InvalidateWindow();
@@ -200,6 +207,17 @@ internal sealed class DevToolsOverlay
 
         // Calculate the element's bounds relative to the window
         return GetElementBoundsInWindow(_highlightedElement);
+    }
+
+    internal bool NeedsFullHighlightRedraw => _highlightedElement != null &&
+        _animationTimer == null && _lastDrawnHighlight != GetHighlightGeometry();
+
+    private (Rect Bounds, Rect? Margin, Rect? Padding)? GetHighlightGeometry()
+    {
+        if (_highlightedElement is not { } element || GetElementBoundsInWindow(element) is not { } bounds)
+            return null;
+
+        return (bounds, GetMarginBandBounds(element), element is Control control ? GetPaddingBandBounds(control) : null);
     }
 
     /// <summary>
@@ -319,18 +337,9 @@ internal sealed class DevToolsOverlay
         DrawRenderDiagnosticsOverlay(dc);
         DrawRulerOverlay(dc);
 
-        if (_highlightedElement == null)
-        {
-            return;
-        }
-
-        var bounds = GetHighlightBounds();
-        if (!bounds.HasValue)
-        {
-            return;
-        }
-
-        var rect = bounds.Value;
+        _lastDrawnHighlight = GetHighlightGeometry();
+        if (_lastDrawnHighlight is not { } highlight) return;
+        var (rect, margin, padding) = highlight;
 
         // Try to get the native RenderTarget for the advanced glow effect
         if (dc is RenderTargetDrawingContext rtdc)
@@ -381,13 +390,13 @@ internal sealed class DevToolsOverlay
             }
 
             // Draw margin area (if the element is a FrameworkElement with margin)
-            if (_highlightedElement is FrameworkElement fe && GetMarginBandBounds(fe) is { } marginRect)
+            if (margin is { } marginRect)
             {
                 dc.DrawRectangle(_marginBrush, null, marginRect);
             }
 
             // Draw padding area (if the element is a Control with padding)
-            if (_highlightedElement is Control control && GetPaddingBandBounds(control) is { } paddingRect)
+            if (padding is { } paddingRect)
             {
                 dc.DrawRectangle(_paddingBrush, null, paddingRect);
             }
@@ -398,20 +407,20 @@ internal sealed class DevToolsOverlay
         else
         {
             // Fallback to simple rendering if native context not available
-            DrawSimpleOverlay(dc, rect);
+            DrawSimpleOverlay(dc, rect, margin, padding);
         }
     }
 
     /// <summary>
     /// Fallback simple overlay drawing when native rendering is not available.
     /// </summary>
-    private void DrawSimpleOverlay(DrawingContext dc, Rect rect)
+    private void DrawSimpleOverlay(DrawingContext dc, Rect rect, Rect? margin, Rect? padding)
     {
         var highlightFillBrush = new SolidColorBrush(Color.FromArgb(50, DevToolsTheme.AccentColor.R, DevToolsTheme.AccentColor.G, DevToolsTheme.AccentColor.B));
         var highlightBorderBrush = new SolidColorBrush(DevToolsTheme.AccentColor);
 
         // Draw margin area
-        if (_highlightedElement is FrameworkElement fe && GetMarginBandBounds(fe) is { } marginRect)
+        if (margin is { } marginRect)
         {
             dc.DrawRectangle(_marginBrush, null, marginRect);
         }
@@ -420,7 +429,7 @@ internal sealed class DevToolsOverlay
         dc.DrawRectangle(highlightFillBrush, null, rect);
 
         // Draw padding area
-        if (_highlightedElement is Control control && GetPaddingBandBounds(control) is { } paddingRect)
+        if (padding is { } paddingRect)
         {
             dc.DrawRectangle(_paddingBrush, null, paddingRect);
         }

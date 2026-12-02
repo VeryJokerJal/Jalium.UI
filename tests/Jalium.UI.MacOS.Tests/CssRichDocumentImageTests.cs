@@ -172,7 +172,7 @@ public sealed class CssRichDocumentImageTests : IDisposable
         var box = Editor(new Paragraph(new Run(Words))); box.BorderBrush = Brushes.Green; box.BorderThickness = new(4);
         Css.SetStyle(box, $"border-image:image({(transparent ? "transparent" : "red")}) 10 fill / 4px;"); Layout(box);
         Assert.NotNull(box.GetValue(CssBorderImageProperties.SourceProperty));
-        Assert.True(CssBorderImagePainter.Active(box, new(box.RenderSize), box.BorderThickness));
+        Assert.True(CssBorderImagePainter.Active(box, box.RenderSize));
         Assert.Equal(transparent ? Colors.White : Colors.Red, Sample(box, 1, 1));
         Css.SetStyle(box, "border-image:none;"); Layout(box); Assert.Equal(Colors.Green, Sample(box, 1, 1));
     }

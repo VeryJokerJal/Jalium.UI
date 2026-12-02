@@ -1,5 +1,7 @@
 using System.ComponentModel;
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using Jalium.UI;
 using Jalium.UI.Core.Platform;
@@ -426,6 +428,35 @@ internal sealed partial class DispatcherCore : IDisposable
            && CheckAccess()
            && Volatile.Read(ref _disableProcessingCount) == 0
            && t_inlineInvokeDepth < MaxInlineInvokeDepth;
+
+    internal bool TryInvokeIdleCallback(Action callback, bool deferCriticalFailure = false)
+    {
+        if (!TryInvokeInline(DispatcherPriority.Normal))
+            return false;
+
+        lock (_instanceLock)
+        {
+            if (_isShutdown || _disposed || _queue.Count != 0)
+                return false;
+        }
+
+        t_inlineInvokeDepth++;
+        try
+        {
+            callback();
+        }
+        catch (Exception ex) when (deferCriticalFailure)
+        {
+            // Frame notifications isolate subscriber exceptions. Forward a
+            // render failure to the critical dispatcher path with its stack.
+            BeginInvokeCritical(ExceptionDispatchInfo.Capture(ex).Throw);
+        }
+        finally
+        {
+            t_inlineInvokeDepth--;
+        }
+        return true;
+    }
 
     /// <summary>
     /// Executes the specified <see cref="Action"/> asynchronously on the dispatcher thread at the given priority.
@@ -1256,11 +1287,14 @@ internal sealed partial class DispatcherCore : IDisposable
     // (e.g. autorepeat, high-rate wheel) from reverse-starving dispatcher operations:
     // at most this many input dispatches run between two dispatcher batches.
     private const int MaxInputMessagesPerDrain = 16;
+    private const uint BackloggedInputAgeMs = 32;
+    private static readonly long s_inputDrainTicks = Stopwatch.Frequency * 6 / 1000;
+    private static readonly long s_backloggedInputDrainTicks = Stopwatch.Frequency * 16 / 1000;
 
     /// <summary>
     /// Dispatches pending hardware/input messages (mouse, keyboard, touch/pointer)
     /// for this thread so they are not starved behind posted dispatcher wake
-    /// messages. Windows only; called at the tail of each WM_DISPATCHER_INVOKE batch.
+    /// messages. Used by the Windows pump and the WM_DISPATCHER_INVOKE handler.
     /// </summary>
     private void DrainPendingInputMessages()
     {
@@ -1273,6 +1307,8 @@ internal sealed partial class DispatcherCore : IDisposable
         _drainingInput = true;
         try
         {
+            long start = Stopwatch.GetTimestamp();
+            bool catchingUpOnInput = false;
             int budget = MaxInputMessagesPerDrain;
             bool retrievedAny = true;
             while (retrievedAny && budget > 0)
@@ -1281,12 +1317,19 @@ internal sealed partial class DispatcherCore : IDisposable
                 // One message per class per pass: PeekMessage range filters preserve
                 // FIFO order within each class, and the round-robin interleaves the
                 // classes instead of draining all of one before the others.
-                if (!TryDispatchOneInputMessage(WM_MOUSEFIRST, WM_MOUSELAST, ref budget, ref retrievedAny))
+                if (!TryDispatchOneInputMessage(WM_MOUSEFIRST, WM_MOUSELAST, ref budget, ref retrievedAny, ref catchingUpOnInput))
                     return;
-                if (!TryDispatchOneInputMessage(WM_KEYFIRST, WM_KEYLAST, ref budget, ref retrievedAny))
+                if (!TryDispatchOneInputMessage(WM_KEYFIRST, WM_KEYLAST, ref budget, ref retrievedAny, ref catchingUpOnInput))
                     return;
-                if (!TryDispatchOneInputMessage(WM_TOUCHFIRST, WM_POINTERLAST, ref budget, ref retrievedAny))
+                if (!TryDispatchOneInputMessage(WM_TOUCHFIRST, WM_POINTERLAST, ref budget, ref retrievedAny, ref catchingUpOnInput))
                     return;
+
+                // Expensive wheel or pointer handlers can exhaust a frame before
+                // reaching the message count limit. Leave enough time for older
+                // input to catch up before yielding to queued dispatcher work.
+                long timeBudget = catchingUpOnInput ? s_backloggedInputDrainTicks : s_inputDrainTicks;
+                if (Stopwatch.GetTimestamp() - start >= timeBudget)
+                    break;
             }
         }
         finally
@@ -1299,7 +1342,8 @@ internal sealed partial class DispatcherCore : IDisposable
     // Returns false when the drain must stop immediately (a WM_QUIT was synthesized —
     // PeekMessage returns WM_QUIT regardless of the range filter once PostQuitMessage
     // has been called and the queue runs dry; re-post it for the outer pump and bail).
-    private bool TryDispatchOneInputMessage(uint first, uint last, ref int budget, ref bool retrievedAny)
+    private bool TryDispatchOneInputMessage(
+        uint first, uint last, ref int budget, ref bool retrievedAny, ref bool catchingUpOnInput)
     {
         if (budget <= 0)
             return true;
@@ -1315,6 +1359,9 @@ internal sealed partial class DispatcherCore : IDisposable
 
         budget--;
         retrievedAny = true;
+        if (!catchingUpOnInput)
+            catchingUpOnInput = unchecked((uint)Environment.TickCount - msg.time) >= BackloggedInputAgeMs;
+
         TranslateMessageW(ref msg);
         DispatchMessageW(ref msg);
         return true;

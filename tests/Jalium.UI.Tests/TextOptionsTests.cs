@@ -36,6 +36,30 @@ public class TextOptionsTests
         Assert.Equal(FlowDirection.RightToLeft,b.FlowDirection);
     }
 
+    [Theory]
+    [InlineData((int)TextRenderingMode.Grayscale, 0, 0)]
+    [InlineData(0, (int)TextFormattingMode.Display, 0)]
+    [InlineData(0, 0, (int)TextHintingMode.Animated)]
+    public void RecordedTextPool_PreservesEachPaintMode(int rendering, int formatting, int hinting)
+    {
+        var plain = new FormattedText("mode identity", "Test Sans", 18) { Foreground = Brushes.Black };
+        var styled = new FormattedText("mode identity", "Test Sans", 18)
+        {
+            Foreground = Brushes.Black,
+            TextRenderingMode = rendering,
+            TextFormattingMode = formatting,
+            TextHintingMode = hinting,
+        };
+
+        var original = Jalium.UI.Media.Rendering.DrawingObjectPool.CanonicalizeFormattedText(plain);
+        var captured = Jalium.UI.Media.Rendering.DrawingObjectPool.CanonicalizeFormattedText(styled);
+
+        Assert.NotSame(original, captured);
+        Assert.Equal(rendering, captured.TextRenderingMode);
+        Assert.Equal(formatting, captured.TextFormattingMode);
+        Assert.Equal(hinting, captured.TextHintingMode);
+    }
+
     private sealed class Element : DependencyObject { }
 
     [Fact]

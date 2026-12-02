@@ -83,15 +83,7 @@ internal static class DrawInputSnapshotter
         }
     }
 
-    public static FormattedText SnapshotText(FormattedText text)
-    {
-        // Keep the common scalar solid-text path in the existing value pool.
-        if (text.Foreground is null or SolidColorBrush && !text.HasCharacterFormats)
-            return text;
-        return text.CreateRenderSnapshot(SnapshotTextBrush(text.Foreground), SnapshotTextBrush);
-    }
-
-    private static Brush? SnapshotTextBrush(Brush? brush)
+    internal static Brush? SnapshotTextBrush(Brush? brush)
     {
         if (brush is null or SolidColorBrush)
             return DrawingObjectPool.CanonicalizeBrush(brush);
@@ -157,6 +149,11 @@ internal static class DrawInputSnapshotter
         if (geometry.IsFrozen)
         {
             return geometry;
+        }
+
+        if (geometry is PathGeometry path && path.GetBakedSnapshot() is { } bakedSnapshot)
+        {
+            return bakedSnapshot;
         }
 
         var snapshot = geometry.CloneCurrentValue();

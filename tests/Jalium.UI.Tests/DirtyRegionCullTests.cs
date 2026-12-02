@@ -1,4 +1,5 @@
 using Jalium.UI.Controls;
+using Jalium.UI.Documents;
 using Jalium.UI.Media;
 using Jalium.UI.Rendering;
 
@@ -26,6 +27,25 @@ namespace Jalium.UI.Tests;
 public class DirtyRegionCullTests
 {
     private const double Vp = 200; // viewport (clip) width/height
+
+    [Fact]
+    public void ArrangingHostInSameSlot_DoesNotDirtyEmptyAdornerLayer()
+    {
+        var host = new RecordingCullHost();
+        var decorator = new AdornerDecorator { Child = new TestLeaf() };
+        host.AddChild(decorator);
+        var bounds = new Rect(0, 0, Vp, Vp);
+        decorator.Measure(bounds.Size);
+        decorator.Arrange(bounds);
+        host.Reset();
+
+        decorator.InvalidateArrange();
+        decorator.Arrange(bounds);
+
+        Assert.Contains(decorator, host.DirtyElements);
+        Assert.DoesNotContain(decorator.AdornerLayer, host.DirtyElements);
+        Assert.True(decorator.AdornerLayer.IsArrangeValid);
+    }
 
     // ── Fakes ────────────────────────────────────────────────────────────────
 
@@ -117,6 +137,64 @@ public class DirtyRegionCullTests
         row.Arrange(Inside(20));
 
         Assert.Contains(row, host.DirtyElements);
+    }
+
+    [Fact]
+    public void ViewportDamageCoversRowTranslationAndResizedRowsStillRegister()
+    {
+        var (host, clip) = BuildClipTree();
+        var row = AddRow(clip, Inside(10));
+        host.Reset();
+
+        Assert.True(clip.TryInvalidateArrangedChildrenClip());
+        row.Arrange(Inside(20), damageCoveredByViewport: true);
+
+        Assert.Equal(Inside(20), row.VisualBounds);
+        Assert.Empty(host.DirtyElements);
+        Assert.Equal(new Rect(0, 0, Vp, Vp), Assert.Single(host.DirtyRects));
+
+        row.Arrange(new Rect(0, 20, 100, 60), damageCoveredByViewport: true);
+
+        Assert.Contains(row, host.DirtyElements);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void PhysicalScrollingDamagesOnlyTheStableClippedViewport(bool clipped)
+    {
+        var host = new RecordingCullHost();
+        var content = new Border { Height = 800 };
+        var viewer = new ScrollViewer
+        {
+            Template = null,
+            ClipToBounds = clipped,
+            Content = content,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Hidden
+        };
+        host.AddChild(viewer);
+        var viewport = new Rect(20, 40, 160, 100);
+        viewer.Measure(viewport.Size);
+        viewer.Arrange(viewport);
+        var before = content.GetDirtyRenderBounds();
+        Assert.True(before.Height > viewport.Height);
+        host.Reset();
+
+        viewer.ScrollToVerticalOffset(72);
+
+        Assert.True(viewer.IsArrangeValid);
+        Assert.Equal(before.Y - 72, content.GetScreenBounds().Y);
+        if (clipped)
+        {
+            Assert.DoesNotContain(content, host.DirtyElements);
+            Assert.Equal(viewport, Assert.Single(host.DirtyRects));
+        }
+        else
+        {
+            Assert.Contains(content, host.DirtyElements);
+            Assert.Contains(before, host.DirtyRects);
+        }
     }
 
     [Fact]

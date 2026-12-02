@@ -17,9 +17,15 @@ internal static class DependencyObjectSubscriptionProbe
             Assert.NotNull(optionalState);
             var state = optionalState.GetValue(source); if (state == null) return 0;
             owner = state;
-            var name = eventName switch { "PropertyChangedInternal" => "PropertyChanged", "ValueSourceInvalidatedInternal" => "ValueSourceInvalidated", _ => eventName };
+            var name = eventName switch { "PropertyChangedInternal" => "_propertyChanged", "ValueSourceInvalidatedInternal" => "ValueSourceInvalidated", _ => eventName };
             field = state.GetType().GetField(name, Fields); Assert.NotNull(field);
         }
-        return (field.GetValue(owner) as Delegate)?.GetInvocationList().Length ?? 0;
+        return field.GetValue(owner) switch
+        {
+            Delegate { Target: System.Collections.ICollection callbacks }
+                when callbacks.GetType().DeclaringType == typeof(DependencyObject) => callbacks.Count,
+            Delegate callback => callback.GetInvocationList().Length,
+            _ => 0,
+        };
     }
 }

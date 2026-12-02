@@ -9,6 +9,7 @@ namespace Jalium.UI.Input;
 public sealed class InputGestureCollection : IList<InputGesture>, IList
 {
     private readonly List<InputGesture> _gestures;
+    private volatile InputGesture[]? _dispatchSnapshot;
     private bool _isReadOnly;
 
     /// <summary>
@@ -55,7 +56,7 @@ public sealed class InputGestureCollection : IList<InputGesture>, IList
         set
         {
             CheckReadOnly();
-            _gestures[index] = value;
+            SetGesture(index, value);
         }
     }
 
@@ -66,8 +67,28 @@ public sealed class InputGestureCollection : IList<InputGesture>, IList
         {
             CheckReadOnly();
             if (value is InputGesture gesture)
-                _gestures[index] = gesture;
+                SetGesture(index, gesture);
         }
+    }
+
+    private void SetGesture(int index, InputGesture gesture)
+    {
+        lock (_gestures)
+        {
+            _gestures[index] = gesture;
+            _dispatchSnapshot = null;
+        }
+    }
+
+    // A gesture callback may edit this collection while matching. Keep the
+    // current dispatch's view stable and publish a new snapshot after a change.
+    internal ReadOnlySpan<InputGesture> GetDispatchSnapshot()
+    {
+        if (_dispatchSnapshot is { } snapshot)
+            return snapshot;
+
+        lock (_gestures)
+            return _dispatchSnapshot ??= _gestures.ToArray();
     }
 
     /// <summary>
@@ -91,11 +112,20 @@ public sealed class InputGestureCollection : IList<InputGesture>, IList
     {
         CheckReadOnly();
         ArgumentNullException.ThrowIfNull(inputGesture);
-        _gestures.Add(inputGesture);
-        return _gestures.Count - 1;
+        return AppendGesture(inputGesture);
     }
 
     void ICollection<InputGesture>.Add(InputGesture item) => Add(item);
+
+    private int AppendGesture(InputGesture gesture)
+    {
+        lock (_gestures)
+        {
+            _gestures.Add(gesture);
+            _dispatchSnapshot = null;
+            return _gestures.Count - 1;
+        }
+    }
 
     /// <summary>
     /// Adds the input gestures in <paramref name="collection"/> to the end of the collection.
@@ -116,19 +146,14 @@ public sealed class InputGestureCollection : IList<InputGesture>, IList
                 throw new NotSupportedException("Collection only accepts InputGesture instances.");
             }
 
-            _gestures.Add(gesture);
+            AppendGesture(gesture);
         }
     }
 
     int IList.Add(object? value)
     {
         CheckReadOnly();
-        if (value is InputGesture gesture)
-        {
-            _gestures.Add(gesture);
-            return _gestures.Count - 1;
-        }
-        return -1;
+        return value is InputGesture gesture ? AppendGesture(gesture) : -1;
     }
 
     /// <summary>
@@ -137,7 +162,11 @@ public sealed class InputGestureCollection : IList<InputGesture>, IList
     public void Clear()
     {
         CheckReadOnly();
-        _gestures.Clear();
+        lock (_gestures)
+        {
+            _gestures.Clear();
+            _dispatchSnapshot = null;
+        }
     }
 
     /// <summary>
@@ -170,14 +199,19 @@ public sealed class InputGestureCollection : IList<InputGesture>, IList
     public void Insert(int index, InputGesture item)
     {
         CheckReadOnly();
-        _gestures.Insert(index, item);
+        lock (_gestures)
+        {
+            _gestures.Insert(index, item);
+            _dispatchSnapshot = null;
+        }
     }
 
     void IList.Insert(int index, object? value)
     {
-        CheckReadOnly();
         if (value is InputGesture gesture)
-            _gestures.Insert(index, gesture);
+            Insert(index, gesture);
+        else
+            CheckReadOnly();
     }
 
     /// <summary>
@@ -186,20 +220,30 @@ public sealed class InputGestureCollection : IList<InputGesture>, IList
     public void Remove(InputGesture inputGesture)
     {
         CheckReadOnly();
-        _gestures.Remove(inputGesture);
+        RemoveGesture(inputGesture);
     }
 
     bool ICollection<InputGesture>.Remove(InputGesture item)
     {
         CheckReadOnly();
-        return _gestures.Remove(item);
+        return RemoveGesture(item);
     }
 
     void IList.Remove(object? value)
     {
         CheckReadOnly();
         if (value is InputGesture gesture)
-            _gestures.Remove(gesture);
+            RemoveGesture(gesture);
+    }
+
+    private bool RemoveGesture(InputGesture gesture)
+    {
+        lock (_gestures)
+        {
+            if (!_gestures.Remove(gesture)) return false;
+            _dispatchSnapshot = null;
+            return true;
+        }
     }
 
     /// <summary>
@@ -208,7 +252,11 @@ public sealed class InputGestureCollection : IList<InputGesture>, IList
     public void RemoveAt(int index)
     {
         CheckReadOnly();
-        _gestures.RemoveAt(index);
+        lock (_gestures)
+        {
+            _gestures.RemoveAt(index);
+            _dispatchSnapshot = null;
+        }
     }
 
     /// <summary>
