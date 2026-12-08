@@ -275,7 +275,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Android workload installation failed' }
           $packages = "$env:RUNNER_TEMP/android-sdk-packages.txt"
           @('ndk;27.2.12479018', 'platforms;android-36', 'build-tools;36.0.0') | Set-Content -LiteralPath $packages -Encoding ascii
-          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" --package_file $packages
+          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" "--package_file=$packages"
           if ($LASTEXITCODE -ne 0) { throw 'Android SDK installation failed' }
       - uses: actions/download-artifact@v4
         with:
@@ -320,7 +320,7 @@ jobs:
           if-no-files-found: error
 
   android-net11-consumer:
-    if: ${{ needs.android-package.result == 'success' && (inputs.mode == '' || inputs.mode == 'all' || inputs.mode == 'qualify-existing-native') }}
+    if: ${{ always() && !cancelled() && needs.android-package.result == 'success' && inputs.mode != 'android-consumer' }}
     needs: android-package
     runs-on: windows-2025
     timeout-minutes: 45
@@ -348,11 +348,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Android workload installation failed' }
           $packages = "$env:RUNNER_TEMP/android-sdk-packages.txt"
           @('platforms;android-37.0', 'build-tools;37.0.0') | Set-Content -LiteralPath $packages -Encoding ascii
-          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" --package_file $packages
+          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" "--package_file=$packages"
           if ($LASTEXITCODE -ne 0) { throw 'Android SDK installation failed' }
       - uses: actions/download-artifact@v4
         with:
           name: nuget-common
+          run-id: ${{ inputs.mode == 'android-retry' && inputs.source_run || github.run_id }}
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/packages
       - uses: actions/download-artifact@v4
         with:
