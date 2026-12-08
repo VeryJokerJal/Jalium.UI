@@ -344,7 +344,7 @@ jobs:
         run: |
           dotnet workload install android --version 11.0.100.1
           if ($LASTEXITCODE -ne 0) { throw 'Android workload installation failed' }
-          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" 'platforms;android-37' 'build-tools;37.0.0'
+          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" 'platforms;android-37.0' 'build-tools;37.0.0'
           if ($LASTEXITCODE -ne 0) { throw 'Android SDK installation failed' }
       - uses: actions/download-artifact@v4
         with:
