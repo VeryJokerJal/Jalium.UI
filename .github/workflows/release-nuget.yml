@@ -273,7 +273,9 @@ jobs:
         run: |
           dotnet workload install android --version 10.0.300.2
           if ($LASTEXITCODE -ne 0) { throw 'Android workload installation failed' }
-          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" 'ndk;27.2.12479018' 'platforms;android-36' 'build-tools;36.0.0'
+          $packages = "$env:RUNNER_TEMP/android-sdk-packages.txt"
+          @('ndk;27.2.12479018', 'platforms;android-36', 'build-tools;36.0.0') | Set-Content -LiteralPath $packages -Encoding ascii
+          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" --package_file $packages
           if ($LASTEXITCODE -ne 0) { throw 'Android SDK installation failed' }
       - uses: actions/download-artifact@v4
         with:
@@ -344,7 +346,9 @@ jobs:
         run: |
           dotnet workload install android --version 11.0.100.1
           if ($LASTEXITCODE -ne 0) { throw 'Android workload installation failed' }
-          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" 'platforms;android-37.0' 'build-tools;37.0.0'
+          $packages = "$env:RUNNER_TEMP/android-sdk-packages.txt"
+          @('platforms;android-37.0', 'build-tools;37.0.0') | Set-Content -LiteralPath $packages -Encoding ascii
+          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" --package_file $packages
           if ($LASTEXITCODE -ne 0) { throw 'Android SDK installation failed' }
       - uses: actions/download-artifact@v4
         with:

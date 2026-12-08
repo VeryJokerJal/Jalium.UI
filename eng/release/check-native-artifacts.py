@@ -23,7 +23,6 @@ def main():
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     assert head == args.source_commit, "Unexpected release checkout"
     run = api(args.repository, f"runs/{args.run}")
-    assert run["status"] == "completed", "Native source run is still running"
     native_commit = run["head_sha"]
     contracts = set()
     for revision in (native_commit, head):
@@ -34,7 +33,9 @@ def main():
     jobs = api(args.repository, f"runs/{args.run}/jobs?filter=latest&per_page=100")["jobs"]
     native_jobs = [job for job in jobs if job["name"] == "windows-native"
                    or job["name"].startswith(("linux-native (", "macos-native ("))]
-    assert len(native_jobs) == 7 and all(job["conclusion"] == "success" for job in native_jobs), "Native jobs did not all pass"
+    # A qualification run may still be testing managed consumers after all native jobs have passed.
+    assert len(native_jobs) == len(NAMES) and all(job["status"] == "completed" and job["conclusion"] == "success"
+                                                 for job in native_jobs), "Native jobs did not all pass"
     artifacts = api(args.repository, f"runs/{args.run}/artifacts?per_page=100")["artifacts"]
     selected = [item for item in artifacts if item["name"] in NAMES and not item["expired"]
                 and item["workflow_run"]["head_sha"] == native_commit]
