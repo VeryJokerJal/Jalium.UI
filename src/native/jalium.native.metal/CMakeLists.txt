@@ -309,7 +309,7 @@ if(JALIUM_METAL_BUILD_TESTS AND APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     target_compile_options(jalium.native.metal.regression PRIVATE -fobjc-arc)
     target_link_libraries(jalium.native.metal.regression PRIVATE
         jalium.native.metal jalium.native.core jalium.native.platform jalium.native.media.apple
-        "-framework AppKit" "-framework CoreFoundation" "-framework CoreGraphics" "-framework ImageIO" "-framework Metal")
+        "-framework AppKit" "-framework CoreFoundation" "-framework CoreGraphics" "-framework ImageIO" "-framework Metal" "-framework QuartzCore")
     add_test(NAME jalium.native.metal.regression COMMAND jalium.native.metal.regression)
     set_tests_properties(jalium.native.metal.regression PROPERTIES TIMEOUT 30)
     add_test(NAME jalium.native.metal.retained-viewport COMMAND jalium.native.metal.regression --retained-viewport)
