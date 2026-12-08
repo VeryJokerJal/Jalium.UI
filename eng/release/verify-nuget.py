@@ -45,6 +45,8 @@ def verify(folder, version, commit):
                     assert f"runtimes/{rid}/native/{core}" in names, (package, rid)
             elif identity == "Jalium.UI.Build":
                 assert "tools/net10.0/jalxamlc.dll" in names, package
+                runtime = json.loads(archive.read("tools/net10.0/jalxamlc.runtimeconfig.json"))["runtimeOptions"]
+                assert runtime.get("rollForward") == "Major", (package, "portable compiler runtime roll-forward")
                 for rid in ["win-x64", "win-arm64", "linux-x64", "linux-arm64", "osx-x64", "osx-arm64"]:
                     binary = "node.exe" if rid.startswith("win-") else "node"
                     path = f"tasks/net10.0/tools/css-tooling/node/{rid}/{binary}"

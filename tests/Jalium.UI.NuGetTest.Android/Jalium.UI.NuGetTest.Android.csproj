@@ -2,6 +2,7 @@
 
   <PropertyGroup>
     <TargetFramework>net10.0-android</TargetFramework>
+    <TargetFramework Condition="'$(JaliumConsumerTargetFramework)' != ''">$(JaliumConsumerTargetFramework)</TargetFramework>
     <OutputType>Exe</OutputType>
     <ApplicationId>com.jalium.ui.nugettest</ApplicationId>
     <ApplicationVersion>1</ApplicationVersion>

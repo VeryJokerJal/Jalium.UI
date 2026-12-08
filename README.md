@@ -4,13 +4,13 @@
 
 # Jalium.UI
 
-**A GPU-Accelerated Cross-Platform UI Framework for .NET 10**
+**A GPU-Accelerated Cross-Platform UI Framework for .NET 10 and .NET 11**
 
 Build native applications with **C#**, **JALXAML with Razor syntax**, and **CSS styling & layout** across **Windows**, **macOS**, **Linux**, and **Android**, with **iOS/iPadOS** and **tvOS** development hosts and a native **visionOS** build path.
 
 [![NuGet](https://img.shields.io/nuget/v/Jalium.UI?style=flat-square&logo=nuget&label=NuGet&color=004880)](https://www.nuget.org/packages/Jalium.UI)
 [![Release](https://img.shields.io/github/v/release/VeryJokerJal/Jalium.UI?style=flat-square&logo=github&label=Release)](https://github.com/VeryJokerJal/Jalium.UI/releases/latest)
-[![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4?style=flat-square&logo=dotnet)](https://dotnet.microsoft.com/)
+[![.NET 10 and 11](https://img.shields.io/badge/.NET-10%20%2F%2011-512BD4?style=flat-square&logo=dotnet)](https://dotnet.microsoft.com/)
 [![Linux CI](https://img.shields.io/github/actions/workflow/status/VeryJokerJal/Jalium.UI/linux.yml?branch=master&style=flat-square&logo=linux&label=Linux)](https://github.com/VeryJokerJal/Jalium.UI/actions/workflows/linux.yml)
 [![Apple CI](https://img.shields.io/github/actions/workflow/status/VeryJokerJal/Jalium.UI/apple.yml?branch=master&style=flat-square&logo=apple&label=Apple)](https://github.com/VeryJokerJal/Jalium.UI/actions/workflows/apple.yml)
 [![License](https://img.shields.io/github/license/VeryJokerJal/Jalium.UI?style=flat-square&label=License)](https://github.com/VeryJokerJal/Jalium.UI/blob/master/LICENSE)
@@ -66,7 +66,7 @@ Build native applications with **C#**, **JALXAML with Razor syntax**, and **CSS 
 ## Platforms and status
 
 > [!IMPORTANT]
-> The current source version is **26.11.1**, defined in [`Directory.Build.props`](https://github.com/VeryJokerJal/Jalium.UI/blob/master/Directory.Build.props). Because the framework is under active development, keep all `Jalium.UI.*` package versions strictly aligned. Source support, package layouts, and validation coverage have distinct boundaries.
+> The current source version is **26.11.2**, defined in [`Directory.Build.props`](https://github.com/VeryJokerJal/Jalium.UI/blob/master/Directory.Build.props). Because the framework is under active development, keep all `Jalium.UI.*` package versions strictly aligned. Source support, package layouts, and validation coverage have distinct boundaries.
 
 | Platform | Application entry | Native host and rendering | Scope |
 | --- | --- | --- | --- |
@@ -256,13 +256,13 @@ Generated markup and explicitly registered views help trimming/AOT. Runtime pars
 Choose the entry package for the application platform:
 
 ```bash
-dotnet add package Jalium.UI.Desktop --version 26.11.1   # Windows
-dotnet add package Jalium.UI.Linux --version 26.11.1     # Linux
-dotnet add package Jalium.UI.MacOS --version 26.11.1     # macOS
-dotnet add package Jalium.UI.Android --version 26.11.1   # Android
+dotnet add package Jalium.UI.Desktop --version 26.11.2   # Windows
+dotnet add package Jalium.UI.Linux --version 26.11.2     # Linux
+dotnet add package Jalium.UI.MacOS --version 26.11.2     # macOS
+dotnet add package Jalium.UI.Android --version 26.11.2   # Android
 ```
 
-Run only the command for your target. Match the project's target framework to the platform table and install its .NET workload where required. Shared libraries can reference `Jalium.UI`; the final application supplies the native platform entry. Use the source projects for iOS/tvOS development and their static native payloads.
+Use the package for your platform. .NET 10 apps use the target frameworks in the platform table. .NET 11 apps use `net11.0-windows`, `net11.0`, `net11.0-macos`, or `net11.0-android` and install the corresponding workload where required. Shared libraries can reference `Jalium.UI`, with the final application supplying the native platform entry. Use the source projects for iOS/tvOS development and their static native payloads.
 
 ---
 
@@ -281,7 +281,7 @@ On Windows, create an empty directory containing `HelloJalium.csproj`:
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Jalium.UI.Desktop" Version="26.11.1" />
+    <PackageReference Include="Jalium.UI.Desktop" Version="26.11.2" />
   </ItemGroup>
 </Project>
 ```
@@ -404,7 +404,7 @@ CSS includes selectors, cascade/layers, custom properties, media/container queri
 
 | Scope | Requirements |
 | --- | --- |
-| **Managed** | .NET 10 SDK compatible with [`global.json`](https://github.com/VeryJokerJal/Jalium.UI/blob/master/global.json): minimum `10.0.300`, `latestFeature` roll-forward, prereleases allowed |
+| **Managed** | [`global.json`](https://github.com/VeryJokerJal/Jalium.UI/blob/master/global.json) selects .NET SDK `10.0.300` or a compatible later SDK using `major` roll-forward |
 | **Native** | CMake **3.28+** and a C++20 toolchain; Apple sources also use Objective-C++ |
 | **Windows native solution** | Visual Studio C++ workload, Windows SDK, **v145** toolset, and Vulkan SDK for the checked-in full native solution |
 | **Linux** | Ninja, GCC/Clang, Vulkan headers/loader, X11/Wayland development libraries, and Fontconfig; see the [dependency list](https://github.com/VeryJokerJal/Jalium.UI/blob/master/docs/linux.md#build-validate-and-package) |

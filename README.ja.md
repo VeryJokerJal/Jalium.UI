@@ -4,13 +4,13 @@
 
 # Jalium.UI
 
-**.NET 10 向け GPU アクセラレーション クロスプラットフォーム UI フレームワーク**
+**.NET 10 / .NET 11 向け GPU アクセラレーション クロスプラットフォーム UI フレームワーク**
 
 **C#**、**Razor 対応 JALXAML**、**CSS スタイル＆レイアウト**で **Windows**、**macOS**、**Linux**、**Android** のネイティブ描画を提供し、**iOS/iPadOS**・**tvOS** 開発ホストと **visionOS** ネイティブビルド経路も備えます。
 
 [![NuGet](https://img.shields.io/nuget/v/Jalium.UI?style=flat-square&logo=nuget&label=NuGet&color=004880)](https://www.nuget.org/packages/Jalium.UI)
 [![Release](https://img.shields.io/github/v/release/VeryJokerJal/Jalium.UI?style=flat-square&logo=github&label=Release)](https://github.com/VeryJokerJal/Jalium.UI/releases/latest)
-[![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4?style=flat-square&logo=dotnet)](https://dotnet.microsoft.com/)
+[![.NET 10 / 11](https://img.shields.io/badge/.NET-10%20%2F%2011-512BD4?style=flat-square&logo=dotnet)](https://dotnet.microsoft.com/)
 [![Linux CI](https://img.shields.io/github/actions/workflow/status/VeryJokerJal/Jalium.UI/linux.yml?branch=master&style=flat-square&logo=linux&label=Linux)](https://github.com/VeryJokerJal/Jalium.UI/actions/workflows/linux.yml)
 [![Apple CI](https://img.shields.io/github/actions/workflow/status/VeryJokerJal/Jalium.UI/apple.yml?branch=master&style=flat-square&logo=apple&label=Apple)](https://github.com/VeryJokerJal/Jalium.UI/actions/workflows/apple.yml)
 [![License](https://img.shields.io/github/license/VeryJokerJal/Jalium.UI?style=flat-square&label=License)](https://github.com/VeryJokerJal/Jalium.UI/blob/master/LICENSE)
@@ -66,7 +66,7 @@
 ## プラットフォームと開発状況
 
 > [!IMPORTANT]
-> 現在のソースバージョンは **26.11.0** で、[`Directory.Build.props`](https://github.com/VeryJokerJal/Jalium.UI/blob/master/Directory.Build.props) に定義されています。開発は継続中です。すべての `Jalium.UI.*` パッケージのバージョンを揃えてください。ソース実装、パッケージ構成、検証範囲はそれぞれ異なります。
+> 現在のソースバージョンは **26.11.2** で、[`Directory.Build.props`](https://github.com/VeryJokerJal/Jalium.UI/blob/master/Directory.Build.props) に定義されています。開発は継続中です。すべての `Jalium.UI.*` パッケージのバージョンを揃えてください。ソース実装、パッケージ構成、検証範囲はそれぞれ異なります。
 
 | プラットフォーム | アプリケーションの入口 | ネイティブホストと描画 | 範囲 |
 | --- | --- | --- | --- |
@@ -256,13 +256,13 @@ GPU バックエンド（D3D12/Vulkan/Metal）とパス描画エンジン（`Ren
 対象プラットフォームの入口パッケージを選択してください。
 
 ```bash
-dotnet add package Jalium.UI.Desktop --version 26.11.0   # Windows
-dotnet add package Jalium.UI.Linux --version 26.11.0     # Linux
-dotnet add package Jalium.UI.MacOS --version 26.11.0     # macOS
-dotnet add package Jalium.UI.Android --version 26.11.0   # Android
+dotnet add package Jalium.UI.Desktop --version 26.11.2   # Windows
+dotnet add package Jalium.UI.Linux --version 26.11.2     # Linux
+dotnet add package Jalium.UI.MacOS --version 26.11.2     # macOS
+dotnet add package Jalium.UI.Android --version 26.11.2   # Android
 ```
 
-対象のコマンドを一つだけ実行し、表に従ってターゲットフレームワークと必要な .NET workload を設定します。共有ライブラリは `Jalium.UI` を参照でき、最終アプリケーションがプラットフォーム入口を提供します。iOS/tvOS 開発ではソースプロジェクトと静的ネイティブペイロードを使用します。
+対象プラットフォーム用のパッケージを使用してください。.NET 10 アプリは表にあるターゲットフレームワークを使用します。.NET 11 アプリは `net11.0-windows`、`net11.0`、`net11.0-macos`、`net11.0-android` を使用でき、必要に応じて対応する .NET workload をインストールします。共有ライブラリは `Jalium.UI` を参照でき、最終アプリケーションがプラットフォーム入口を提供します。iOS/tvOS 開発ではソースプロジェクトと静的ネイティブペイロードを使用します。
 
 ---
 
@@ -281,7 +281,7 @@ Windows 上の空のディレクトリに `HelloJalium.csproj` を作成しま�
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Jalium.UI.Desktop" Version="26.11.0" />
+    <PackageReference Include="Jalium.UI.Desktop" Version="26.11.2" />
   </ItemGroup>
 </Project>
 ```
@@ -404,7 +404,7 @@ CSS は実装済みのセレクター、カスケード/レイヤー、カスタ
 
 | 対象 | 要件 |
 | --- | --- |
-| **マネージド** | [`global.json`](https://github.com/VeryJokerJal/Jalium.UI/blob/master/global.json) に対応する .NET 10 SDK。最低 `10.0.300`、`latestFeature` ロールフォワード、プレリリース可 |
+| **マネージド** | [`global.json`](https://github.com/VeryJokerJal/Jalium.UI/blob/master/global.json) の `major` ロールフォワードで .NET SDK `10.0.300` または互換性のある新しいバージョンを選択 |
 | **ネイティブ** | CMake **3.28+** と C++20。Apple ソースは Objective-C++ も使用 |
 | **Windows ネイティブソリューション** | Visual Studio C++、Windows SDK、**v145** ツールセット、完全なソリューション用の Vulkan SDK |
 | **Linux** | Ninja、GCC/Clang、Vulkan ヘッダー/ローダー、X11/Wayland 開発ライブラリ、Fontconfig。[依存関係一覧](https://github.com/VeryJokerJal/Jalium.UI/blob/master/docs/linux.md#build-validate-and-package)を参照 |

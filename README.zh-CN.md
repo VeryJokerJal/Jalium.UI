@@ -4,13 +4,13 @@
 
 # Jalium.UI
 
-**面向 .NET 10 的 GPU 加速跨平台 UI 框架**
+**面向 .NET 10 和 .NET 11 的 GPU 加速跨平台 UI 框架**
 
 使用 **C#**、支持 **Razor 语法的 JALXAML** 与 **CSS 样式布局**，提供 **Windows**、**macOS**、**Linux**、**Android** 原生渲染，以及 **iOS/iPadOS**、**tvOS** 开发宿主和 **visionOS** 原生构建路径。
 
 [![NuGet](https://img.shields.io/nuget/v/Jalium.UI?style=flat-square&logo=nuget&label=NuGet&color=004880)](https://www.nuget.org/packages/Jalium.UI)
 [![Release](https://img.shields.io/github/v/release/VeryJokerJal/Jalium.UI?style=flat-square&logo=github&label=Release)](https://github.com/VeryJokerJal/Jalium.UI/releases/latest)
-[![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4?style=flat-square&logo=dotnet)](https://dotnet.microsoft.com/)
+[![.NET 10 和 11](https://img.shields.io/badge/.NET-10%20%2F%2011-512BD4?style=flat-square&logo=dotnet)](https://dotnet.microsoft.com/)
 [![Linux CI](https://img.shields.io/github/actions/workflow/status/VeryJokerJal/Jalium.UI/linux.yml?branch=master&style=flat-square&logo=linux&label=Linux)](https://github.com/VeryJokerJal/Jalium.UI/actions/workflows/linux.yml)
 [![Apple CI](https://img.shields.io/github/actions/workflow/status/VeryJokerJal/Jalium.UI/apple.yml?branch=master&style=flat-square&logo=apple&label=Apple)](https://github.com/VeryJokerJal/Jalium.UI/actions/workflows/apple.yml)
 [![License](https://img.shields.io/github/license/VeryJokerJal/Jalium.UI?style=flat-square&label=License)](https://github.com/VeryJokerJal/Jalium.UI/blob/master/LICENSE)
@@ -66,7 +66,7 @@
 ## 平台与项目状态
 
 > [!IMPORTANT]
-> 当前源码版本为 **26.11.0**，以 [`Directory.Build.props`](https://github.com/VeryJokerJal/Jalium.UI/blob/master/Directory.Build.props) 为准。项目仍在持续开发，请保持所有 `Jalium.UI.*` 包版本严格一致。源码实现、包的 RID 布局和实际验证范围分别如下。
+> 当前源码版本为 **26.11.2**，以 [`Directory.Build.props`](https://github.com/VeryJokerJal/Jalium.UI/blob/master/Directory.Build.props) 为准。项目仍在持续开发，请保持所有 `Jalium.UI.*` 包版本严格一致。源码实现、包的 RID 布局和实际验证范围分别如下。
 
 | 平台 | 应用入口 | 原生宿主与渲染 | 范围 |
 | --- | --- | --- | --- |
@@ -287,13 +287,13 @@ window.Show();
 选择应用目标平台对应的入口包：
 
 ```bash
-dotnet add package Jalium.UI.Desktop --version 26.11.0   # Windows
-dotnet add package Jalium.UI.Linux --version 26.11.0     # Linux
-dotnet add package Jalium.UI.MacOS --version 26.11.0     # macOS
-dotnet add package Jalium.UI.Android --version 26.11.0   # Android
+dotnet add package Jalium.UI.Desktop --version 26.11.2   # Windows
+dotnet add package Jalium.UI.Linux --version 26.11.2     # Linux
+dotnet add package Jalium.UI.MacOS --version 26.11.2     # macOS
+dotnet add package Jalium.UI.Android --version 26.11.2   # Android
 ```
 
-只执行目标平台对应的一条命令，并按平台表设置项目的目标框架，安装所需的 .NET workload。共享类库可引用 `Jalium.UI`，最终应用负责提供原生平台入口。iOS/tvOS 开发使用对应的源码项目与静态原生载荷。
+按目标平台选择入口包。.NET 10 应用使用平台表中的目标框架。.NET 11 应用可分别使用 `net11.0-windows`、`net11.0`、`net11.0-macos` 或 `net11.0-android`，并按需安装对应的 workload。共享类库可引用 `Jalium.UI`，最终应用负责提供原生平台入口。iOS/tvOS 开发使用对应的源码项目与静态原生载荷。
 
 ---
 
@@ -312,7 +312,7 @@ dotnet add package Jalium.UI.Android --version 26.11.0   # Android
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Jalium.UI.Desktop" Version="26.11.0" />
+    <PackageReference Include="Jalium.UI.Desktop" Version="26.11.2" />
   </ItemGroup>
 </Project>
 ```
@@ -435,7 +435,7 @@ CSS 已覆盖实现子集中的选择器、层叠/层、自定义属性、媒体
 
 | 范围 | 要求 |
 | --- | --- |
-| **托管** | 与 [`global.json`](https://github.com/VeryJokerJal/Jalium.UI/blob/master/global.json) 兼容的 .NET 10 SDK：最低 `10.0.300`，采用 `latestFeature` 前滚，允许预发行版 |
+| **托管** | [`global.json`](https://github.com/VeryJokerJal/Jalium.UI/blob/master/global.json) 使用 `major` 前滚策略，选择 .NET SDK `10.0.300` 或兼容的更高版本 |
 | **原生** | CMake **3.28+** 与 C++20 工具链；Apple 源码另使用 Objective-C++ |
 | **Windows 原生解决方案** | Visual Studio C++ 工作负载、Windows SDK、**v145** 工具集，以及完整原生解决方案需要的 Vulkan SDK |
 | **Linux** | Ninja、GCC/Clang、Vulkan 头文件/loader、X11/Wayland 开发库与 Fontconfig，参见[依赖列表](https://github.com/VeryJokerJal/Jalium.UI/blob/master/docs/linux.md#build-validate-and-package) |
