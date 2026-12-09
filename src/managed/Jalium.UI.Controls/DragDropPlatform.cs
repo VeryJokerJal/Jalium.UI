@@ -28,6 +28,11 @@ internal static partial class DragDropPlatform
     private static ConditionalWeakTable<UIElement, DropTargetRootMembership>?
         s_dropTargetRoots;
 
+    [ThreadStatic]
+    private static Stack<(Visual Visual, bool AncestorAllowsDrop)>? t_dropTargetWalk;
+
+    private const int MaxReusableDropTargetWalkCapacity = 256;
+
     private sealed class DropTargetRootMembership
     {
         internal DropTargetRootMembership(Window window)
@@ -93,32 +98,41 @@ internal static partial class DragDropPlatform
         bool ancestorAllowsDrop = HasAllowDropVisualAncestor(subtreeRoot);
         Dictionary<Window, int>? deltas = null;
         HashSet<Window>? touchedWindows = null;
-        var stack = new Stack<(Visual Visual, bool AncestorAllowsDrop)>();
-        stack.Push((subtreeRoot, ancestorAllowsDrop));
-
-        while (stack.Count != 0)
+        var stack = t_dropTargetWalk ?? new Stack<(Visual Visual, bool AncestorAllowsDrop)>();
+        t_dropTargetWalk = null;
+        try
         {
-            var (visual, ancestorAllows) = stack.Pop();
-            bool allowsDrop = visual is UIElement element && DragDrop.GetAllowDrop(element);
-            Window? desiredWindow = allowsDrop && !ancestorAllows ? window : null;
-
-            if (visual is UIElement uiElement)
+            stack.Push((subtreeRoot, ancestorAllowsDrop));
+            while (stack.TryPop(out var entry))
             {
-                ReconcileDropTargetRoot(
-                    uiElement,
-                    desiredWindow,
-                    ref deltas,
-                    ref touchedWindows);
-            }
+                var (visual, ancestorAllows) = entry;
+                bool allowsDrop = visual is UIElement element && DragDrop.GetAllowDrop(element);
+                Window? desiredWindow = allowsDrop && !ancestorAllows ? window : null;
 
-            bool descendantsHaveAllowDropAncestor = ancestorAllows || allowsDrop;
-            for (int i = visual.InternalVisualChildrenCount - 1; i >= 0; i--)
-            {
-                if (visual.InternalGetVisualChild(i) is { } child)
+                if (visual is UIElement uiElement)
                 {
-                    stack.Push((child, descendantsHaveAllowDropAncestor));
+                    ReconcileDropTargetRoot(
+                        uiElement,
+                        desiredWindow,
+                        ref deltas,
+                        ref touchedWindows);
+                }
+
+                bool descendantsHaveAllowDropAncestor = ancestorAllows || allowsDrop;
+                for (int i = visual.InternalVisualChildrenCount - 1; i >= 0; i--)
+                {
+                    if (visual.InternalGetVisualChild(i) is { } child)
+                    {
+                        stack.Push((child, descendantsHaveAllowDropAncestor));
+                    }
                 }
             }
+        }
+        finally
+        {
+            stack.Clear();
+            if (stack.EnsureCapacity(0) <= MaxReusableDropTargetWalkCapacity)
+                t_dropTargetWalk = stack;
         }
 
         if (touchedWindows is null)

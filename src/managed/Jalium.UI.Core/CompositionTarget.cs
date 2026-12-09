@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Jalium.UI.Core.Platform;
 using Jalium.UI.Threading;
@@ -28,7 +29,7 @@ public abstract partial class CompositionTarget
     private static Timer? _frameTimer;
     private static int _subscriberCount;
     private static int _renderableWindowCount;
-    private static bool _timerRunning;
+    private static volatile bool _timerRunning;
     private static readonly object _timerLock = new();
     private static volatile bool _inRaiseRendering;
     // 0/1 latch: a RaiseRendering has been posted to the UI thread but has not
@@ -38,6 +39,9 @@ public abstract partial class CompositionTarget
     // to at most ONE in-flight RaiseRendering so a slow UI thread never piles up
     // a backlog of catch-up frames.
     private static int _framePosted;
+    // A request arms one dispatcher frame. Clear it before running callbacks so
+    // an invalidation raised during the frame can arm the next one.
+    private static int _frameRequested;
     // The frame loop keeps ticking until at least this Environment.TickCount64 even
     // with NO animation subscriber, so a one-off dirty change (hover, IsSelected,
     // a property update, a popup fade sample) still gets rendered at the refresh
@@ -73,11 +77,14 @@ public abstract partial class CompositionTarget
     private const uint HighResolutionTimerPeriodMs = 1;
 
     /// <summary>
-    /// Occurs at the start of each frame, BEFORE <see cref="Rendering"/>.
-    /// Window uses this to check for dirty elements that accumulated between frames
-    /// (when InvalidateWindow was blocked by IsActive) and schedule a render.
+    /// Occurs before the animation callbacks for each frame.
     /// </summary>
     internal static event Action? FrameStarting;
+
+    /// <summary>
+    /// Occurs after the animation callbacks, when their changes can be drawn together.
+    /// </summary>
+    internal static event Action? FrameReady;
 
     /// <summary>
     /// Occurs once per frame interval on the UI thread.
@@ -134,6 +141,19 @@ public abstract partial class CompositionTarget
     /// </summary>
     internal static int FrameIntervalMs => _refreshRate > 0 ? Math.Max(1, 1000 / _refreshRate) : 16;
 
+    // Relative native waits support finer units than integer milliseconds.
+    internal static long FrameIntervalTicks
+    {
+        get
+        {
+            int rate = _refreshRate;
+            return (TimeSpan.TicksPerSecond + rate - 1) / rate;
+        }
+    }
+
+    private static long FrameIntervalMicroseconds =>
+        (FrameIntervalTicks + TimeSpan.TicksPerMicrosecond - 1) / TimeSpan.TicksPerMicrosecond;
+
     /// <summary>
     /// Gets the frame interval as a TimeSpan.
     /// </summary>
@@ -148,11 +168,13 @@ public abstract partial class CompositionTarget
     {
         lock (_timerLock)
         {
+            bool wake = !ShouldTick();
             _subscriberCount++;
             UpdateTimerState();
-            // Un-park the loop so this subscriber's first tick lands immediately
-            // rather than after the parked wait's timeout.
-            WakeLoopLocked();
+            // Re-arming an active one-shot advances a frame. Subscriptions
+            // that start during a scroll join the existing cadence.
+            if (wake)
+                WakeLoopLocked();
         }
     }
 
@@ -220,24 +242,27 @@ public abstract partial class CompositionTarget
     /// </summary>
     internal static void RequestFrame()
     {
+        Volatile.Write(ref _frameRequested, 1);
         long now = Environment.TickCount64;
         long previousDeadline = Interlocked.Exchange(ref _keepAliveUntilTick, now + KeepAliveMs);
-        // Un-park the loop only on the idle→active edge (keep-alive had lapsed and no
-        // animation subscriber is already driving ticks). During a continuous hover the
-        // loop is already ticking (ShouldTick honours the keep-alive window), so we just
-        // extended the deadline lock-free.
-        if (now >= previousDeadline && Volatile.Read(ref _subscriberCount) == 0)
+        // Continuous invalidations extend the deadline without waking the timer.
+        if (now >= previousDeadline)
         {
+            bool postFirstFrame;
             lock (_timerLock)
             {
+                // A concurrent first subscriber may already see the new
+                // deadline and rely on this request to wake the parked timer.
                 WakeLoopLocked();
+                postFirstFrame = _subscriberCount == 0;
             }
 
             // A parked native loop wakes only to re-check ShouldTick, then its active branch
             // waits a full refresh interval before posting. Dispatch once on this idle-to-active
             // edge so a click-triggered repaint can reach the next present; _framePosted still
             // coalesces races with the timer, and continuous work remains refresh-rate paced.
-            OnFrameTick(null);
+            if (postFirstFrame)
+                OnFrameTick(null);
         }
     }
 
@@ -268,6 +293,13 @@ public abstract partial class CompositionTarget
     /// </summary>
     private static void WakeLoopLocked()
     {
+        if (OperatingSystem.IsMacOS())
+        {
+            if (_timerRunning)
+                QueueMacOSFrameTimerUpdate();
+            return;
+        }
+
         if (_hrtHandle != nint.Zero)
         {
             long immediate = -1;
@@ -294,11 +326,18 @@ public abstract partial class CompositionTarget
         bool shouldRun = _renderableWindowCount > 0;
         if (shouldRun == _timerRunning) return;
 
+        // Clear any stale in-flight latch from a previous run so the first
+        // tick of this run is guaranteed to post a RaiseRendering.
         if (shouldRun)
-        {
-            // Clear any stale in-flight latch from a previous run so the first
-            // tick of this run is guaranteed to post a RaiseRendering.
             Volatile.Write(ref _framePosted, 0);
+
+        if (OperatingSystem.IsMacOS())
+        {
+            _timerRunning = shouldRun;
+            QueueMacOSFrameTimerUpdate();
+        }
+        else if (shouldRun)
+        {
             StartTimer();
             _timerRunning = true;
         }
@@ -352,7 +391,17 @@ public abstract partial class CompositionTarget
             rate > MaximumPlausibleRefreshRate)
             return false;
 
+        bool changed = rate != _refreshRate;
         _refreshRate = rate;
+        if (changed && OperatingSystem.IsMacOS())
+        {
+            lock (_timerLock)
+            {
+                if (_timerRunning)
+                    QueueMacOSFrameTimerUpdate();
+            }
+        }
+
         return true;
     }
 
@@ -381,8 +430,8 @@ public abstract partial class CompositionTarget
         if (_hrtHandle != nint.Zero)
         {
             _hrtRunning = true;
-            // Arm initial 1ms one-shot (negative = relative, in 100ns units).
-            long dueTime = -10_000L * FrameIntervalMs;
+            // Negative waitable timer deadlines are relative, in 100ns units.
+            long dueTime = -FrameIntervalTicks;
             SetWaitableTimerEx(_hrtHandle, in dueTime, 0, nint.Zero, nint.Zero, nint.Zero, 0);
             _hrtThread = new Thread(HighResTimerLoop)
             {
@@ -405,7 +454,7 @@ public abstract partial class CompositionTarget
         {
             _nativeTimer = new NativeFrameTimer();
             _nativeTimerRunning = true;
-            _nativeTimer.Arm(FrameIntervalMs * 1000L); // microseconds
+            _nativeTimer.Arm(FrameIntervalMicroseconds);
             _nativeTimerThread = new Thread(NativeTimerLoop)
             {
                 IsBackground = true,
@@ -485,20 +534,39 @@ public abstract partial class CompositionTarget
     /// </summary>
     private static void HighResTimerLoop()
     {
+        long deadline = 0;
+        int scheduledRate = 0;
         while (_hrtRunning)
         {
             if (ShouldTick())
             {
-                // Active: re-arm the next one-shot (negative = relative, 100ns units)
-                // and wait for it to fire (~one refresh interval), then dispatch.
-                long dueTime = -10_000L * FrameIntervalMs;
+                int rate = _refreshRate;
+                long interval = (Stopwatch.Frequency + rate - 1) / rate;
+                long now = Stopwatch.GetTimestamp();
+                // Keep the next deadline on the frame cadence so wake and dispatch
+                // overhead do not accumulate. Skip a deadline after a long delay
+                // to leave room for the next frame instead of dispatching a burst.
+                if (scheduledRate != rate || deadline - now < interval / 2)
+                {
+                    deadline = now + interval;
+                    scheduledRate = rate;
+                }
+
+                long dueTime = -Math.Max(1L, Stopwatch.GetElapsedTime(now, deadline).Ticks);
                 SetWaitableTimerEx(_hrtHandle, in dueTime, 0, nint.Zero, nint.Zero, nint.Zero, 0);
                 WaitForSingleObject(_hrtHandle, 1000);
                 if (!_hrtRunning) break;
+
+                // An idle wake can race with arming the next active wait.
+                if (Stopwatch.GetTimestamp() < deadline)
+                    continue;
+
+                deadline += interval;
                 OnFrameTick(null);
             }
             else
             {
+                deadline = 0;
                 // Parked: nothing to render. Block on the handle — woken at once by
                 // WakeLoopLocked's immediate SetWaitableTimerEx (Subscribe / RequestFrame),
                 // or re-check after 1 s. An idle window costs ~0 CPU and this thread is
@@ -520,7 +588,7 @@ public abstract partial class CompositionTarget
             {
                 // Active: re-arm on THIS thread before waiting, decoupled from the
                 // UI-thread render round trip (see HighResTimerLoop for rationale).
-                _nativeTimer?.Arm(FrameIntervalMs * 1000L); // microseconds
+                _nativeTimer?.Arm(FrameIntervalMicroseconds);
                 bool fired = _nativeTimer?.Wait(1000) ?? false;
                 if (!_nativeTimerRunning) break;
                 if (fired)
@@ -550,7 +618,9 @@ public abstract partial class CompositionTarget
         }
     }
 
-    private static void OnFrameTick(object? state)
+    private static void OnFrameTick(object? state) => DispatchFrameTick(useCurrentUiTurn: false);
+
+    private static void DispatchFrameTick(bool useCurrentUiTurn)
     {
         Jalium.UI.Diagnostics.HoverTrace.Bump(Jalium.UI.Diagnostics.HoverTrace.TICK);
         Jalium.UI.Diagnostics.HoverTrace.Gauge(Jalium.UI.Diagnostics.HoverTrace.G_TIMER_RUNNING, _timerRunning ? 1 : 0);
@@ -573,20 +643,16 @@ public abstract partial class CompositionTarget
             return;
         }
 
-        // Marshal this frame to the UI thread. The frame clock self-runs on the
-        // owning timer loop (HighResTimerLoop / NativeTimerLoop / periodic Timer),
-        // decoupled from how long RaiseRendering / rendering / present take on the
-        // UI thread. The old code re-armed the NEXT frame only AFTER RaiseRendering
-        // had round-tripped through the UI dispatcher; once present pacing made
-        // RenderFrame non-blocking, that round trip stretched out and the whole
-        // animation frame loop collapsed to the 1000 ms WaitForSingleObject
-        // fallback (~1 tick/s) whenever the UI thread was busy or idle — so
-        // on-screen animations (popup fade-in, spring physics, etc.) crawled or
-        // froze until mouse input happened to pump the loop.
-        //
-        // Coalesce to at most ONE RaiseRendering in flight: if the UI thread has
-        // not finished the previous frame, drop this tick instead of stacking a
-        // backlog of catch-up frames.
+        // Keep the timer ready during the grace period. Post to the dispatcher
+        // when there is pending frame work or a rendering subscriber.
+        if (Volatile.Read(ref _frameRequested) == 0 &&
+            Volatile.Read(ref _subscriberCount) == 0 && Rendering is null)
+        {
+            return;
+        }
+
+        // Coalesce to at most one RaiseRendering in flight. The self-clocked
+        // timer can tick while a previous frame is still queued or running.
         if (Interlocked.CompareExchange(ref _framePosted, 1, 0) != 0)
         {
             return;
@@ -597,7 +663,12 @@ public abstract partial class CompositionTarget
         {
             try
             {
-                var op = dispatcher.BeginInvoke(RaiseRendering);
+                if (useCurrentUiTurn && dispatcher.CoreDispatcher.TryInvokeIdleCallback(RaiseRenderingInCurrentUiTurn))
+                    return;
+
+                // Recheck the queue after entering the dispatcher. The work that
+                // prevented an inline display-link tick may already have run.
+                var op = dispatcher.BeginInvoke(useCurrentUiTurn ? RaiseRenderingInCurrentUiTurn : RaiseRendering);
                 // If the op is aborted synchronously (dispatcher shutting down),
                 // its action never runs, so RaiseRendering's finally never clears
                 // the latch — release it here, otherwise the self-clocking loop
@@ -621,14 +692,17 @@ public abstract partial class CompositionTarget
         Volatile.Write(ref _framePosted, 0);
     }
 
-    private static void RaiseRendering()
+    private static void RaiseRendering() => RunFrame(useCurrentUiTurn: false);
+
+    private static void RaiseRenderingInCurrentUiTurn() => RunFrame(useCurrentUiTurn: true);
+
+    private static void RunFrame(bool useCurrentUiTurn)
     {
+        Interlocked.Exchange(ref _frameRequested, 0);
         Jalium.UI.Diagnostics.HoverTrace.Bump(Jalium.UI.Diagnostics.HoverTrace.RAISE);
         try
         {
-            // Fire FrameStarting BEFORE Rendering. Window uses this to schedule
-            // a render for dirty elements that accumulated between frames.
-            InvokeFrameStartingHandlers();
+            InvokeFrameHandlers(FrameStarting);
 
             // Mark that we're inside Rendering event invocation.
             _inRaiseRendering = true;
@@ -641,13 +715,22 @@ public abstract partial class CompositionTarget
                 _inRaiseRendering = false;
             }
 
+            t_renderInCurrentUiTurn = useCurrentUiTurn;
+            try
+            {
+                InvokeFrameHandlers(FrameReady);
+            }
+            finally
+            {
+                t_renderInCurrentUiTurn = false;
+            }
+
             // Safety net: if all Rendering subscribers have been removed but the
             // subscriber count leaked (e.g. Subscribe without matching Unsubscribe),
             // stop the timer to prevent an empty frame loop burning CPU/GPU.
             // UpdateTimerState -> StopTimer sets _hrtRunning / _nativeTimerRunning
             // false, so the self-clocking loop exits on its next iteration.
-            var handlers = Rendering;
-            if (handlers == null || handlers.GetInvocationList().Length == 0)
+            if (Rendering is null)
             {
                 lock (_timerLock)
                 {
@@ -668,15 +751,9 @@ public abstract partial class CompositionTarget
         }
     }
 
-    private static void InvokeFrameStartingHandlers()
+    private static void InvokeFrameHandlers(Action? handlers)
     {
-        var handlers = FrameStarting;
-        if (handlers == null)
-        {
-            return;
-        }
-
-        foreach (Action handler in handlers.GetInvocationList())
+        foreach (var handler in Delegate.EnumerateInvocationList(handlers))
         {
             try
             {
@@ -691,13 +768,7 @@ public abstract partial class CompositionTarget
 
     private static void InvokeRenderingHandlers()
     {
-        var handlers = Rendering;
-        if (handlers == null)
-        {
-            return;
-        }
-
-        foreach (EventHandler handler in handlers.GetInvocationList())
+        foreach (var handler in Delegate.EnumerateInvocationList(Rendering))
         {
             try
             {

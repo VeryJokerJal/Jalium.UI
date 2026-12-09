@@ -162,6 +162,28 @@ public class SystemParametersParityTests
     }
 
     [Fact]
+    public void CachedWheelLinesPreserveZeroAndPageScrollAndRefreshAfterInvalidation()
+    {
+        uint setting = 0;
+        int reads = 0;
+        var cache = new SystemParameters.UIntParameterCache(() =>
+        {
+            reads++;
+            return setting;
+        });
+
+        Assert.Equal(0u, cache.Value);
+        setting = uint.MaxValue;
+        Assert.Equal(0u, cache.Value);
+        Assert.Equal(1, reads);
+
+        cache.Invalidate();
+        Assert.Equal(uint.MaxValue, cache.Value);
+        Assert.Equal(uint.MaxValue, cache.Value);
+        Assert.Equal(2, reads);
+    }
+
+    [Fact]
     public void NotifyStaticPropertyChanged_RaisesThePublicStaticEvent()
     {
         object? sender = new object();

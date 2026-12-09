@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using Jalium.UI.Media;
 
 namespace Jalium.UI.Controls.Primitives;
@@ -24,7 +25,7 @@ public class Track : FrameworkElement
     [DevToolsPropertyCategory(DevToolsPropertyCategory.Layout)]
     public static readonly DependencyProperty MinimumProperty =
         DependencyProperty.Register(nameof(Minimum), typeof(double), typeof(Track),
-            new PropertyMetadata(0.0, OnLayoutPropertyChanged));
+            new PropertyMetadata(0.0, OnTrackMetricsChanged));
 
     /// <summary>
     /// Identifies the Maximum dependency property.
@@ -32,7 +33,7 @@ public class Track : FrameworkElement
     [DevToolsPropertyCategory(DevToolsPropertyCategory.Layout)]
     public static readonly DependencyProperty MaximumProperty =
         DependencyProperty.Register(nameof(Maximum), typeof(double), typeof(Track),
-            new PropertyMetadata(1.0, OnLayoutPropertyChanged));
+            new PropertyMetadata(1.0, OnTrackMetricsChanged));
 
     /// <summary>
     /// Identifies the Value dependency property.
@@ -40,7 +41,7 @@ public class Track : FrameworkElement
     [DevToolsPropertyCategory(DevToolsPropertyCategory.Other)]
     public static readonly DependencyProperty ValueProperty =
         DependencyProperty.Register(nameof(Value), typeof(double), typeof(Track),
-            new PropertyMetadata(0.0, OnLayoutPropertyChanged));
+            new PropertyMetadata(0.0, OnTrackMetricsChanged));
 
     /// <summary>
     /// Identifies the ViewportSize dependency property.
@@ -48,7 +49,7 @@ public class Track : FrameworkElement
     [DevToolsPropertyCategory(DevToolsPropertyCategory.Layout)]
     public static readonly DependencyProperty ViewportSizeProperty =
         DependencyProperty.Register(nameof(ViewportSize), typeof(double), typeof(Track),
-            new PropertyMetadata(double.NaN, OnLayoutPropertyChanged));
+            new PropertyMetadata(double.NaN, OnTrackMetricsChanged));
 
     /// <summary>
     /// Identifies the IsDirectionReversed dependency property.
@@ -75,6 +76,10 @@ public class Track : FrameworkElement
     /// <summary>
     /// Initializes a new instance of the <see cref="Track"/> class.
     /// </summary>
+    // XAML property elements assign these CLR properties by name.
+    [DynamicDependency(nameof(Thumb))]
+    [DynamicDependency(nameof(DecreaseRepeatButton))]
+    [DynamicDependency(nameof(IncreaseRepeatButton))]
     public Track()
     {
         SetCurrentValue(UIElement.TransitionPropertyProperty, TransitionPropertyCollection.None());
@@ -693,6 +698,25 @@ public class Track : FrameworkElement
     private void OnThumbDragCompleted(object sender, DragCompletedEventArgs e)
     {
         EndThumbDrag();
+    }
+
+    private static void OnTrackMetricsChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        var track = (Track)d;
+        var slot = track.PreviousFinalRect;
+        if (track.GetType() == typeof(Track) &&
+            track.IsMeasureValid && slot.Width > 0 && slot.Height > 0 &&
+            track.TemplatedParent is ScrollBar { IsHostOwnedLayout: true } owner &&
+            owner.GetType() == typeof(ScrollBar) && ReferenceEquals(owner.Track, track))
+        {
+            // The host has allocated the track. Range, viewport and offset changes
+            // size and position its thumb and page buttons within that same slot.
+            track.InvalidateArrangeWithinCurrentSlot();
+        }
+        else
+        {
+            track.InvalidateArrange();
+        }
     }
 
     private static void OnLayoutPropertyChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)

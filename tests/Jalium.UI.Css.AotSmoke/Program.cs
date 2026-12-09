@@ -1,6 +1,9 @@
 using System.Runtime.CompilerServices;
 using Jalium.UI;
 using Jalium.UI.Controls;
+using Jalium.UI.Controls.DevTools;
+using Jalium.UI.Controls.Primitives;
+using Jalium.UI.Data;
 using Jalium.UI.Documents;
 using Jalium.UI.Markup;
 using Jalium.UI.Media;
@@ -8,6 +11,29 @@ using Jalium.UI.Media.Imaging;
 using Jalium.UI.Styling;
 
 RuntimeHelpers.RunModuleConstructor(typeof(TypeConverterRegistry).Module.ModuleHandle);
+
+if (DataGridTextColumn.DefaultElementStyle.TargetType != typeof(TextBlock) ||
+    DataGridCheckBoxColumn.DefaultElementStyle.TargetType != typeof(CheckBox) ||
+    DataGridComboBoxColumn.DefaultElementStyle.TargetType != typeof(ComboBox) ||
+    DataGridHyperlinkColumn.DefaultElementStyle.TargetType != typeof(HyperlinkButton))
+    throw new InvalidOperationException("The built-in DataGrid column theme keys did not resolve.");
+
+var stateSurface = new Border();
+var stateContext = XamlBuilder.BeginComponent(stateSurface);
+var inactiveState = new VisualState("Inactive");
+XamlBuilder.ApplyPropertyElementChild(
+    inactiveState,
+    nameof(VisualState.Setters),
+    new Setter(UIElement.VisibilityProperty, Visibility.Collapsed),
+    stateContext);
+var visibilityStates = new VisualStateGroup("VisibilityStates");
+visibilityStates.States.Add(new VisualState("Active"));
+visibilityStates.States.Add(inactiveState);
+VisualStateManager.SetVisualStateGroups(stateSurface, new System.Collections.ArrayList { visibilityStates });
+if (!VisualStateManager.GoToElementState(stateSurface, "Inactive", false) || stateSurface.Visibility != Visibility.Collapsed)
+    throw new InvalidOperationException("The compiled visual state did not hide its surface.");
+if (!VisualStateManager.GoToElementState(stateSurface, "Active", false) || stateSurface.Visibility != Visibility.Visible)
+    throw new InvalidOperationException("The compiled visual state did not restore its surface.");
 
 var host = new StackPanel();
 var child = new Border();
@@ -292,7 +318,69 @@ if (radiusChrome.TemplatedParent is not null)
 
 if (RuntimeFeature.IsDynamicCodeSupported)
     throw new InvalidOperationException("This smoke test must run from a NativeAOT publish");
-Console.WriteLine("CSS NativeAOT smoke passed");
+
+_ = new Application();
+var workspace = new DevToolsWorkspace();
+DependencyProperty[] pageProperties =
+[
+    DevToolsWorkspace.InspectorContentProperty,
+    DevToolsWorkspace.LayoutContentProperty,
+    DevToolsWorkspace.EventsContentProperty,
+    DevToolsWorkspace.BindingsContentProperty,
+    DevToolsWorkspace.ResourcesContentProperty,
+    DevToolsWorkspace.PerformanceContentProperty,
+    DevToolsWorkspace.AutomationContentProperty,
+    DevToolsWorkspace.ToolsContentProperty,
+    DevToolsWorkspace.ReplContentProperty,
+];
+foreach (var property in pageProperties)
+    workspace.SetValue(property, new Border());
+workspace.Measure(new Size(1040, 860));
+workspace.Arrange(new Rect(0, 0, 1040, 860));
+workspace.UpdateLayout();
+
+var tabs = (TabControl)workspace.FindName("PART_Tabs")!;
+for (int i = 0; i < pageProperties.Length; i++)
+{
+    workspace.SelectedPage = (DevToolsPage)i;
+    if (!ReferenceEquals(tabs.SelectedContent, workspace.GetValue(pageProperties[i])))
+        throw new InvalidOperationException($"DevTools did not show the {workspace.SelectedPage} content.");
+}
+
+var resourcesView = new DevToolsResourcesView
+{
+    ItemsSource = new[] { new DevToolsResourceItem { KeyText = "Accent" } },
+};
+workspace.ResourcesContent = resourcesView;
+workspace.SelectedPage = DevToolsPage.Resources;
+workspace.Measure(new Size(1040, 860));
+workspace.Arrange(new Rect(0, 0, 1040, 860));
+workspace.UpdateLayout();
+if (resourcesView.FindName("PART_ResourceList") is not ListBox resourceList ||
+    VirtualizingPanel.GetCacheLength(resourceList) != new VirtualizationCacheLength(0.25))
+    throw new InvalidOperationException("DevTools Resources did not apply its virtualization cache length.");
+
+var scrollBar = new ScrollBar { Orientation = Orientation.Vertical, Maximum = 128, ViewportSize = 32 };
+scrollBar.Measure(new Size(16, 200));
+scrollBar.Arrange(new Rect(0, 0, 16, 200));
+if (scrollBar.Track is not { Thumb: not null, DecreaseRepeatButton: not null, IncreaseRepeatButton: not null } track ||
+    VisualTreeHelper.GetChildrenCount(track) != 3)
+    throw new InvalidOperationException("The default ScrollBar template lost its Track children in NativeAOT.");
+
+workspace.SelectedPage = DevToolsPage.Inspector;
+var bindingTarget = new Border();
+bindingTarget.SetBinding(FrameworkElement.TagProperty, new Binding(nameof(DevToolsWorkspace.InspectorContent))
+{
+    Source = workspace,
+    Mode = BindingMode.TwoWay,
+    UpdateSourceTrigger = UpdateSourceTrigger.PropertyChanged,
+});
+var newInspectorContent = new Border();
+bindingTarget.SetCurrentValue(FrameworkElement.TagProperty, newInspectorContent);
+if (!ReferenceEquals(tabs.SelectedContent, newInspectorContent))
+    throw new InvalidOperationException("A two-way binding did not update the DevTools dependency property.");
+
+Console.WriteLine("CSS and DevTools NativeAOT smoke passed");
 
 internal sealed class CssSmokeResources : ICssResourceResolver
 {

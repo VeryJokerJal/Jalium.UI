@@ -8,6 +8,10 @@ namespace Jalium.UI.Tests.RenderThread;
 public sealed class PooledDrawingLifetimeTests
 {
     [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
     [InlineData(31)]
     [InlineData(32)]
     [InlineData(511)]
@@ -34,11 +38,13 @@ public sealed class PooledDrawingLifetimeTests
         Assert.Throws<ObjectDisposedException>(snapshot.Retain);
     }
 
-    [Fact]
-    public async Task ParentOwnsEveryNestedReferenceUntilItsFinalCrossThreadRelease()
+    [Theory]
+    [InlineData(3)]
+    [InlineData(64)]
+    public async Task ParentOwnsEveryNestedReferenceUntilItsFinalCrossThreadRelease(int count)
     {
         var recorder = new DrawingRecorder();
-        var child = Record(recorder, 64);
+        var child = Record(recorder, count);
         recorder.BindWholeFrame();
         Assert.True(recorder.TryAppendRecordedDrawing(child));
         Assert.True(recorder.TryAppendRecordedDrawing(child));
@@ -47,7 +53,7 @@ public sealed class PooledDrawingLifetimeTests
         Assert.False(child.IsReleased);
         var sink = new RecordingRenderSink();
         new MediaRenderCacheHost().Replay(parent, sink);
-        Assert.Equal(128, sink.Events.Count);
+        Assert.Equal(count * 2, sink.Events.Count);
         await Task.Run(parent.Release);
         Assert.True(parent.IsReleased);
         Assert.True(child.IsReleased);
@@ -67,19 +73,21 @@ public sealed class PooledDrawingLifetimeTests
         Assert.Same(RecordedDrawing.Empty, recorder.Commit());
     }
 
-    [Fact]
-    public void ReplaySurvivesReentrantOwnerReleaseAndNewRecordings()
+    [Theory]
+    [InlineData(3)]
+    [InlineData(64)]
+    public void ReplaySurvivesReentrantOwnerReleaseAndNewRecordings(int count)
     {
         var recorder = new DrawingRecorder();
-        var drawing = Record(recorder, 64);
+        var drawing = Record(recorder, count);
         var sink = new ReentrantSink(() =>
         {
             drawing.Release();
-            for (int i = 0; i < 8; i++) Record(recorder, 64, 1000).Release();
+            for (int i = 0; i < 8; i++) Record(recorder, count, 1000).Release();
         });
         DrawingReplayer.Replay(drawing, sink);
-        Assert.Equal(64, sink.Count);
-        Assert.Equal(63, sink.LastX);
+        Assert.Equal(count, sink.Count);
+        Assert.Equal(count - 1, sink.LastX);
         Assert.True(drawing.IsReleased);
     }
 
@@ -122,6 +130,21 @@ public sealed class PooledDrawingLifetimeTests
         for (int i = 0; i < 128; i++) Record(recorder, 1025).Release();
         long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
         Assert.True(allocated < 128 * 2048, $"Allocated {allocated / 128} bytes per capture.");
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void WarmSmallSnapshotsReuseExactCommandArrays(int count)
+    {
+        var commands = new List<DrawCommand>(new DrawCommand[count]);
+        for (int i = 0; i < 64; i++) DrawCommandBuffer.CopyFrom(commands).ReturnBuffers();
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 128; i++) DrawCommandBuffer.CopyFrom(commands).ReturnBuffers();
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.True(allocated < 1024, $"Allocated {allocated} bytes for {count}-command buffers.");
     }
 
     [Fact]

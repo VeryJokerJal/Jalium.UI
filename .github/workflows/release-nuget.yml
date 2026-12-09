@@ -1,4 +1,4 @@
-name: NuGet 26.11.1 package qualification
+name: NuGet package qualification
 
 on:
   workflow_dispatch:
@@ -23,11 +23,12 @@ permissions:
   actions: read
 
 concurrency:
-  group: nuget-26.11.1-${{ inputs.mode || 'all' }}
+  group: nuget-qualification-${{ github.ref }}-${{ inputs.mode || 'all' }}
   cancel-in-progress: false
 
 env:
   RELEASE_SOURCE: ${{ inputs.framework_ref || github.sha }}
+  RELEASE_VERSION: '26.11.2'
   DOTNET_NOLOGO: '1'
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
 
@@ -190,6 +191,14 @@ jobs:
   windows-consumer:
     if: ${{ always() && !cancelled() && needs.common-packages.result == 'success' }}
     needs: common-packages
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sdk: '10.0.300'
+            framework: net10.0-windows
+          - sdk: '11.0.100'
+            framework: net11.0-windows
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -200,7 +209,7 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
         with:
-          dotnet-version: 10.0.300
+          dotnet-version: ${{ matrix.sdk }}
       - uses: actions/download-artifact@v4
         with:
           name: nuget-common
@@ -208,12 +217,14 @@ jobs:
       - name: Restore, publish and run packaged Windows consumer
         shell: pwsh
         timeout-minutes: 25
+        env:
+          CONSUMER_FRAMEWORK: ${{ matrix.framework }}
         run: |
           $feed = "$env:RUNNER_TEMP/packages"
           $config = "$env:RUNNER_TEMP/consumer-NuGet.config"
           "<configuration><packageSources><clear/><add key='release' value='$feed'/><add key='nuget.org' value='https://api.nuget.org/v3/index.json'/></packageSources><packageSourceMapping><packageSource key='release'><package pattern='Jalium.*'/></packageSource><packageSource key='nuget.org'><package pattern='*'/></packageSource></packageSourceMapping></configuration>" | Set-Content $config
           $project = 'tests/Jalium.UI.NuGetTest.Desktop/Jalium.UI.NuGetTest.Desktop.csproj'
-          $properties = @('-p:JaliumPackageVersion=26.11.1', "-p:JaliumBuildRoot=$env:RUNNER_TEMP/consumer-build", "-p:RestorePackagesPath=$env:RUNNER_TEMP/consumer-nuget", '-p:RuntimeIdentifier=win-x64', '-p:SelfContained=true', '-p:GeneratePackageOnBuild=false')
+          $properties = @("-p:JaliumPackageVersion=$env:RELEASE_VERSION", "-p:JaliumConsumerTargetFramework=$env:CONSUMER_FRAMEWORK", "-p:JaliumBuildRoot=$env:RUNNER_TEMP/consumer-build", "-p:RestorePackagesPath=$env:RUNNER_TEMP/consumer-nuget", '-p:RuntimeIdentifier=win-x64', '-p:SelfContained=true', '-p:GeneratePackageOnBuild=false')
           dotnet restore $project --configfile $config --verbosity normal @properties
           if ($LASTEXITCODE -ne 0) { throw 'Windows package restore failed' }
           $output = "$env:RUNNER_TEMP/consumer"
@@ -230,7 +241,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: consumer-windows
+          name: consumer-windows-${{ matrix.framework }}
           path: ${{ runner.temp }}/windows-consumer.*.log
           if-no-files-found: ignore
 
@@ -262,7 +273,9 @@ jobs:
         run: |
           dotnet workload install android --version 10.0.300.2
           if ($LASTEXITCODE -ne 0) { throw 'Android workload installation failed' }
-          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" 'ndk;27.2.12479018' 'platforms;android-36' 'build-tools;36.0.0'
+          $packages = "$env:RUNNER_TEMP/android-sdk-packages.txt"
+          @('ndk;27.2.12479018', 'platforms;android-36', 'build-tools;36.0.0') | Set-Content -LiteralPath $packages -Encoding ascii
+          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" "--package_file=$packages"
           if ($LASTEXITCODE -ne 0) { throw 'Android SDK installation failed' }
       - uses: actions/download-artifact@v4
         with:
@@ -290,36 +303,66 @@ jobs:
           run-id: ${{ inputs.android_run }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/packages
-      - name: Verify Android NuGet consumers for both ABIs
+      - name: Normalize Android dependency metadata for a consumer retry
+        if: inputs.mode == 'android-consumer'
         shell: pwsh
         run: |
-          if ('${{ inputs.mode }}' -eq 'android-consumer') {
-            python automation/eng/release/normalize-android-nuget.py "$env:RUNNER_TEMP/packages"
-            if ($LASTEXITCODE -ne 0) { throw 'Android dependency normalization failed' }
-          }
-          $feed = "$env:RUNNER_TEMP/packages"
-          "<configuration><packageSources><clear/><add key='release' value='$feed'/><add key='nuget.org' value='https://api.nuget.org/v3/index.json'/></packageSources><packageSourceMapping><packageSource key='release'><package pattern='Jalium.*'/></packageSource><packageSource key='nuget.org'><package pattern='*'/></packageSource></packageSourceMapping></configuration>" | Set-Content "$env:RUNNER_TEMP/consumer-NuGet.config"
-          foreach ($rid in @('android-arm64', 'android-x64')) {
-            $output = "$env:RUNNER_TEMP/consumer-$rid"
-            dotnet publish Jalium.UI/tests/Jalium.UI.NuGetTest.Android/Jalium.UI.NuGetTest.Android.csproj -c Release -r $rid -m:1 -p:JaliumPackageVersion=26.11.1 -p:JaliumBuildRoot="$env:RUNNER_TEMP/consumer-build-$rid" -p:RestoreConfigFile="$env:RUNNER_TEMP/consumer-NuGet.config" -p:RestorePackagesPath="$env:RUNNER_TEMP/consumer-nuget" -p:JavaSdkDirectory="$env:JAVA_HOME" -p:AndroidSdkDirectory="$env:ANDROID_HOME" -p:AndroidPackageFormats=apk -p:AndroidKeyStore=false -p:GeneratePackageOnBuild=false -o $output
-            if ($LASTEXITCODE -ne 0) { throw "Android NuGet consumer failed: $rid" }
-            $apk = @(Get-ChildItem $output -Filter '*-Signed.apk')
-            if ($apk.Count -ne 1) { throw "Expected one APK: $rid" }
-            & "$env:ANDROID_HOME/build-tools/36.0.0/apksigner.bat" verify --verbose $apk[0].FullName
-            if ($LASTEXITCODE -ne 0) { throw 'APK signature invalid' }
-            & "$env:ANDROID_HOME/build-tools/36.0.0/zipalign.exe" -c -P 16 -v 4 $apk[0].FullName
-            if ($LASTEXITCODE -ne 0) { throw 'APK alignment invalid' }
-            $env:QUALIFIED_APK = $apk[0].FullName
-            $env:QUALIFIED_ABI = if ($rid -eq 'android-arm64') { 'arm64-v8a' } else { 'x86_64' }
-            python -c "import os,zipfile; z=zipfile.ZipFile(os.environ['QUALIFIED_APK']); abi=os.environ['QUALIFIED_ABI']; names=z.namelist(); assert {n.split('/')[1] for n in names if n.startswith('lib/') and n.endswith('.so')}=={abi}; assert all('lib/'+abi+'/libjalium.native.'+name+'.so' in names for name in ['core','platform','media.core','media','text','vulkan','software'])"
-            if ($LASTEXITCODE -ne 0) { throw 'APK native payload invalid' }
-          }
+          python automation/eng/release/normalize-android-nuget.py "$env:RUNNER_TEMP/packages"
+          if ($LASTEXITCODE -ne 0) { throw 'Android dependency normalization failed' }
+      - name: Verify .NET 10 Android consumers for both ABIs
+        shell: pwsh
+        run: ./automation/eng/release/test-android-nuget.ps1 -Framework net10.0-android -BuildToolsVersion 36.0.0
       - uses: actions/upload-artifact@v4
         with:
           name: nuget-android
           path: |
-            ${{ runner.temp }}/packages/Jalium.UI.Android.26.11.1.*
+            ${{ runner.temp }}/packages/Jalium.UI.Android.${{ env.RELEASE_VERSION }}.*
           if-no-files-found: error
+
+  android-net11-consumer:
+    if: ${{ always() && !cancelled() && needs.android-package.result == 'success' && inputs.mode != 'android-consumer' }}
+    needs: android-package
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: automation
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_SOURCE }}
+          path: Jalium.UI
+      - uses: actions/setup-dotnet@v4
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+        with:
+          dotnet-version: 11.0.100
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install .NET 11 Android tools
+        shell: pwsh
+        run: |
+          dotnet workload install android --version 11.0.100.1
+          if ($LASTEXITCODE -ne 0) { throw 'Android workload installation failed' }
+          $packages = "$env:RUNNER_TEMP/android-sdk-packages.txt"
+          @('platforms;android-37.0', 'build-tools;37.0.0') | Set-Content -LiteralPath $packages -Encoding ascii
+          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" "--package_file=$packages"
+          if ($LASTEXITCODE -ne 0) { throw 'Android SDK installation failed' }
+      - uses: actions/download-artifact@v4
+        with:
+          name: nuget-common
+          run-id: ${{ inputs.mode == 'android-retry' && inputs.source_run || github.run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/packages
+      - uses: actions/download-artifact@v4
+        with:
+          name: nuget-android
+          path: ${{ runner.temp }}/packages
+      - name: Verify .NET 11 Android consumers for both ABIs
+        shell: pwsh
+        run: ./automation/eng/release/test-android-nuget.ps1 -Framework net11.0-android -BuildToolsVersion 37.0.0
 
   linux-consumer:
     if: ${{ always() && !cancelled() && (inputs.mode == 'linux-consumer' || needs.common-packages.result == 'success') }}
@@ -340,6 +383,22 @@ jobs:
           - rid: linux-musl-arm64
             runner: ubuntu-24.04-arm
             image: mcr.microsoft.com/dotnet/sdk:10.0-alpine3.23
+          - rid: linux-x64
+            runner: ubuntu-24.04
+            image: host
+            framework: net11.0
+          - rid: linux-arm64
+            runner: ubuntu-24.04-arm
+            image: host
+            framework: net11.0
+          - rid: linux-musl-x64
+            runner: ubuntu-24.04
+            image: mcr.microsoft.com/dotnet/sdk:11.0-alpine3.24
+            framework: net11.0
+          - rid: linux-musl-arm64
+            runner: ubuntu-24.04-arm
+            image: mcr.microsoft.com/dotnet/sdk:11.0-alpine3.24
+            framework: net11.0
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
@@ -358,25 +417,54 @@ jobs:
       - name: Test glibc deployment shapes
         if: matrix.image == 'glibc'
         run: |
-          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work -e JALIUM_RENDER_BACKEND=software -e JALIUM_WINDOW_SYSTEM=x11 nuget-consumer bash -euo pipefail -c '
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work -e RELEASE_VERSION -e JALIUM_RENDER_BACKEND=software -e JALIUM_WINDOW_SYSTEM=x11 nuget-consumer bash -euo pipefail -c '
             for mode in self-contained single-file aot; do
-              bash eng/linux/test-nuget-consumer.sh "${{ matrix.rid }}" /work/packages "/tmp/consumer-${{ matrix.rid }}" 26.11.1 "$mode"
+              bash eng/linux/test-nuget-consumer.sh "${{ matrix.rid }}" /work/packages "/tmp/consumer-${{ matrix.rid }}" "$RELEASE_VERSION" "$mode"
             done
           '
 
-      - name: Test musl deployment shapes
-        if: matrix.image != 'glibc'
+      - uses: actions/setup-dotnet@v4
+        if: matrix.image == 'host'
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
+        with:
+          dotnet-version: 11.0.100
+      - name: Test .NET 11 glibc deployment shapes
+        if: matrix.image == 'host'
+        env:
+          JALIUM_NUGET_TEST_FRAMEWORK: ${{ matrix.framework }}
+          JALIUM_RENDER_BACKEND: software
+          JALIUM_WINDOW_SYSTEM: x11
         run: |
-          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work -e JALIUM_RENDER_BACKEND=software -e JALIUM_WINDOW_SYSTEM=x11 '${{ matrix.image }}' sh -ec '
+          sudo apt-get update
+          sudo apt-get install -y clang zlib1g-dev libx11-6 libxext6 libxrandr2 libxi6 libxcursor1 libwayland-client0 libwayland-cursor0 libxkbcommon0 libvulkan1 mesa-vulkan-drivers fontconfig fonts-dejavu-core fonts-noto-cjk gstreamer1.0-plugins-base gstreamer1.0-plugins-good xvfb xauth
+          for mode in self-contained single-file aot; do
+            bash eng/linux/test-nuget-consumer.sh "${{ matrix.rid }}" packages "$RUNNER_TEMP/consumer" "$RELEASE_VERSION" "$mode"
+          done
+
+      - name: Test musl deployment shapes
+        if: matrix.image != 'glibc' && matrix.image != 'host'
+        env:
+          JALIUM_NUGET_TEST_FRAMEWORK: ${{ matrix.framework || 'net10.0' }}
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work -e RELEASE_VERSION -e JALIUM_NUGET_TEST_FRAMEWORK -e JALIUM_RENDER_BACKEND=software -e JALIUM_WINDOW_SYSTEM=x11 '${{ matrix.image }}' sh -ec '
             apk add --no-cache bash clang lld build-base binutils file coreutils python3 git zlib-dev libx11 libxext libxrandr libxi libxcursor wayland-libs-client wayland-libs-cursor libxkbcommon vulkan-loader mesa-vulkan-swrast fontconfig font-dejavu font-noto-cjk gstreamer gst-plugins-base gst-plugins-good xvfb-run
             for mode in self-contained single-file aot; do
-              bash eng/linux/test-nuget-consumer.sh "${{ matrix.rid }}" /work/packages "/tmp/consumer-${{ matrix.rid }}" 26.11.1 "$mode"
+              bash eng/linux/test-nuget-consumer.sh "${{ matrix.rid }}" /work/packages "/tmp/consumer-${{ matrix.rid }}" "$RELEASE_VERSION" "$mode"
             done
           '
 
   windows-static-consumer:
     needs: common-packages
     if: ${{ always() && !cancelled() && (needs.common-packages.result == 'success' || inputs.mode == 'android-retry') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sdk: '10.0.300'
+            framework: net10.0-windows
+          - sdk: '11.0.100'
+            framework: net11.0-windows
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -387,7 +475,7 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
         with:
-          dotnet-version: 10.0.300
+          dotnet-version: ${{ matrix.sdk }}
       - uses: actions/download-artifact@v4
         with:
           name: nuget-common
@@ -396,17 +484,19 @@ jobs:
           path: packages
       - name: Publish and run a static NativeAOT package consumer
         shell: pwsh
+        env:
+          CONSUMER_FRAMEWORK: ${{ matrix.framework }}
         run: |
           $consumer = "$env:RUNNER_TEMP/static-consumer"
           New-Item -ItemType Directory $consumer | Out-Null
-          @'
-          <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0-windows</TargetFramework><OutputType>Exe</OutputType><ImplicitUsings>enable</ImplicitUsings><PublishAot>true</PublishAot><UseJaliumNativeAot>true</UseJaliumNativeAot></PropertyGroup><ItemGroup><PackageReference Include="Jalium.UI.Desktop" Version="26.11.1" /></ItemGroup></Project>
-          '@ | Set-Content "$consumer/Consumer.csproj"
+          @"
+          <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>$env:CONSUMER_FRAMEWORK</TargetFramework><OutputType>Exe</OutputType><ImplicitUsings>enable</ImplicitUsings><PublishAot>true</PublishAot><UseJaliumNativeAot>true</UseJaliumNativeAot></PropertyGroup><ItemGroup><PackageReference Include="Jalium.UI.Desktop" Version="$env:RELEASE_VERSION" /></ItemGroup></Project>
+          "@ | Set-Content "$consumer/Consumer.csproj"
           @'
           using Jalium.UI;
           using Jalium.UI.Controls;
           var app = new Application();
-          var window = new Window { Title = "NuGet static NativeAOT consumer", Width = 600, Height = 400, Content = new TextBlock { Text = "26.11.1" } };
+          var window = new Window { Title = "NuGet static NativeAOT consumer", Width = 600, Height = 400, Content = new TextBlock { Text = "Static NativeAOT" } };
           app.MainWindow = window;
           window.Shown += (_, _) => { Console.WriteLine("[nuget-static] ready"); new Thread(() => { Thread.Sleep(1000); window.Dispatcher.BeginInvoke((Action)window.Close); }) { IsBackground = true }.Start(); };
           window.Closed += (_, _) => Console.WriteLine("[nuget-static] completed");
@@ -507,7 +597,8 @@ jobs:
           python3 - <<'PY'
           import os,zipfile
           from pathlib import Path
-          with zipfile.ZipFile(Path(os.environ['RUNNER_TEMP'])/'packages/Jalium.UI.MacOS.26.11.1.nupkg') as package:
+          version = os.environ['RELEASE_VERSION']
+          with zipfile.ZipFile(Path(os.environ['RUNNER_TEMP'])/f'packages/Jalium.UI.MacOS.{version}.nupkg') as package:
               names=set(package.namelist())
               for rid in ['osx-arm64','osx-x64']:
                   root=f'runtimes/{rid}/native/'
@@ -519,7 +610,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: nuget-macos
-          path: ${{ runner.temp }}/packages/Jalium.UI.MacOS.26.11.1.*
+          path: ${{ runner.temp }}/packages/Jalium.UI.MacOS.${{ env.RELEASE_VERSION }}.*
           if-no-files-found: error
 
   macos-consumer:
@@ -531,8 +622,13 @@ jobs:
         include:
           - rid: osx-arm64
             runner: macos-26
+            framework: net10.0-macos
           - rid: osx-x64
             runner: macos-26-intel
+            framework: net10.0-macos
+          - rid: osx-arm64
+            runner: xcode-27
+            framework: net11.0-macos
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -541,10 +637,14 @@ jobs:
           ref: ${{ env.RELEASE_SOURCE }}
       - name: Read pinned Apple tools
         id: tools
+        env:
+          CONSUMER_FRAMEWORK: ${{ matrix.framework }}
         run: |
           python3 - <<'PY'
           import json,os
           tools=json.load(open('eng/apple/toolchain.lock.json'))
+          if os.environ['CONSUMER_FRAMEWORK'] == 'net11.0-macos':
+              tools.update(dotnetSdk='11.0.100', workloadSet='11.0.100.1', xcode='27.2')
           with open(os.environ['GITHUB_OUTPUT'],'a') as out:
               for name in ['dotnetSdk','workloadSet','xcode']: print(f'{name}={tools[name]}',file=out)
           PY
@@ -567,6 +667,7 @@ jobs:
       - name: Publish and run packaged macOS consumer
         env:
           CONSUMER_RID: ${{ matrix.rid }}
+          CONSUMER_FRAMEWORK: ${{ matrix.framework }}
         run: |
           python3 - <<'PY'
           import os,subprocess,xml.etree.ElementTree as ET
@@ -583,7 +684,8 @@ jobs:
           output=root/'consumer-build';rid=os.environ['CONSUMER_RID']
           subprocess.run(['dotnet','publish','tests/Jalium.UI.NuGetTest.MacOS/Jalium.UI.NuGetTest.MacOS.csproj',
               '-c','Release','-r',rid,'--self-contained','true','-m:1',
-              '-p:JaliumPackageVersion=26.11.1',f'-p:JaliumBuildRoot={output}',
+              '-p:JaliumPackageVersion='+os.environ['RELEASE_VERSION'],
+              '-p:JaliumConsumerTargetFramework='+os.environ['CONSUMER_FRAMEWORK'], f'-p:JaliumBuildRoot={output}',
               f'-p:RestoreConfigFile={config_path}',f'-p:RestorePackagesPath={root / "consumer-nuget"}',
               '-p:GeneratePackageOnBuild=false'],check=True)
           apps=list((output/'bin').rglob('Jalium.UI.NuGetTest.MacOS.app'));assert len(apps)==1,apps
@@ -597,13 +699,13 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: consumer-${{ matrix.rid }}
+          name: consumer-${{ matrix.rid }}-${{ matrix.framework }}
           path: ${{ runner.temp }}/macos-consumer.log
           if-no-files-found: ignore
 
   qualified-packages:
-    if: ${{ always() && !cancelled() && (inputs.mode == '' || inputs.mode == 'all' || inputs.mode == 'qualify-existing-native') && needs.common-packages.result == 'success' && needs.windows-consumer.result == 'success' && needs.android-package.result == 'success' && needs.linux-consumer.result == 'success' && needs.windows-static-consumer.result == 'success' && needs.macos-consumer.result == 'success' }}
-    needs: [common-packages, windows-consumer, android-package, linux-consumer, windows-static-consumer, macos-consumer]
+    if: ${{ always() && !cancelled() && (inputs.mode == '' || inputs.mode == 'all' || inputs.mode == 'qualify-existing-native') && needs.common-packages.result == 'success' && needs.windows-consumer.result == 'success' && needs.android-package.result == 'success' && needs.android-net11-consumer.result == 'success' && needs.linux-consumer.result == 'success' && needs.windows-static-consumer.result == 'success' && needs.macos-consumer.result == 'success' }}
+    needs: [common-packages, windows-consumer, android-package, android-net11-consumer, linux-consumer, windows-static-consumer, macos-consumer]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -615,9 +717,9 @@ jobs:
           merge-multiple: true
           path: packages
       - name: Verify release closure and write hashes
-        run: python3 eng/release/verify-nuget.py packages 26.11.1 "$RELEASE_SOURCE"
+        run: python3 eng/release/verify-nuget.py packages "$RELEASE_VERSION" "$RELEASE_SOURCE"
       - uses: actions/upload-artifact@v4
         with:
-          name: nuget-release-26.11.1
+          name: nuget-release-${{ env.RELEASE_VERSION }}
           path: packages/*
           if-no-files-found: error

@@ -179,6 +179,11 @@ internal static class XamlBuilderInitializer
                 CtxOf(ctx),
                 elementNamespaceUri);
         };
+
+        XamlBuilder.SetCompiledDependencyPropertyBindingImpl = static (target, property, positionalPath, names, values, ctx) =>
+        {
+            XamlReader.BuilderApplyCompiledDependencyPropertyBinding(target, property, positionalPath, names, values, CtxOf(ctx));
+        };
     }
 
     /// <summary>

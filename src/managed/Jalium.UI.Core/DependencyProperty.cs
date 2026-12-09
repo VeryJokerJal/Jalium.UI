@@ -100,12 +100,14 @@ public sealed class DependencyProperty
     // override is applied; readers then fall back to the synchronized cache
     // path until that override either commits or rolls back.
     private int _hasTypeMetadata;
+    internal bool HasTypeMetadata => Volatile.Read(ref _hasTypeMetadata) != 0;
 
     // Lazily-synthesized boxed default(T) for a non-nullable value-type property whose registered
     // metadata default is null (see GetEffectiveDefaultValue). A synthesized value-type default is never
     // null, so a non-null box is its own publication signal — no separate "computed" flag (which would
     // carry a store-ordering hole on weak memory models, ARM64), and a benign recompute is harmless.
     private object? _valueTypeDefaultBox;
+    private readonly Type _valueValidationType;
 
     /// <summary>
     /// Gets the property name.
@@ -116,6 +118,8 @@ public sealed class DependencyProperty
     /// Gets the property type.
     /// </summary>
     public Type PropertyType { get; }
+
+    internal bool AcceptsNull { get; }
 
     // A non-brush property can never participate in mutable render-brush
     // ownership, even if its owner also has Background/Foreground entries.
@@ -129,8 +133,24 @@ public sealed class DependencyProperty
     private bool _typeMetadataCoerces;
     private long _inheritanceVersion;
     private bool _isApplyingMetadata;
+    private Predicate<DependencyObject>? _defaultCoercionCondition;
     internal bool MayInherit => DefaultMetadata.Inherits || Volatile.Read(ref _typeMetadataInherits) || Volatile.Read(ref _isApplyingMetadata);
     internal bool MayCoerce => DefaultMetadata.CoerceValueCallback != null || Volatile.Read(ref _typeMetadataCoerces) || Volatile.Read(ref _isApplyingMetadata);
+
+    // Some registered coercion callbacks only change the value when an
+    // optional feature is active. A metadata override has its own rules.
+    internal bool MayCoerceOnRead(DependencyObject owner) =>
+        MayCoerce && (Volatile.Read(ref _defaultCoercionCondition) is not { } condition ||
+                      Volatile.Read(ref _hasTypeMetadata) != 0 || condition(owner));
+
+    internal DependencyProperty SetDefaultCoercionCondition(Predicate<DependencyObject> condition)
+    {
+        Volatile.Write(ref _defaultCoercionCondition, condition);
+        return this;
+    }
+
+    // Zero means no inheritable value has been stored or animated and no
+    // type metadata has been overridden. Metadata defaults have no provider.
     internal long InheritanceVersion => Volatile.Read(ref _inheritanceVersion);
 
     internal void InvalidateInheritedSources()
@@ -176,6 +196,9 @@ public sealed class DependencyProperty
     {
         Name = name;
         PropertyType = propertyType;
+        Type? nullableUnderlyingType = Nullable.GetUnderlyingType(propertyType);
+        AcceptsNull = nullableUnderlyingType is not null || !propertyType.IsValueType;
+        _valueValidationType = nullableUnderlyingType ?? propertyType;
         IsBrushProperty = typeof(Jalium.UI.Media.Brush).IsAssignableFrom(propertyType);
         OwnerType = ownerType;
         IsAttached = isAttached;
@@ -218,16 +241,10 @@ public sealed class DependencyProperty
     /// </remarks>
     public bool IsValidType(object? value)
     {
-        if (value is null)
-        {
-            return !PropertyType.IsValueType || Nullable.GetUnderlyingType(PropertyType) is not null;
-        }
-
         // A non-null value must be an instance of the property type. For a Nullable<T> property a
         // boxed T surfaces with runtime type T (boxed nullables don't exist), so compare against the
         // underlying T rather than Nullable<T> — otherwise a legal value would be rejected.
-        var targetType = Nullable.GetUnderlyingType(PropertyType) ?? PropertyType;
-        return targetType.IsInstanceOfType(value);
+        return value is null ? AcceptsNull : _valueValidationType.IsInstanceOfType(value);
     }
 
     /// <summary>
@@ -711,7 +728,7 @@ public sealed class DependencyProperty
 
         // Null metadata default: legal for reference types and Nullable<T>; for a non-nullable value
         // type, synthesize default(T) once and reuse the boxed instance.
-        if (!PropertyType.IsValueType || Nullable.GetUnderlyingType(PropertyType) is not null)
+        if (AcceptsNull)
             return null;
 
         // A synthesized value-type default is never null, so the box doubles as its own "computed"

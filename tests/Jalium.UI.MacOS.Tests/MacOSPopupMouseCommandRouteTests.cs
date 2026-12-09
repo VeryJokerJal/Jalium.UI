@@ -11,6 +11,135 @@ namespace Jalium.UI.Tests;
 [Collection("macOS Window globals")]
 public sealed class MacOSPopupMouseCommandRouteTests
 {
+    [Fact]
+    public void PhysicalMouseCommandRouteStopsAtTheCapturedScope()
+    {
+        var target = new Border();
+        var scope = new Border { Child = target };
+        var root = new Border { Child = scope };
+        var input = new MouseCommandInput(target, root, scope, scope, static () => true);
+
+        Assert.Same(target, Assert.Single(input.OwnersAt(target).ToArray()));
+        Assert.Same(scope, Assert.Single(input.OwnersAt(scope).ToArray()));
+        Assert.True(input.OwnersAt(root).IsEmpty);
+        Assert.True(input.IsCurrent());
+
+        target.IsEnabled = false;
+        Assert.False(input.IsCurrent());
+        target.IsEnabled = true;
+
+        root.IsEnabled = false;
+        Assert.True(input.IsHostCurrent());
+        Assert.False(input.IsCurrent());
+        root.IsEnabled = true;
+        Assert.True(input.IsCurrent());
+
+        scope.Visibility = Visibility.Hidden;
+        Assert.True(input.IsHostCurrent());
+        Assert.False(input.IsCurrent());
+        root.Child = null;
+        Assert.False(input.IsHostCurrent());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WheelRouteRechecksLifetimeOnlyBeforeInvokingHandlers(bool detachInFirstHandler)
+    {
+        var wheelEvent = EventManager.RegisterRoutedEvent(
+            detachInFirstHandler ? "DetachingWheel" : "TestWheel",
+            RoutingStrategy.Bubble, typeof(MouseWheelEventHandler), typeof(MacOSPopupMouseCommandRouteTests));
+        var target = new Border();
+        var parent = new Border { Child = target };
+        var root = parent;
+        for (int i = 0; i < 12; i++)
+            root = new Border { Child = root };
+
+        int checks = 0;
+        var input = new MouseCommandInput(target, root, root, null, () =>
+        {
+            checks++;
+            return true;
+        });
+        bool secondHandlerRan = false;
+        bool rootHandlerRan = false;
+        target.AddHandler(wheelEvent, new MouseWheelEventHandler((_, _) =>
+        {
+            if (detachInFirstHandler)
+                parent.Child = null;
+        }));
+        target.AddHandler(wheelEvent, new MouseWheelEventHandler((_, _) => secondHandlerRan = true));
+        root.AddHandler(wheelEvent, new MouseWheelEventHandler((_, _) => rootHandlerRan = true));
+
+        var wheel = new MouseWheelEventArgs(wheelEvent, default, -120,
+            default, default, default, default, default, ModifierKeys.None, 0);
+        MouseCommandInput.Raise(target, wheel, input);
+
+        Assert.Equal(!detachInFirstHandler, secondHandlerRan);
+        Assert.Equal(!detachInFirstHandler, rootHandlerRan);
+        Assert.Equal(detachInFirstHandler ? 2 : 3, checks);
+    }
+
+    [Fact]
+    public void BridgedMouseCommandRoutePreservesLogicalOwnerOrder()
+    {
+        var owner = new Border();
+        var scope = new Border { Child = owner };
+        var target = new Border();
+        var bridge = new InputBridge { InputRouteParent = owner, Child = target };
+        var nativeRoot = new Border { Child = bridge };
+        var input = new MouseCommandInput(target, nativeRoot, scope, scope, static () => true);
+
+        Assert.Same(bridge, Assert.Single(input.OwnersAt(bridge).ToArray()));
+        Assert.Equal(new Visual[] { owner, scope }, input.OwnersAt(nativeRoot).ToArray());
+        Assert.True(input.IsCurrent());
+
+        bridge.InputRouteParent = scope;
+        Assert.True(input.IsHostCurrent());
+        Assert.False(input.IsCurrent());
+    }
+
+    private sealed class InputBridge : Border, IInputRouteParentProvider
+    {
+        public Visual? InputRouteParent { get; set; }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WheelGestureAfterKeyboardGestureRespectsTheCapturedRoute(bool detachDuringMatch)
+    {
+        var target = new Border();
+        var owner = new Border { Child = target };
+        var command = new RoutedCommand("Wheel", typeof(MacOSPopupMouseCommandRouteTests));
+        command.InputGestures.Add(new KeyGesture(Key.W, ModifierKeys.Control));
+        command.InputGestures.Add(new ObservedWheelGesture(() =>
+        {
+            if (detachDuringMatch) owner.Child = null;
+        }));
+        int executed = 0;
+        owner.CommandBindings.Add(new CommandBinding(command, (_, _) => executed++, (_, e) => e.CanExecute = true));
+
+        var input = new MouseCommandInput(target, owner, owner, null, static () => true);
+        var wheel = new MouseWheelEventArgs(UIElement.MouseWheelEvent, default, -120,
+            default, default, default, default, default, ModifierKeys.None, 0);
+        MouseCommandInput.Raise(target, wheel, input);
+
+        Assert.True(wheel.Handled);
+        Assert.Equal(detachDuringMatch ? 0 : 1, executed);
+        Assert.Equal(!detachDuringMatch, input.IsCurrent());
+    }
+
+    private sealed class ObservedWheelGesture(Action onMatch) : InputGesture
+    {
+        public override bool Matches(object targetElement, InputEventArgs inputEventArgs)
+        {
+            if (inputEventArgs is not MouseWheelEventArgs) return false;
+            onMatch();
+            return true;
+        }
+    }
+
     [Theory]
     [InlineData("popup", false)] [InlineData("anchor", false)] [InlineData("dialog", false)]
     [InlineData("popup", true)] [InlineData("anchor", true)] [InlineData("dialog", true)]

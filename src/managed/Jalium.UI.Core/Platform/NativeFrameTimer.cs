@@ -34,6 +34,11 @@ internal sealed partial class NativeFrameTimer : IFrameTimer
             TimerArmRepeating(_handle, intervalMicroseconds);
     }
 
+    internal unsafe void SetCallback(delegate* unmanaged[Cdecl]<nint, void> callback)
+    {
+        TimerSetCallback(_handle, callback, nint.Zero);
+    }
+
     public void Disarm()
     {
         if (_handle != nint.Zero)
@@ -69,6 +74,10 @@ internal sealed partial class NativeFrameTimer : IFrameTimer
 
     [LibraryImport(PlatformLib, EntryPoint = "jalium_timer_arm_repeating")]
     private static partial void TimerArmRepeating(nint timer, long intervalMicroseconds);
+
+    [LibraryImport(PlatformLib, EntryPoint = "jalium_timer_set_callback")]
+    private static unsafe partial void TimerSetCallback(
+        nint timer, delegate* unmanaged[Cdecl]<nint, void> callback, nint userData);
 
     [LibraryImport(PlatformLib, EntryPoint = "jalium_timer_disarm")]
     private static partial void TimerDisarm(nint timer);

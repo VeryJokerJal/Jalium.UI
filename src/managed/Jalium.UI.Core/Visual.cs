@@ -286,6 +286,8 @@ public abstract class Visual : DependencyObject
     /// </summary>
     internal bool IsTemplatedRoot { get; set; }
 
+    internal bool HasRetainedDrawingResources => _cachedDrawing is not null || _cachedLayer != 0;
+
     /// <summary>
     /// Releases the retained-mode drawing cache slot, if any, and forces the
     /// next render pass to re-record from <see cref="OnRender"/>. Called by
@@ -381,6 +383,18 @@ public abstract class Visual : DependencyObject
     private bool _isDiagnosticsIgnored = Diagnostics.DiagnosticsScope.IsInIgnoredCreationScope;
     private byte _backdropReplayKinds;
     private int _backdropReplayCandidates;
+    private int _autoContentVisibilityCount;
+
+    internal bool HasAutoContentVisibilityInSubtree => _autoContentVisibilityCount != 0;
+
+    // Maintain the count through physical visual ownership, including for subtrees
+    // that are configured before being attached or are moved between scroll viewers.
+    internal void AdjustAutoContentVisibilityCount(int delta)
+    {
+        for (Visual? current = this; current != null; current = current._parent)
+            current._autoContentVisibilityCount += delta;
+    }
+
     internal const byte BackdropReplayEffect = 1, BackdropReplayGlass = 2, BackdropReplayBlend = 4;
     internal bool HasBackdropReplayCandidates => _backdropReplayCandidates != 0;
 
@@ -445,6 +459,7 @@ public abstract class Visual : DependencyObject
     // Retain access to the attached source tree when CSS supplies a different
     // formatting view. Snapshot before callbacks that can change the tree.
     internal Visual[] SnapshotAttachedVisualChildren() => _children.ToArray();
+    internal IReadOnlyList<Visual> AttachedVisualChildren => _children;
     internal int InternalVisualChildrenCount => HasCssGeneratedChildren && this is FrameworkElement owner
         ? Styling.CssGeneratedContent.VisualCount(owner) : VisualChildrenCount;
 
@@ -484,6 +499,8 @@ public abstract class Visual : DependencyObject
                 _children.Add(child);
                 if (child._backdropReplayCandidates != 0)
                     AdjustBackdropReplayCandidates(child._backdropReplayCandidates);
+                if (child._autoContentVisibilityCount != 0)
+                    AdjustAutoContentVisibilityCount(child._autoContentVisibilityCount);
                 Styling.CssCompositingProperties.TreeChanged();
                 ((DependencyObject)this).VisualChildrenCount = InternalVisualChildrenCount;
             }
@@ -503,6 +520,8 @@ public abstract class Visual : DependencyObject
         _children.Add(child);
         if (child._backdropReplayCandidates != 0)
             AdjustBackdropReplayCandidates(child._backdropReplayCandidates);
+        if (child._autoContentVisibilityCount != 0)
+            AdjustAutoContentVisibilityCount(child._autoContentVisibilityCount);
         Styling.CssCompositingProperties.TreeChanged();
         ((DependencyObject)this).VisualChildrenCount = InternalVisualChildrenCount;
 
@@ -571,12 +590,17 @@ public abstract class Visual : DependencyObject
         child.InputParentRevision++;
         child._parent = null;
         ((DependencyObject)child).VisualParent = null;
-        int index = _children.FindIndex(candidate => ReferenceEquals(candidate, child));
-        if (index >= 0)
+        for (int index = 0; index < _children.Count; index++)
         {
+            if (!ReferenceEquals(_children[index], child))
+                continue;
+
             _children.RemoveAt(index);
             if (child._backdropReplayCandidates != 0)
                 AdjustBackdropReplayCandidates(-child._backdropReplayCandidates);
+            if (child._autoContentVisibilityCount != 0)
+                AdjustAutoContentVisibilityCount(-child._autoContentVisibilityCount);
+            break;
         }
         Styling.CssCompositingProperties.TreeChanged();
         ((DependencyObject)this).VisualChildrenCount = InternalVisualChildrenCount;
@@ -1596,8 +1620,10 @@ public abstract class Visual : DependencyObject
         return new CornerRadius(0);
     }
 
-    private static bool ShouldRenderChild(DrawingContext drawingContext, UIElement child, Point childOffset)
+    private static bool ShouldRenderChild(DrawingContext drawingContext, UIElement child, Point childOffset,
+        out bool? needs3DRendering)
     {
+        needs3DRendering = null;
         if (drawingContext is not IClipBoundsDrawingContext { CurrentClipBounds: Rect clipBounds })
         {
             return true;
@@ -1647,10 +1673,9 @@ public abstract class Visual : DependencyObject
             localBounds = new Rect(0, 0, size.Width, size.Height);
         }
 
-        Rect childBounds = MapChildBoundsToCurrentDrawingSpace(
-            child,
-            childOffset,
-            localBounds);
+        var project3D = Styling.CssTransform3D.Needs3DRendering(child);
+        needs3DRendering = project3D;
+        Rect childBounds = MapChildBoundsToCurrentDrawingSpace(child, childOffset, localBounds, project3D);
 
         return clipBounds.IntersectsWith(childBounds);
     }
@@ -1664,9 +1689,10 @@ public abstract class Visual : DependencyObject
     private static Rect MapChildBoundsToCurrentDrawingSpace(
         UIElement child,
         Point childOffset,
-        Rect localBounds)
+        Rect localBounds,
+        bool project3D)
     {
-        if (Styling.CssTransform3D.Needs3DRendering(child))
+        if (project3D)
         {
             var m3d = Styling.CssTransform3D.GetElementMatrix3DInParent(child, includeRenderOffset: true);
             var vb = child.VisualBounds;
@@ -1842,6 +1868,19 @@ public abstract class Visual : DependencyObject
         }
     }
 
+    internal static void InvalidateRetainedLayersRecursive(Visual root)
+    {
+        if (root._cachedLayer != 0)
+            root._layerContentDirty = true;
+
+        int count = root.InternalVisualChildrenCount;
+        for (int i = 0; i < count; i++)
+        {
+            if (root.InternalGetVisualChild(i) is Visual child)
+                InvalidateRetainedLayersRecursive(child);
+        }
+    }
+
     /// <summary>
     /// Attempts the retained-GPU-layer fast path for <paramref name="child"/>:
     /// realize its content-clean subtree into a persistent texture once, then
@@ -1850,7 +1889,8 @@ public abstract class Visual : DependencyObject
     /// composited via a layer (caller must NOT render it normally); false to fall
     /// back to the regular push+recurse path.
     /// </summary>
-    private bool TryCompositeChildLayer(DrawingContext drawingContext, UIElement child, Point childOffset)
+    private bool TryCompositeChildLayer(DrawingContext drawingContext, UIElement child,
+        Point childOffset, Transform? transform, double opacity)
     {
         if (child._isCompositorBoundary) Jalium.UI.Diagnostics.HoverTrace.Bump(Jalium.UI.Diagnostics.HoverTrace.LAYER_SEEN);
         if (drawingContext is not ILayerCompositingDrawingContext layerCtx || !layerCtx.SupportsRetainedLayers)
@@ -1885,9 +1925,6 @@ public abstract class Visual : DependencyObject
             child._layerContentDirty = true;
             return false;
         }
-
-        var transform = child.RenderTransform;
-        double opacity = child.Opacity;
 
         // Worth a layer when EITHER (a) there is a composited animation to apply
         // cheaply (a live transform or sub-1 opacity — the original fast path), OR
@@ -2102,7 +2139,7 @@ public abstract class Visual : DependencyObject
         if (this is FrameworkElement skipped && Styling.CssContainmentProperties.IsContentSkipped(skipped)) return false;
         if (Styling.CssTransform3D.SuppressesChildrenOf(this))
             return false;
-        var positioned = Styling.CssPositionedLayout.PaintChildren(this);
+        using var positioned = Styling.CssPositionedLayout.PaintChildren(this);
         var table = positioned is null ? Styling.CssTableLayout.CaptionPaintChildren(this) : null;
         var count = positioned?.Count ?? table?.Length ?? InternalVisualChildrenCount;
         if (Jalium.UI.Controls.CssInlineSelectionPainter.NeedsParagraphPass(this))
@@ -2119,7 +2156,7 @@ public abstract class Visual : DependencyObject
     }
 
     private bool RenderParagraphChildren(DrawingContext context, bool suppressOwnPaint,
-        List<Styling.CssPositionedLayout.PaintChild>? positioned, Visual[]? table, int count)
+        Styling.CssPositionedLayout.PaintChildList? positioned, Visual[]? table, int count)
     {
         bool background = false, border = false;
         Jalium.UI.Controls.CssInlineSelectionPainter.Paragraph(this, context, () =>
@@ -2130,7 +2167,7 @@ public abstract class Visual : DependencyObject
     }
 
     private void RenderVisualChildrenCore(DrawingContext context, bool suppressOwnPaint,
-        List<Styling.CssPositionedLayout.PaintChild>? positioned, Visual[]? table, int count,
+        Styling.CssPositionedLayout.PaintChildList? positioned, Visual[]? table, int count,
         ref bool background, ref bool border)
     {
         for (int i = 0; i < count && (positioned is not null || i < InternalVisualChildrenCount); i++)
@@ -2189,7 +2226,8 @@ public abstract class Visual : DependencyObject
         {
             // A fully transparent subtree cannot contribute a pixel. Cull it
             // before bounds work and before walking its retained drawing tree.
-            if (uiChild.Opacity <= 0 && !CssBackgroundTextClip.Active)
+            var childOpacity = uiChild.Opacity;
+            if (childOpacity <= 0 && !CssBackgroundTextClip.Active)
             {
                 return false;
             }
@@ -2201,13 +2239,13 @@ public abstract class Visual : DependencyObject
                 savedOffset.X + bounds.X + ro.X,
                 savedOffset.Y + bounds.Y + ro.Y);
 
-            if (!ShouldRenderChild(drawingContext, uiChild, childOffset))
+            if (!ShouldRenderChild(drawingContext, uiChild, childOffset, out var needs3DRendering))
             {
                 return false;
             }
 
             if (!Styling.CssTransform3D.IsActivePlane(child) &&
-                Styling.CssTransform3D.Needs3DRendering(uiChild))
+                (needs3DRendering ?? Styling.CssTransform3D.Needs3DRendering(uiChild)))
             {
                 return Styling.CssTransform3D.RenderChild3D(drawingContext, uiChild, savedOffset);
             }
@@ -2217,8 +2255,13 @@ public abstract class Visual : DependencyObject
             // cached GPU layer (one transformed quad) instead of re-walking and
             // re-emitting the whole subtree. Transparently falls back when not
             // eligible or unsupported by the backend.
-            if (!CssBackgroundTextClip.Active && !Jalium.UI.Controls.CssFirstLinePainter.Active && !Jalium.UI.Controls.CssInlineSelectionPainter.Active && !Styling.CssDisplayProperties.HasVisibilityStyleOnPath(uiChild) &&
-                TryCompositeChildLayer(drawingContext, uiChild, childOffset))
+            var childRenderTransform = uiChild.RenderTransform;
+            // An existing layer still needs the eligibility checks so it can be released.
+            var canUseLayer = uiChild._cachedLayer != 0 || uiChild._isCompositorBoundary ||
+                (childRenderTransform is not null || childOpacity < 1) && uiChild.InternalVisualChildrenCount > 0;
+            if (canUseLayer && !CssBackgroundTextClip.Active && !Jalium.UI.Controls.CssFirstLinePainter.Active &&
+                !Jalium.UI.Controls.CssInlineSelectionPainter.Active && !Styling.CssDisplayProperties.HasVisibilityStyleOnPath(uiChild) &&
+                TryCompositeChildLayer(drawingContext, uiChild, childOffset, childRenderTransform, childOpacity))
             {
                 return true;
             }
@@ -2227,7 +2270,6 @@ public abstract class Visual : DependencyObject
                 childOffset.X,
                 childOffset.Y);
 
-            var childOpacity = uiChild.Opacity;
             var pushedOpacity = false;
             if (childOpacity < 1.0 && drawingContext is IOpacityDrawingContext opacityContext)
             {
@@ -2241,7 +2283,6 @@ public abstract class Visual : DependencyObject
             // RenderTransform DP would be a no-op during live drawing, matching the
             // behavior already implemented in RenderTargetBitmap for offscreen capture.
             var pushedTransform = false;
-            var childRenderTransform = uiChild.RenderTransform;
             if (childRenderTransform != null && drawingContext is ITransformDrawingContext transformContext)
             {
                 var origin = uiChild.RenderTransformOrigin;

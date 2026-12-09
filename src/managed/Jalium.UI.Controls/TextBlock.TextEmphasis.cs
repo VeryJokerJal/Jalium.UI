@@ -6,32 +6,48 @@ namespace Jalium.UI.Controls;
 
 public partial class TextBlock
 {
-    private IEnumerable<(DependencyObject Source,int Start,int End)> EmphasisSources(int start,int length)
+    private IEnumerable<(DependencyObject Source, int Start, int End)> EmphasisCharacters(int start, int length)
     {
-        if(length<=0)yield break;
-        if(_inlines is { Count:>0 })
+        if (length <= 0) return [];
+
+        var end = start + length;
+        if (_inlines is not { Count: > 0 })
         {
-            foreach(var range in GetInlineTextRanges())
-                if(range.End>start&&range.Start<start+length&&CssTextEmphasis.Style(range.Run).Mark.Length>0)
-                    yield return(range.Run,Math.Max(start,range.Start),Math.Min(start+length,range.End));
+            var owner = AutospaceStyleSource(this);
+            return CssTextEmphasis.Style(owner).Mark.Length > 0
+                ? EnumerateEmphasisCharacters(start, end, [(owner, start, end)])
+                : [];
         }
-        else
+
+        List<(DependencyObject Source, int Start, int End)>? sources = null;
+        foreach (var range in GetInlineTextRanges())
         {
-            var owner=AutospaceStyleSource(this);
-            if(CssTextEmphasis.Style(owner).Mark.Length>0)yield return(owner,start,start+length);
+            if (range.Start >= end) break;
+            if (range.End > start && CssTextEmphasis.Style(range.Run).Mark.Length > 0)
+                (sources ??= new()).Add((range.Run, Math.Max(start, range.Start), Math.Min(end, range.End)));
         }
+        return sources is null ? [] : EnumerateEmphasisCharacters(start, end, sources);
     }
 
-    private IEnumerable<(DependencyObject Source,int Start,int End)> EmphasisCharacters(int start,int length)
+    private IEnumerable<(DependencyObject Source, int Start, int End)> EnumerateEmphasisCharacters(
+        int start, int end, IReadOnlyList<(DependencyObject Source, int Start, int End)> sources)
     {
-        var sources=EmphasisSources(start,length).ToArray();if(sources.Length==0)yield break;
-        var boundaries=StringInfo.ParseCombiningCharacters(_displayText);
-        for(var index=0;index<boundaries.Length;index++)
+        var boundaries = StringInfo.ParseCombiningCharacters(_displayText);
+        var sourceIndex = 0;
+        for (var index = 0; index < boundaries.Length; index++)
         {
-            var first=boundaries[index];var end=index+1<boundaries.Length?boundaries[index+1]:_displayText.Length;
-            if(first<start||first>=start+length)continue;
-            var source=sources.FirstOrDefault(range=>range.Start<=first&&range.End>first).Source;
-            if(source is not null&&CssTextEmphasis.ShouldMark(_displayText.AsSpan(first,end-first)))yield return(source,first,end);
+            var first = boundaries[index];
+            if (first < start) continue;
+            if (first >= end) yield break;
+
+            while (sourceIndex < sources.Count && sources[sourceIndex].End <= first)
+                sourceIndex++;
+            if (sourceIndex == sources.Count) yield break;
+
+            var source = sources[sourceIndex];
+            var characterEnd = index + 1 < boundaries.Length ? boundaries[index + 1] : _displayText.Length;
+            if (source.Start <= first && CssTextEmphasis.ShouldMark(_displayText.AsSpan(first, characterEnd - first)))
+                yield return (source.Source, first, characterEnd);
         }
     }
 
@@ -49,9 +65,10 @@ public partial class TextBlock
 
     private void DrawTextEmphasis(DrawingContext context,in TextLayoutLine line,double lineOriginX,double lineY)
     {
-        var marks=new Dictionary<DependencyObject,CssTextEmphasisPainter.Mark?>();
+        Dictionary<DependencyObject, CssTextEmphasisPainter.Mark?>? marks = null;
         foreach(var (source,start,end) in EmphasisCharacters(line.StartIndex,line.Length))
         {
+            marks ??= new();
             if(!marks.TryGetValue(source,out var mark))marks[source]=mark=CssTextEmphasisPainter.Create(source,FontSize,Foreground);
             if(mark is null)continue;
             var capture=new CssSelectionPainter.GeometryCapture(context);DrawSelection(capture,start,end-start,Brushes.Black);

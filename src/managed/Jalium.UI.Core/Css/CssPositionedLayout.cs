@@ -24,10 +24,12 @@ internal static class CssPositionedLayout
 
     private sealed class Viewport { internal Size Size; }
     private sealed class PaintGroup { internal readonly List<WeakReference<FrameworkElement>> Elements = []; }
+    private readonly record struct PositionedElement(FrameworkElement Element, int Depth, int RegistrationIndex);
     private sealed class Registry
     {
         internal readonly List<WeakReference<FrameworkElement>> Elements = [];
         internal readonly ConditionalWeakTable<Visual, Viewport> Viewports = new();
+        internal readonly List<PositionedElement> RefreshItems = [];
     }
 
     private static readonly ConditionalWeakTable<FrameworkElement, Entry> Entries = new();
@@ -38,9 +40,27 @@ internal static class CssPositionedLayout
     [ThreadStatic] private static Visual? s_promotedChild;
     internal static bool IsActive { get; private set; }
 
+    internal static bool HasPositionedElementsInSubtree(UIElement element)
+    {
+        if (!IsActive || !Registries.TryGetValue(element.Dispatcher, out var registry) || registry.Elements.Count == 0)
+            return false;
+
+        foreach (var reference in registry.Elements)
+        {
+            if (!reference.TryGetTarget(out var positioned)) continue;
+            for (Visual? ancestor = positioned; ancestor is not null; ancestor = ancestor.VisualParent)
+                if (ReferenceEquals(ancestor, element)) return true;
+        }
+
+        return false;
+    }
+
     private static bool ShouldRegister(FrameworkElement element) =>
         element.CssLayout?.Position is CssPositionMode.Fixed or CssPositionMode.Sticky or CssPositionMode.Absolute ||
         CssCompositingProperties.HasExplicitZIndex(element) && CssCompositingProperties.ZIndexApplies(element);
+
+    internal static bool CanBypassAncestorLayoutClip(UIElement element) =>
+        IsActive && element is FrameworkElement frameworkElement && ShouldRegister(frameworkElement);
 
     internal static void UpdateStackingPromotion(FrameworkElement element)
     {
@@ -441,20 +461,39 @@ internal static class CssPositionedLayout
         var root = Root(arranged);
         if (arranged == root && arranged is FrameworkElement framework)
             registry.Viewports.GetOrCreateValue(root).Size = framework.RenderSize;
+        var elements = registry.RefreshItems;
         s_refreshing = true;
         try
         {
-            var elements = new List<FrameworkElement>();
             for (var i = registry.Elements.Count - 1; i >= 0; i--)
             {
                 if (!registry.Elements[i].TryGetTarget(out var element) || !Entries.TryGetValue(element, out _))
                 { registry.Elements.RemoveAt(i); continue; }
-                if (element.IsArrangeValid && element.VisualParent is not null && Root(element) == root)
-                    elements.Add(element);
+                if (!element.IsArrangeValid || element.VisualParent is null)
+                    continue;
+
+                int depth = 0;
+                Visual ancestor = element;
+                while (ancestor.VisualParent is { } parent)
+                {
+                    depth++;
+                    ancestor = parent;
+                }
+                if (ancestor == root)
+                    elements.Add(new(element, depth, i));
             }
+            if (elements.Count == 0) return;
+
             // An ancestor's sticky/fixed/absolute shift contributes to its descendants' coordinates.
-            foreach (var element in elements.OrderBy(Depth))
+            // Keep the reverse registration order of the original traversal at equal depth.
+            elements.Sort(static (left, right) =>
             {
+                int byDepth = left.Depth.CompareTo(right.Depth);
+                return byDepth != 0 ? byDepth : right.RegistrationIndex.CompareTo(left.RegistrationIndex);
+            });
+            foreach (var item in elements)
+            {
+                var element = item.Element;
                 var entry = Entries.GetValue(element, static _ => new());
                 if (element.CssLayout?.Position == CssPositionMode.Fixed)
                 {
@@ -515,7 +554,11 @@ internal static class CssPositionedLayout
                 }
             }
         }
-        finally { s_refreshing = false; }
+        finally
+        {
+            elements.Clear();
+            s_refreshing = false;
+        }
     }
 
     private static (Visual Ancestor, Rect Bounds) Scrollport(FrameworkElement element)
@@ -632,42 +675,64 @@ internal static class CssPositionedLayout
 
     internal readonly record struct PaintChild(Visual Visual, Point ParentOrigin = default, bool Promoted = false);
 
-    // Promoted fixed boxes paint in their containing block, outside intermediate
-    // overflow clips. Their original visual/logical parents and event routes remain.
-    internal static List<PaintChild>? PaintChildren(Visual owner)
+    // A traversal owns its snapshot until it exits. Nested renders and hit tests
+    // rent another list so callbacks cannot overwrite the caller's paint order.
+    internal sealed class PaintChildList : IDisposable
     {
-        var projection = owner is FrameworkElement contentsHost ? CssContentsLayout.Project(contentsHost, includeInactive: false, painting: true) : null;
-        var formatting = projection is not null || owner is FrameworkElement contentHost && owner is not Panel && CssDisplayLayout.HasBoxFormatter(contentHost);
-        List<PaintChild>? result = formatting ? [] : null;
-        if (IsActive && PaintGroups.TryGetValue(owner, out var group))
+        private const int MaxCachedLists = 16;
+        private const int MaxCachedCapacity = 128;
+        [ThreadStatic] private static PaintChildList? t_cached;
+        [ThreadStatic] private static int t_cachedCount;
+
+        private readonly List<PaintChild> _children = [];
+        private Dictionary<Visual, int>? _sourceOrder;
+        private Comparison<PaintChild>? _comparison;
+        private Visual? _owner;
+        private PaintChildList? _next;
+        private bool _inUse = true;
+
+        private PaintChildList() { }
+
+        internal int Count => _children.Count;
+        internal PaintChild this[int index] => _children[index];
+        internal void Add(PaintChild child) => _children.Add(child);
+
+        internal static PaintChildList Rent()
         {
-            for (var i = group.Elements.Count - 1; i >= 0; i--)
+            if (t_cached is not { } list) return new PaintChildList();
+
+            t_cached = list._next;
+            t_cachedCount--;
+            list._next = null;
+            list._inUse = true;
+            return list;
+        }
+
+        internal void Sort(Visual owner, UIElement[]? projection)
+        {
+            _owner = owner;
+            if (projection is not null)
             {
-                if (!group.Elements[i].TryGetTarget(out var element) ||
-                    !Entries.TryGetValue(element, out var entry) ||
-                    entry.PaintOwner?.TryGetTarget(out var target) != true || target != owner ||
-                    !ShouldRegister(element))
-                { group.Elements.RemoveAt(i); continue; }
-                if (Root(element) != Root(owner) || !PathIsVisible(element, owner, false)) continue;
-                (result ??= []).Add(new(element, Origin(element.VisualParent, owner), true));
+                var sourceOrder = _sourceOrder ??= new();
+                sourceOrder.EnsureCapacity(projection.Length);
+                for (int i = 0; i < projection.Length; i++)
+                    sourceOrder.Add(projection[i], i);
             }
+            _children.Sort(_comparison ??= Compare);
         }
-        if (result is null) return null;
-        if (projection is not null)
+
+        private int Compare(PaintChild left, PaintChild right)
         {
-            foreach (var child in projection) if (!DefersPaint(child)) result.Add(new(child));
-        }
-        else for (var i = 0; i < owner.InternalVisualChildrenCount; i++)
-            if (owner.InternalGetVisualChild(i) is { } child && !DefersPaint(child)) result.Add(new(child));
-        var sourceOrder = projection?.Select((child, index) => (child, index)).ToDictionary(entry => (Visual)entry.child, entry => entry.index);
-        result.Sort((left, right) =>
-        {
-            var lz = ZIndex(left.Visual); var rz = ZIndex(right.Visual);
+            var owner = _owner!;
+            var lz = ZIndex(left.Visual);
+            var rz = ZIndex(right.Visual);
             if (lz != rz) return lz.CompareTo(rz);
+
             var lr = left.Promoted ? (lz < 0 ? -1 : 3) : owner is FrameworkElement lp && left.Visual is UIElement lu ? CssFloatProperties.PaintRank(lp, lu) : 0;
             var rr = right.Promoted ? (rz < 0 ? -1 : 3) : owner is FrameworkElement rp && right.Visual is UIElement ru ? CssFloatProperties.PaintRank(rp, ru) : 0;
             if (lr != rr) return lr.CompareTo(rr);
-            if (sourceOrder is not null && sourceOrder.TryGetValue(left.Visual, out var li) && sourceOrder.TryGetValue(right.Visual, out var ri))
+
+            if (_sourceOrder is not null && _sourceOrder.TryGetValue(left.Visual, out var li) && _sourceOrder.TryGetValue(right.Visual, out var ri))
             {
                 if (owner is FlexPanel || owner is FrameworkElement { CssDisplayMode: CssDisplayMode.Flex or CssDisplayMode.Grid })
                 {
@@ -677,8 +742,81 @@ internal static class CssPositionedLayout
                 return li.CompareTo(ri);
             }
             return CompareTreeOrder(left.Visual, right.Visual, owner);
-        });
-        return result;
+        }
+
+        public void Dispose()
+        {
+            if (!_inUse) return;
+
+            _inUse = false;
+            _children.Clear();
+            _owner = null;
+            _sourceOrder?.Clear();
+            if (t_cachedCount == MaxCachedLists || _children.Capacity > MaxCachedCapacity ||
+                _sourceOrder?.EnsureCapacity(0) > MaxCachedCapacity)
+                return;
+
+            _next = t_cached;
+            t_cached = this;
+            t_cachedCount++;
+        }
+    }
+
+    // Promoted fixed boxes paint in their containing block, outside intermediate
+    // overflow clips. Their original visual/logical parents and event routes remain.
+    internal static PaintChildList? PaintChildren(Visual owner)
+    {
+        var projection = owner is FrameworkElement contentsHost ? CssContentsLayout.Project(contentsHost, includeInactive: false, painting: true) : null;
+        PaintGroup? group = null;
+        if (IsActive) PaintGroups.TryGetValue(owner, out group);
+
+        // A single native child is already in order. Keep the formatting list
+        // for projected children, promoted descendants, and table captions.
+        var formatting = projection is not null ||
+            owner is FrameworkElement contentHost && owner is not Panel &&
+            (group is not null || contentHost.CssDisplayMode == CssDisplayMode.Table || owner.InternalVisualChildrenCount > 1) &&
+            CssDisplayLayout.HasBoxFormatter(contentHost);
+        if (!formatting && group is null) return null;
+
+        PaintChildList? result = formatting ? PaintChildList.Rent() : null;
+        try
+        {
+            if (group is not null)
+            {
+                for (var i = group.Elements.Count - 1; i >= 0; i--)
+                {
+                    if (!group.Elements[i].TryGetTarget(out var element) ||
+                        !Entries.TryGetValue(element, out var entry) ||
+                        entry.PaintOwner?.TryGetTarget(out var target) != true || target != owner ||
+                        !ShouldRegister(element))
+                    {
+                        group.Elements.RemoveAt(i);
+                        continue;
+                    }
+                    if (Root(element) != Root(owner) || !PathIsVisible(element, owner, false)) continue;
+                    (result ??= PaintChildList.Rent()).Add(new(element, Origin(element.VisualParent, owner), true));
+                }
+            }
+            if (result is null) return null;
+
+            if (projection is not null)
+            {
+                foreach (var child in projection)
+                    if (!DefersPaint(child)) result.Add(new(child));
+            }
+            else
+            {
+                for (var i = 0; i < owner.InternalVisualChildrenCount; i++)
+                    if (owner.InternalGetVisualChild(i) is { } child && !DefersPaint(child)) result.Add(new(child));
+            }
+            if (result.Count > 1) result.Sort(owner, projection);
+            return result;
+        }
+        catch
+        {
+            result?.Dispose();
+            throw;
+        }
     }
 
     private static int ZIndex(Visual visual) => visual is OverlayLayer or Jalium.UI.Documents.AdornerLayer
@@ -686,27 +824,61 @@ internal static class CssPositionedLayout
 
     private static int CompareTreeOrder(Visual left, Visual right, Visual owner)
     {
-        static List<(int Order, int Index)> Path(Visual current, Visual ancestor)
+        // Direct children have a single ordering key.
+        if (left.VisualParent == owner && right.VisualParent == owner)
+            return GetTreeOrderKey(left, owner).CompareTo(GetTreeOrderKey(right, owner));
+
+        int leftDepth = GetTreeOrderDepth(left, owner);
+        int rightDepth = GetTreeOrderDepth(right, owner);
+        for (int i = leftDepth; i > rightDepth; i--) left = left.VisualParent!;
+        for (int i = rightDepth; i > leftDepth; i--) right = right.VisualParent!;
+
+        // At equal depth, any shared ancestry has identical keys. Of the
+        // remaining edges, the outermost unequal key takes precedence.
+        int result = leftDepth.CompareTo(rightDepth);
+        for (int depth = Math.Min(leftDepth, rightDepth); depth > 0 && left != right; depth--)
         {
-            var result = new List<(int Order, int Index)>();
-            while (current != ancestor && current.VisualParent is { } parent)
-            {
-                var index = 0;
-                if (parent is Panel panel && current is UIElement ui) index = panel.CssLayoutChildren.IndexOf(ui);
-                else for (; index < parent.InternalVisualChildrenCount; index++)
-                    if (parent.InternalGetVisualChild(index) == current) break;
-                var order = current is UIElement element && parent is FrameworkElement container &&
-                    (container is FlexPanel || container.CssDisplayMode is CssDisplayMode.Flex or CssDisplayMode.Grid)
-                    ? FlexPanel.GetOrder(element) : 0;
-                result.Add((order, index)); current = parent;
-            }
-            result.Reverse(); return result;
+            var leftParent = left.VisualParent!;
+            var rightParent = right.VisualParent!;
+            int comparison = GetTreeOrderKey(left, leftParent).CompareTo(GetTreeOrderKey(right, rightParent));
+            if (comparison != 0) result = comparison;
+            left = leftParent;
+            right = rightParent;
         }
-        var l = Path(left, owner); var r = Path(right, owner);
-        for (var i = 0; i < Math.Min(l.Count, r.Count); i++)
-            if (l[i] != r[i]) return l[i].CompareTo(r[i]);
-        return l.Count.CompareTo(r.Count);
+        return result;
     }
+
+    private static int GetTreeOrderDepth(Visual current, Visual owner)
+    {
+        int depth = 0;
+        while (current != owner && current.VisualParent is { } parent)
+        {
+            depth++;
+            current = parent;
+        }
+        return depth;
+    }
+
+    private static (int Order, int Index) GetTreeOrderKey(Visual child, Visual parent)
+    {
+        int index = 0;
+        if (parent is Panel panel && child is UIElement ui)
+        {
+            index = panel.CssLayoutChildren.IndexOf(ui);
+        }
+        else
+        {
+            for (; index < parent.InternalVisualChildrenCount; index++)
+                if (parent.InternalGetVisualChild(index) == child) break;
+        }
+        int order = child is UIElement element && parent is FrameworkElement container &&
+            (container is FlexPanel || container.CssDisplayMode is CssDisplayMode.Flex or CssDisplayMode.Grid)
+            ? FlexPanel.GetOrder(element) : 0;
+        return (order, index);
+    }
+
+    internal static bool HasPromotedChildren(Visual owner) =>
+        IsActive && PaintGroups.TryGetValue(owner, out var group) && group.Elements.Count != 0;
 
     internal static bool DefersPaint(Visual child) => IsActive && child != s_promotedChild &&
         child is FrameworkElement element && ShouldRegister(element) &&

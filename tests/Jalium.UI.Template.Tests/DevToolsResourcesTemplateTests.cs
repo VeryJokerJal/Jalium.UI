@@ -5,6 +5,7 @@ using Jalium.UI.Automation.Peers;
 using Jalium.UI.Automation.Provider;
 using Jalium.UI.Controls;
 using Jalium.UI.Controls.DevTools;
+using Jalium.UI.Data;
 using Jalium.UI.Input;
 using Jalium.UI.Markup;
 using Jalium.UI.Media;
@@ -101,6 +102,61 @@ public sealed class DevToolsResourcesTemplateTests
         current.Clear(); Assert.False(view.HasRows); view.ItemsSource = null; Assert.Equal(0, current.ViewSubscribers);
     }
 
+    [Fact]
+    public void DefaultRowFollowsReboundItemsAndAcceptsOtherItemTypes()
+    {
+        var first = new DevToolsResourceItem { KeyText = "First", ValueText = "One", IsWinner = true };
+        var second = new DevToolsResourceItem { KeyText = "Second", ValueText = "Two", Indent = new Thickness(16, 0, 0, 0) };
+        var view = new DevToolsResourcesView { ItemsSource = new[] { first } };
+        Layout(view, 700, 430);
+
+        var row = Assert.Single(Descendants<DevToolsResourceRow>(view));
+        Assert.Equal("First", row.KeyText);
+        Assert.Null(BindingOperations.GetBindingExpression(row, DevToolsResourceRow.KeyTextProperty));
+        first.ValueText = "Updated one";
+        Assert.Equal("Updated one", row.ValueText);
+
+        row.DataContext = second;
+        first.KeyText = "Retired";
+        Assert.Equal("Second", row.KeyText);
+        Assert.Equal(second.Indent, row.Margin);
+        Assert.Equal(second.AutomationName, AutomationProperties.GetName(row));
+
+        row.DataContext = new AlternateResourceItem("Another type", "Three");
+        second.ValueText = "Retired two";
+        Assert.Equal("Another type", row.KeyText);
+        Assert.Equal("Three", row.ValueText);
+        Assert.NotNull(BindingOperations.GetBindingExpression(row, DevToolsResourceRow.KeyTextProperty));
+    }
+
+    private sealed record AlternateResourceItem(string KeyText, string ValueText);
+
+    [Fact]
+    public void ReboundRowAppliesOnlyTheFinalResolutionState()
+    {
+        var first = new DevToolsResourceItem { KeyText = "Active", IsWinner = true };
+        var second = new DevToolsResourceItem { KeyText = "Inactive", IsInactive = true };
+        var view = new DevToolsResourcesView { ItemsSource = new[] { first } };
+        Layout(view, 700, 430);
+
+        var row = Assert.Single(Descendants<DevToolsResourceRow>(view));
+        var root = Assert.IsAssignableFrom<FrameworkElement>(VisualTreeHelper.GetChild(row, 0));
+        var states = VisualStateManager.GetVisualStateGroups(root)!.OfType<VisualStateGroup>()
+            .Single(group => group.Name == "ResolutionStates");
+        Assert.Equal("Winner", states.CurrentState?.Name);
+        var changes = new List<string?>();
+        states.CurrentStateChanged += (_, e) => changes.Add(e.NewState?.Name);
+
+        row.DataContext = second;
+        Assert.Equal(new[] { "Inactive" }, changes);
+        Assert.Equal("Inactive", states.CurrentState?.Name);
+        Assert.Equal(Visibility.Visible, Part<DevToolsTag>(row, "PART_InactiveTag").Visibility);
+
+        second.IsInactive = false;
+        Assert.Equal(new[] { "Inactive", "Shadowed" }, changes);
+        Assert.Equal(Visibility.Collapsed, Part<DevToolsTag>(row, "PART_InactiveTag").Visibility);
+    }
+
     [Theory]
     [InlineData(DevToolsResourceRowKind.Resource)]
     [InlineData(DevToolsResourceRowKind.Scope)]
@@ -129,11 +185,19 @@ public sealed class DevToolsResourcesTemplateTests
             SwatchBrush = new SolidColorBrush(Color.FromRgb(10, 20, 30)), DetailText = "SolidColorBrush" }; Layout(row);
         Assert.Equal(Visibility.Visible, Part<Border>(row, "PART_Swatch").Visibility);
         Assert.Equal(Color.FromRgb(10, 20, 30), ColorOf(Part<Border>(row, "PART_Swatch").Background));
-        Assert.Equal(Visibility.Collapsed, Part<DevToolsTag>(row, "PART_Type").Visibility);
+        var typeTag = Part<DevToolsTag>(row, "PART_Type");
+        Assert.Equal(Visibility.Collapsed, typeTag.Visibility);
+        Assert.Equal(0, typeTag.VisualChildrenCount);
+        Assert.Equal(Visibility.Collapsed, Part<TextBlock>(row, "PART_Detail").Visibility);
+        row.ValueKind = DevToolsResourceValueKind.Style;
+        Assert.Equal(Visibility.Visible, Part<TextBlock>(row, "PART_Detail").Visibility);
+        row.ValueKind = DevToolsResourceValueKind.Color;
         Assert.Equal(Visibility.Collapsed, Part<TextBlock>(row, "PART_Detail").Visibility);
         row.ShowDetails = true; Assert.Equal(Visibility.Visible, Part<TextBlock>(row, "PART_Detail").Visibility);
         row.SwatchBrush = null; row.TypeLabel = "#"; row.ValueKind = DevToolsResourceValueKind.Number;
-        Assert.Equal(Visibility.Visible, Part<DevToolsTag>(row, "PART_Type").Visibility);
+        Assert.Equal(Visibility.Visible, typeTag.Visibility);
+        Layout(row);
+        Assert.Equal("#", Part<TextBlock>(typeTag, "PART_Text").Text);
         Assert.Equal(Color.FromRgb(0x8F, 0xD6, 0x9E), ColorOf(Part<TextBlock>(row, "PART_Value").Foreground));
         row.DetailText = ""; Assert.Equal(Visibility.Collapsed, Part<TextBlock>(row, "PART_Detail").Visibility);
         var peer = UIElementAutomationPeer.CreatePeerForElement(row)!; Assert.Contains("Tint = #FF0A141E", peer.GetName()); Assert.Contains("winner", peer.GetName());
@@ -178,6 +242,7 @@ public sealed class DevToolsResourcesTemplateTests
         var source = new ObservableCollection<DevToolsResourceItem>(Enumerable.Range(0, 2000).Select(i => new DevToolsResourceItem { KeyText = "Key" + i, ValueText = "Value" + i, IsWinner = true }));
         var view = new DevToolsResourcesView { ItemsSource = source, DeclarationCount = 2000 }; Layout(view, 480, 430);
         var list = Part<ListBox>(view, "PART_ResourceList");
+        Assert.Equal(new VirtualizationCacheLength(0.25), VirtualizingPanel.GetCacheLength(list));
         Assert.InRange(Enumerable.Range(0, 2000).Count(i => list.ItemContainerGenerator.ContainerFromIndex(i) != null), 1, 100);
         list.ScrollIntoView(source[1500]); Layout(view, 480, 430); Assert.NotNull(list.ItemContainerGenerator.ContainerFromIndex(1500));
         var custom = new DataTemplate(); custom.SetVisualTree(() => new TextBlock { Text = "Custom resource" });

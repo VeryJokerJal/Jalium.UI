@@ -63,12 +63,12 @@ internal static class CssColumnBoxPainter
             {
                 if (CssInlineBoxPainter.Border(source, context, ref painter)) continue;
                 var bounds = clone ? new Rect(piece.Source.Location, piece.Destination.Size) : new Rect(box.NaturalSize);
-                var border = CssBoxMetrics.BackgroundInsets(source, source.CssLayout?.ContainingWidthCache ?? bounds.Width).Border;
-                if (CssBorderImagePainter.Active(source, bounds, border)) continue;
+                if (CssBorderImagePainter.Active(source, bounds.Size)) continue;
                 var colors = CssBorderPaintProperties.Get(source);
                 if (colors is null && CssDependencyPropertyLookup.Find(source.GetType(), "BorderBrush") is { } property && source.GetValue(property) is Brush brush)
                     colors = new(brush, brush, brush, brush);
                 if (colors is null) continue;
+                var border = CssBoxMetrics.BackgroundInsets(source, source.CssLayout?.ContainingWidthCache ?? bounds.Width).Border;
                 painter ??= new Border(); painter.SetRootDpi(source.DpiScale);
                 painter.DrawCssSideColorsFor(context, colors, CssBorderStyleProperties.Get(source), bounds, border, CssReplacedContent.Radii(source, bounds.Size));
             }

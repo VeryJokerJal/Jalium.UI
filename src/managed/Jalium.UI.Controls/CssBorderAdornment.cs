@@ -11,14 +11,11 @@ internal static class CssBorderAdornment
         Thickness? borderThickness = null, CssUsedBorderRadii? fragmentRadii = null)
     {
         if (CssTableLayout.SuppressBorder(owner) || CssRubyBoxMetrics.IsStructural(owner)) return;
-        var imageBox = bounds ?? new Rect(owner.RenderSize);
-        var imageBorder = borderThickness ?? CssBoxMetrics.BackgroundInsets(owner,
-            owner.CssLayout?.ContainingWidthCache ?? owner.RenderSize.Width).Border;
-        if (CssBorderImagePainter.Active(owner, imageBox, imageBorder)) return;
+        var box = bounds ?? new Rect(owner.RenderSize);
+        if (CssBorderImagePainter.Active(owner, box.Size)) return;
         var colors = CssBorderPaintProperties.Get(owner);
         if (colors is null && (!drawNative || owner is not Control { BorderBrush: not null }))
             return;
-        var box = bounds ?? new Rect(owner.RenderSize);
         var border = borderThickness ?? CssBoxMetrics.BackgroundInsets(owner,
             owner.CssLayout?.ContainingWidthCache ?? owner.RenderSize.Width).Border;
         if (border.Left <= 0 && border.Top <= 0 && border.Right <= 0 && border.Bottom <= 0)

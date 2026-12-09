@@ -54,6 +54,64 @@ public sealed class MacOSVirtualizedHitTestTests
         finally { window.Close(); }
     }
 
+    [Fact]
+    public void ScrollingPastACachedRowWaitsToRecycleUntilAnotherRowIsNeeded()
+    {
+        Jalium.UI.Markup.ThemeLoader.Initialize();
+        _ = Application.Current ?? new Application();
+        var list = CreateVerticalList(0, 30);
+
+        var window = new DisplayedTestWindow { Content = list };
+        try
+        {
+            var viewport = new Size(250, 200);
+            window.Measure(viewport);
+            window.Arrange(new Rect(new Point(), viewport));
+            var panel = Assert.IsType<VirtualizingStackPanel>(list.Host);
+            panel.SetVerticalOffset(75);
+            panel.InvalidateMeasure();
+            panel.Measure(viewport);
+            panel.Arrange(new Rect(new Point(), viewport));
+
+            var first = Assert.IsType<ActionRow>(list.ItemContainerGenerator.ContainerFromIndex(0));
+            Assert.IsType<ActionRow>(list.ItemContainerGenerator.ContainerFromIndex(3));
+            Assert.Null(list.ItemContainerGenerator.ContainerFromIndex(4));
+
+            panel.SetVerticalOffset(85);
+            Assert.True(panel.IsMeasureValid);
+            Assert.Same(first, list.ItemContainerGenerator.ContainerFromIndex(0));
+
+            panel.SetVerticalOffset(125);
+            Assert.False(panel.IsMeasureValid);
+            panel.Measure(viewport);
+            panel.Arrange(new Rect(new Point(), viewport));
+            Assert.Null(list.ItemContainerGenerator.ContainerFromIndex(0));
+            Assert.IsType<ActionRow>(list.ItemContainerGenerator.ContainerFromIndex(4));
+        }
+        finally { window.Close(); }
+    }
+
+    private static ActionList CreateVerticalList(double cacheLength, int itemCount)
+    {
+        var list = new ActionList();
+        var itemsPanel = new ItemsPanelTemplate();
+        itemsPanel.SetVisualTree(() => new VirtualizingStackPanel());
+        list.ItemsPanel = itemsPanel;
+        var template = new ControlTemplate(typeof(ListBox));
+        template.SetVisualTree(() => new ScrollViewer
+        {
+            CanContentScroll = true,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
+            Content = new ItemsPresenter()
+        });
+        list.Template = template;
+        VirtualizingPanel.SetCacheLength(list, new VirtualizationCacheLength(cacheLength));
+        for (int i = 0; i < itemCount; i++)
+            list.Items.Add(i);
+        return list;
+    }
+
     private sealed class ActionList : ListBox
     {
         internal Panel? Host => ItemsHost;

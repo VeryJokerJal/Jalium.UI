@@ -830,9 +830,8 @@ public static class CssContainmentProperties
 
     private static void OnScrollViewerScrollChanged(object sender, ScrollChangedEventArgs e)
     {
-        if (sender is not ScrollViewer sv)
-            return;
-        RefreshAutoContentVisibilityInSubtree(sv);
+        if (sender is ScrollViewer { HasAutoContentVisibilityInSubtree: true } sv)
+            RefreshAutoContentVisibilityInSubtree(sv);
     }
 
     private static void RefreshAutoContentVisibilityInSubtree(Visual root)
@@ -840,7 +839,7 @@ public static class CssContainmentProperties
         var count = VisualTreeHelper.GetChildrenCount(root);
         for (var i = 0; i < count; i++)
         {
-            if (VisualTreeHelper.GetChild(root, i) is not Visual child)
+            if (VisualTreeHelper.GetChild(root, i) is not Visual { HasAutoContentVisibilityInSubtree: true } child)
                 continue;
             if (child is FrameworkElement fe && GetContentVisibility(fe) == CssContentVisibility.Auto)
             {
@@ -862,6 +861,14 @@ public static class CssContainmentProperties
         EnsureClassHandlersRegistered();
         if (d is FrameworkElement fe)
         {
+            if (e.Property == ContentVisibilityProperty)
+            {
+                bool wasAuto = e.OldValue is CssContentVisibility.Auto;
+                bool isAuto = e.NewValue is CssContentVisibility.Auto;
+                if (wasAuto != isAuto)
+                    fe.AdjustAutoContentVisibilityCount(isAuto ? 1 : -1);
+            }
+
             SyncContainmentState(fe);
         }
         else if (d is TextElement text) text.NotifyTextContentChanged();

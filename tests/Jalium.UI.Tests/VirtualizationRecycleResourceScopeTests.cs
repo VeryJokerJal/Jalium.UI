@@ -2,8 +2,66 @@ using Jalium.UI.Controls;
 
 namespace Jalium.UI.Tests;
 
+[Collection("Application")]
 public sealed class VirtualizationRecycleResourceScopeTests
 {
+    [Fact]
+    public void LogicalDataChanges_KeepResourceCacheValid()
+    {
+        var previous = ResourceLookup.AncestorRedirectLookup;
+        ResourceLookup.AncestorRedirectLookup = null;
+        try
+        {
+            var panel = new StackPanel();
+            var item = new DependencyObject();
+            int generation = ResourceLookup.CacheGeneration;
+
+            panel.AddLogicalChild(item);
+            Assert.Equal(generation, ResourceLookup.CacheGeneration);
+            panel.RemoveLogicalChild(item);
+            Assert.Equal(generation, ResourceLookup.CacheGeneration);
+        }
+        finally
+        {
+            ResourceLookup.AncestorRedirectLookup = previous;
+            ResourceLookup.InvalidateResourceCache();
+        }
+    }
+
+    [Fact]
+    public void LogicalDataChanges_RefreshCustomResourceRedirect()
+    {
+        var previous = ResourceLookup.AncestorRedirectLookup;
+        var target = new StackPanel();
+        var first = new Border();
+        var second = new Border();
+        const string key = "RecycledContentResource";
+        first.Resources[key] = "first";
+        second.Resources[key] = "second";
+        FrameworkElement ancestor = first;
+        ResourceLookup.AncestorRedirectLookup =
+            element => ReferenceEquals(element, target) ? ancestor : previous?.Invoke(element);
+        ResourceLookup.InvalidateResourceCache();
+        try
+        {
+            Assert.Equal("first", ResourceLookup.FindResource(target, key));
+
+            ancestor = second;
+            var item = new object();
+            target.AddLogicalChild(item);
+            Assert.Equal("second", ResourceLookup.FindResource(target, key));
+
+            ancestor = first;
+            target.RemoveLogicalChild(item);
+            Assert.Equal("first", ResourceLookup.FindResource(target, key));
+        }
+        finally
+        {
+            ResourceLookup.AncestorRedirectLookup = previous;
+            ResourceLookup.InvalidateResourceCache();
+        }
+    }
+
     [Fact]
     public void SamePanelRecycle_SkipsRecursiveStyleRefreshAndResourceCacheFlush()
     {

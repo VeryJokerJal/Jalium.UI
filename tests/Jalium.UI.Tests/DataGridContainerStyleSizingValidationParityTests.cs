@@ -323,6 +323,55 @@ public class DataGridContainerStyleSizingValidationParityTests
         }
     }
 
+    [Fact]
+    public void VerticalVirtualization_ReusesNewItemPlaceholderUntilColumnsChange()
+    {
+        ResetApplicationState();
+        _ = new Application();
+        try
+        {
+            var grid = new DataGrid
+            {
+                AutoGenerateColumns = false,
+                ItemsSource = Enumerable.Range(0, 100).ToList(),
+                RowHeight = 30,
+                Height = 220,
+                FrozenColumnCount = 1
+            };
+            grid.Columns.Add(new DataGridTextColumn { Header = "Value", Width = 550 });
+            _ = Arrange(grid, 400, 240);
+
+            var viewer = Assert.IsType<ScrollViewer>(grid.FindName("PART_DataScrollViewer"));
+            var rowsHost = Assert.IsType<StackPanel>(grid.FindName("PART_RowsHost"));
+            DataGridRow Placeholder() => Assert.Single(rowsHost.Children.OfType<DataGridRow>(),
+                row => row.IsNewItemPlaceholder);
+            var placeholder = Placeholder();
+            Assert.NotNull(grid.FindRealizedRowAt(0));
+
+            viewer.ScrollToHorizontalOffset(120);
+            Assert.Equal(120, viewer.HorizontalOffset);
+            viewer.ScrollToVerticalOffset(630);
+
+            Assert.Null(grid.FindRealizedRowAt(0));
+            Assert.Same(placeholder, Placeholder());
+            var visibleRow = Assert.IsType<DataGridRow>(grid.FindRealizedRowAt(21));
+            Assert.Equal(120, Assert.Single(visibleRow.Cells).RenderOffset.X);
+            Assert.Equal(120, Assert.Single(placeholder.Cells).RenderOffset.X);
+
+            grid.ResizeColumn(grid.Columns[0], 170);
+            Assert.Equal(170, Assert.Single(placeholder.Cells).Width);
+
+            grid.Columns.Add(new DataGridTextColumn { Header = "New column" });
+            var updated = Placeholder();
+            Assert.NotSame(placeholder, updated);
+            Assert.Equal(2, updated.Cells.Count);
+        }
+        finally
+        {
+            ResetApplicationState();
+        }
+    }
+
     private static StackPanel Arrange(DataGrid grid, double width, double height)
     {
         var host = new StackPanel { Width = width, Height = height };

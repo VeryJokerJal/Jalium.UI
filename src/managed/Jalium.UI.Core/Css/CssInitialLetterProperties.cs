@@ -30,6 +30,10 @@ internal readonly record struct CssInitialLetterWrap(CssInitialLetterWrapKind Ki
 
 internal static class CssInitialLetterProperties
 {
+    private const string LanguageDeclaration = ":is([lang],[Language])";
+    private static readonly Lazy<CssSelector> s_languageDeclarationSelector = new(static () =>
+        CssSelectorParser.ParseGroup(LanguageDeclaration, out _)![0]);
+
     // CSS Inline 3 §7.4.1 defines language and script defaults at UA origin.
     // Match normal selectors so language changes use the existing dependency
     // tracking, and authored declarations retain their ordinary cascade rank.
@@ -38,12 +42,14 @@ internal static class CssInitialLetterProperties
         // A locally assigned native Language is the markup language attribute.
         // Restrict defaults to language declarations so inherited language does
         // not override an ancestor's authored initial-letter-align.
-        CssStyleSheet.Parse(":is([lang],[Language]):lang(zh,ja,ko,ii){initial-letter-align:ideographic;}" +
-            ":is([lang],[Language]):lang(hi,mr,ne,pi,kok,brx,mai,sd,sa){initial-letter-align:hanging;}" +
-            ":is([lang],[Language]):lang(\"*-Latn\",\"*-Cyrl\"){initial-letter-align:alphabetic;}" +
-            ":is([lang],[Language]):lang(\"*-Hani\",\"*-Hant\",\"*-Hans\"){initial-letter-align:ideographic;}")
+        CssStyleSheet.Parse(LanguageDeclaration + ":lang(zh,ja,ko,ii){initial-letter-align:ideographic;}" +
+            LanguageDeclaration + ":lang(hi,mr,ne,pi,kok,brx,mai,sd,sa){initial-letter-align:hanging;}" +
+            LanguageDeclaration + ":lang(\"*-Latn\",\"*-Cyrl\"){initial-letter-align:alphabetic;}" +
+            LanguageDeclaration + ":lang(\"*-Hani\",\"*-Hant\",\"*-Hans\"){initial-letter-align:ideographic;}")
     });
     internal static CssStyleSheetCollection LanguageDefaults => s_languageDefaults.Value;
+    // The language declaration is required by each UA rule and has the same dependency reads.
+    internal static CssSelector LanguageDeclarationSelector => s_languageDeclarationSelector.Value;
     internal sealed record UsedMetrics(double Height, double Baseline, double InlineOffset = 0);
     private static readonly ConditionalWeakTable<DependencyObject, UsedMetrics> s_metrics = new();
     internal static UsedMetrics? Metrics(DependencyObject target) => s_metrics.TryGetValue(target, out var value) ? value : null;

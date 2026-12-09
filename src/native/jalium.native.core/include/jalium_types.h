@@ -526,7 +526,7 @@ typedef struct JaliumGpuStats {
     int32_t reserved0;               ///< D3D12 Vello compute dispatches recorded in the current frame (keeps the historical ABI slot/size).
     int64_t lastFramePresentToReadyNs; ///< Wall time between previous EndFrame's queue Signal and this frame's first observed fence completion. **Not** pure GPU work — includes DWM composition, DXGI runtime queue latency, swap-chain back-pressure. The hardware-timestamp GPU breakdown (see JaliumGpuTimingStats.totalGpuNs) is the canonical "what did the GPU actually do" number.
     int64_t frameWaitableWaitNs;     ///< UI-thread wall time spent waiting on the swap-chain frame-latency waitable across BeginFrame attempts. Captures the OS / DWM portion of present-to-ready latency that fence waits miss.
-    int64_t presentBlockNs;          ///< Wall time the most recent EndDraw spent blocked inside the swap-chain Present call itself. Under a slow compositor (occlusion throttling, remote/virtual displays) Present(1) stalls until the DWM retires the previous frame — this field separates that stall from genuine CPU encode work in the EndDraw timing row.
+    int64_t presentBlockNs;          ///< Time spent inside EndDraw waiting for presentation, including DXGI Present or synchronous Metal drawable acquisition. Reported separately from CPU encoding time.
 
     // Software-only diagnostics. GPU backends leave these appended fields 0.
     int64_t softwareRasterNs;

@@ -30,10 +30,40 @@ public partial class Border : Decorator
     private Pen? _cachedBorderPen;
     private Brush? _cachedBorderBrush;
     private double _cachedBorderWidth;
-    private PathGeometry? _cachedAsymmetricStrokeGeometry;
-    private AsymmetricStrokeGeometryKey? _cachedAsymmetricStrokeGeometryKey;
-    private Geometry? _cachedLayoutClipGeometry;
-    private LayoutClipGeometryKey? _cachedLayoutClipGeometryKey;
+    private RenderCache<AsymmetricStrokeGeometryKey, PathGeometry>? _asymmetricStrokeCache;
+    private RenderCache<LayoutClipGeometryKey, Geometry>? _layoutClipCache;
+
+    // Most borders never use these drawing paths. Allocate their keys alongside
+    // the first cached result and reuse the entry when the result changes.
+    private sealed class RenderCache<TKey, TValue>
+        where TKey : struct, IEquatable<TKey>
+        where TValue : class
+    {
+        private TKey _key;
+        private TValue _value;
+
+        private RenderCache(in TKey key, TValue value)
+        {
+            _key = key;
+            _value = value;
+        }
+
+        public static TValue? Find(RenderCache<TKey, TValue>? cache, in TKey key) =>
+            cache is not null && cache._key.Equals(key) ? cache._value : null;
+
+        public static void Store(ref RenderCache<TKey, TValue>? cache, in TKey key, TValue value)
+        {
+            if (cache is null)
+            {
+                cache = new RenderCache<TKey, TValue>(key, value);
+            }
+            else
+            {
+                cache._key = key;
+                cache._value = value;
+            }
+        }
+    }
 
     private readonly record struct AsymmetricStrokeGeometryKey(
         Rect Rect,
@@ -581,11 +611,8 @@ public partial class Border : Decorator
             clipEdges,
             shape,
             exponent);
-        if (_cachedLayoutClipGeometry is not null &&
-            _cachedLayoutClipGeometryKey == cacheKey)
-        {
-            return _cachedLayoutClipGeometry;
-        }
+        if (RenderCache<LayoutClipGeometryKey, Geometry>.Find(_layoutClipCache, cacheKey) is { } cached)
+            return cached;
 
         Geometry geometry;
         // A superellipse is a closed four-sided contour. Once one or more sides
@@ -609,8 +636,7 @@ public partial class Border : Decorator
         }
 
         geometry.Freeze();
-        _cachedLayoutClipGeometryKey = cacheKey;
-        _cachedLayoutClipGeometry = geometry;
+        RenderCache<LayoutClipGeometryKey, Geometry>.Store(ref _layoutClipCache, cacheKey, geometry);
         return geometry;
     }
 
@@ -1183,8 +1209,7 @@ public partial class Border : Decorator
     /// </summary>
     private void DrawStrokeAboveChildren(DrawingContext dc)
     {
-        if (CssBorderImagePainter.Active(this, new Rect(RenderSize),
-                CssBoxMetrics.BackgroundInsets(this, CssLayout?.ContainingWidthCache ?? RenderSize.Width).Border)) return;
+        if (CssBorderImagePainter.Active(this, RenderSize)) return;
         var sideColors = CssBorderPaintProperties.Get(this);
         var sideStyles = CssBorderStyleProperties.Get(this);
         if (sideColors is not null && (!sideColors.IsUniform || sideStyles is { AllSolid: false }))
@@ -1291,12 +1316,8 @@ public partial class Border : Decorator
             isSuperEllipse,
             effectiveExponent);
 
-        if (_cachedAsymmetricStrokeGeometry is { } cachedGeometry &&
-            _cachedAsymmetricStrokeGeometryKey is { } cachedKey &&
-            cachedKey == key)
-        {
-            return cachedGeometry;
-        }
+        if (RenderCache<AsymmetricStrokeGeometryKey, PathGeometry>.Find(_asymmetricStrokeCache, key) is { } cached)
+            return cached;
 
         var ring = new PathGeometry { FillRule = FillRule.EvenOdd };
         ring.Figures.Add(isSuperEllipse
@@ -1310,8 +1331,7 @@ public partial class Border : Decorator
         }
 
         ring.Freeze();
-        _cachedAsymmetricStrokeGeometryKey = key;
-        _cachedAsymmetricStrokeGeometry = ring;
+        RenderCache<AsymmetricStrokeGeometryKey, PathGeometry>.Store(ref _asymmetricStrokeCache, key, ring);
         return ring;
     }
 

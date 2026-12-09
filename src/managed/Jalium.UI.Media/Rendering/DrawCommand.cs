@@ -42,6 +42,7 @@ internal enum DrawCommandKind : byte
     BeginBlendCapture,
     EndBlendCapture,
     CompositeBlendCapture,
+    PushRectangleClip,
 }
 
 /// <summary>
@@ -131,6 +132,12 @@ internal readonly struct DrawCommand
     public static DrawCommand PushClipCmd(Geometry geometry) =>
         new(DrawCommandKind.PushClip, geometry, null, null,
             0, 0, 0, 0, 0, 0, 0, 0);
+
+    public static DrawCommand PushRectangleClipCmd(Rect bounds) =>
+        new(DrawCommandKind.PushRectangleClip, null, null, null,
+            bounds.X, bounds.Y, bounds.Width, bounds.Height, 0, 0, 0, 0);
+
+    public Rect RectangleClipBounds => V2 < 0 ? Rect.Empty : new Rect(V0, V1, V2, V3);
 
     public static DrawCommand PushOpacityCmd(double opacity) =>
         new(DrawCommandKind.PushOpacity, null, null, null,

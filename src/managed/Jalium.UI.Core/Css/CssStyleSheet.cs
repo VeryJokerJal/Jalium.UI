@@ -1,3 +1,5 @@
+using System.Collections.Frozen;
+
 namespace Jalium.UI.Styling;
 
 public enum CssDiagnosticSeverity : byte
@@ -43,7 +45,24 @@ internal sealed class CssDeclaration
 /// <summary>A rule set: selector group plus declarations, in document order.</summary>
 internal sealed class CssRule
 {
-    public required CssSelector[] Selectors;
+    private CssSelector[] _selectors = null!;
+    private bool _hasStructuralSelectors;
+
+    public required CssSelector[] Selectors
+    {
+        get => _selectors;
+        init
+        {
+            _selectors = value;
+            foreach (var selector in value)
+            {
+                _hasStructuralSelectors |= selector.HasStructuralDependencies;
+                HasNestedSelectors |= selector.ContainsNesting;
+                HasStateSelectors |= selector.HasAnyState;
+            }
+        }
+    }
+
     public required CssDeclaration[] Declarations;
     public int RuleIndex;
     public Uri? BaseUri;
@@ -55,7 +74,9 @@ internal sealed class CssRule
     public bool StartingStyle;
 
     internal IEnumerable<CssSelector> DependencySelectors => Scope is null ? Selectors : Selectors.Concat(Scope.Selectors());
-    internal bool HasStructuralDependencies => Scope is not null || Selectors.Any(s => s.HasStructuralDependencies);
+    internal bool HasStructuralDependencies => Scope is not null || _hasStructuralSelectors;
+    internal bool HasNestedSelectors { get; private set; }
+    internal bool HasStateSelectors { get; private set; }
 
     /// <summary>Longhand-expanded declarations, populated lazily by the apply pipeline.</summary>
     internal object? ExpandedDeclarations;
@@ -105,7 +126,7 @@ public sealed partial class CssStyleSheet
     // Parsed sheets are immutable. Dependency metadata must not recursively walk
     // the same selectors again for every element in a newly opened dialog.
     internal bool HasStructuralDependencies { get; }
-    internal string[] StructuralAttributeNames { get; }
+    internal IReadOnlySet<string> StructuralAttributeNames { get; }
 
     public string? SourceLabel { get; }
 
@@ -171,7 +192,7 @@ public sealed partial class CssStyleSheet
             foreach (var selector in rule.DependencySelectors)
                 foreach (var name in selector.AttributeNames()) structuralAttributes.Add(name);
         }
-        StructuralAttributeNames = structuralAttributes.ToArray();
+        StructuralAttributeNames = structuralAttributes.ToFrozenSet(StringComparer.Ordinal);
     }
 
     public static CssStyleSheet Parse(string cssText, string? sourceLabel = null)

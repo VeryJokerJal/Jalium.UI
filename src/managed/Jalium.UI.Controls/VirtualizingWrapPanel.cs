@@ -845,11 +845,11 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
         // new realization pass only when an item required by the viewport is missing.
         if (IsViewportRealized(coerced))
         {
-            InvalidateArrange();
+            InvalidateArrangeFromScroll();
         }
         else
         {
-            InvalidateMeasure();
+            InvalidateMeasureFromScroll();
         }
     }
 
@@ -1312,7 +1312,15 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
             // every sub-pixel smooth-scroll sample.
             if (!IsRealizationWindowRealized(_scrollOffset))
             {
-                InvalidateMeasure();
+                // Only this viewer's offset change can wait for the next frame
+                // during an established precise gesture.
+                bool offsetOnly = ReferenceEquals(args.OriginalSource, _ancestorScrollViewer) &&
+                    args.ExtentWidthChange == 0 && args.ExtentHeightChange == 0 &&
+                    args.ViewportWidthChange == 0 && args.ViewportHeightChange == 0;
+                if (offsetOnly)
+                    InvalidateMeasureFromScroll();
+                else
+                    InvalidateMeasure();
             }
         }
     }

@@ -10,9 +10,17 @@ public partial class TextBlock
 
     private void RebuildLinePadding()
     {
+        _hasLinePaddingOverrides = false;
+        var ranges = GetInlineTextRanges();
+        if (ranges.Count == 0) return;
+
         var inherited = GetLinePadding();
-        _hasLinePaddingOverrides = GetInlineTextRanges().Any(range =>
-            CssFlowProperties.UsedLinePadding(range.Run) != inherited);
+        foreach (var range in ranges)
+        {
+            if (CssFlowProperties.UsedLinePadding(range.Run) == inherited) continue;
+            _hasLinePaddingOverrides = true;
+            break;
+        }
     }
 
     private bool HasAuthoredLinePaddingOnInlines()

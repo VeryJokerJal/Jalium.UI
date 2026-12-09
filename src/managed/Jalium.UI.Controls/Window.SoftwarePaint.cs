@@ -67,9 +67,9 @@ public partial class Window
             }
             lock (_renderLifecycleGate) ClearRenderFlag(RenderFlag_Rendering);
             CompletePendingManagedTeardown();
-            if (HasRenderFlag(RenderFlag_Requested))
+            if (HasRenderFlag(RenderRequestsDuringFrame))
             {
-                ClearRenderFlag(RenderFlag_Requested);
+                ClearRenderFlag(RenderRequestsDuringFrame);
                 InvalidateWindow();
             }
         }

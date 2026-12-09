@@ -2,6 +2,8 @@ using System.Buffers;
 using System.Diagnostics;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using Jalium.UI;
 using Jalium.UI.Diagnostics;
 using Jalium.UI.Media;
@@ -18,6 +20,14 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
 {
     private static readonly ConditionalWeakTable<PathGeometry, FrozenPathGeometryInfo>
         s_frozenPathGeometryInfo = new();
+    private static readonly ConditionalWeakTable<PathFigure, FlattenedDashFigure>
+        s_frozenDashFigures = new();
+
+    private sealed class FlattenedDashFigure(double tolerance, Point[] points)
+    {
+        public double Tolerance { get; } = tolerance;
+        public Point[] Points { get; } = points;
+    }
 
     private sealed class FrozenPathGeometryInfo
     {
@@ -33,6 +43,7 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
 
     private const int MaxBrushCacheSize = 256;
     private const int MaxTextFormatCacheSize = 64;
+    private const int InlineDashCapacity = 32;
     // Bitmap limits belong to RenderContext so a small catalog can choose a
     // bounded hot set without reducing the defaults for larger applications.
     // Current-frame textures remain protected from cache-pressure eviction.
@@ -485,7 +496,8 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
 
         if (_renderTarget.Backend == RenderBackend.Metal && geometry is PathGeometry metalPath)
         {
-            if (!TryCreateNativeDash(pen, out var dash, out var phase)) return true;
+            Span<float> scratch = stackalloc float[InlineDashCapacity];
+            if (!TryCreateNativeDash(pen, scratch, out var dash, out var phase)) return true;
             var commands = BuildCompoundStrokeCommands(pen, metalPath);
             if (commands.Count == 0) return true;
             if (_renderTarget.TryPushStrokePathClip(CopyPathCommands(commands), commands.Count, pen, dash, phase, _pathEdgeMode))
@@ -1493,16 +1505,17 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
         return double.IsFinite(value) ? (float)value : 0f;
     }
 
-    private static bool TryCreateNativeDash(Pen pen, out float[]? pattern, out float offset)
+    private static bool TryCreateNativeDash(Pen pen, Span<float> scratch, out ReadOnlySpan<float> pattern,
+        out float offset)
     {
-        pattern = null;
+        pattern = default;
         offset = 0;
         var dashStyle = pen.DashStyle;
         var dashes = dashStyle.Dashes;
         if (dashes.Count == 0) return true;
         if (dashes.Count > int.MaxValue / 2) return false;
 
-        var nativeDashes = new float[dashes.Count];
+        Span<float> nativeDashes = dashes.Count <= scratch.Length ? scratch[..dashes.Count] : new float[dashes.Count];
         double cycleLength = 0;
         for (int i = 0; i < dashes.Count; i++)
         {
@@ -1546,6 +1559,7 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
         var x1 = SnapCoordinate(point1.X + Offset.X);
         var y1 = SnapCoordinate(point1.Y + Offset.Y);
         var thickness = (float)pen.Thickness;
+        ReadOnlySpan<float> commands = stackalloc float[] { 0f, x1, y1 };
 
         // Use the same native path stroker as other dashed geometry. It owns
         // odd-pattern repetition, phase normalization and dash-cap geometry;
@@ -1553,18 +1567,13 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
         // arrays loop forever.
         if (pen.DashStyle.Dashes.Count > 0)
         {
-            if (!TryCreateNativeDash(pen, out var nativeDashes, out var offset)) return;
-            if (nativeDashes is not null)
+            Span<float> scratch = stackalloc float[InlineDashCapacity];
+            if (!TryCreateNativeDash(pen, scratch, out var nativeDashes, out var offset)) return;
+            if (!nativeDashes.IsEmpty)
             {
-                int cap = pen.DashCap switch
-                {
-                    PenLineCap.Round => 2,
-                    PenLineCap.Square => 1,
-                    _ => 0,
-                };
-                _renderTarget.StrokePath(x0, y0, [0f, x1, y1], brush, thickness,
+                _renderTarget.StrokePathSpan(x0, y0, commands, brush, thickness,
                     closed: false, lineJoin: (int)pen.LineJoin,
-                    miterLimit: (float)pen.MiterLimit, lineCap: cap,
+                    miterLimit: (float)pen.MiterLimit, lineCap: GetNativeLineDashCap(pen.DashCap),
                     dashPattern: nativeDashes, dashOffset: offset);
                 return;
             }
@@ -1572,12 +1581,13 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
 
         // The primitive line API has no cap metadata. SVG's default butt caps
         // and explicit square caps must use the full stroke contract too.
-        _renderTarget.StrokePath(x0, y0, [0f, x1, y1], brush, thickness,
+        _renderTarget.StrokePathSpan(x0, y0, commands, brush, thickness,
             closed: false, lineJoin: (int)pen.LineJoin, miterLimit: (float)pen.MiterLimit,
             lineCap: (int)pen.StartLineCap);
     }
 
-    private void DrawLayeredBackground(CssLayeredBackgroundBrush layers, Rect bounds, Action<Brush?> draw)
+    private void DrawLayeredBackground<TState>(CssLayeredBackgroundBrush layers, Rect bounds, TState state,
+        Action<RenderTargetDrawingContext, Brush?, TState> draw)
     {
         if (bounds.IsEmpty || bounds.Width <= 0 || bounds.Height <= 0) return;
         var capture = bounds;
@@ -1587,12 +1597,12 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
             groupNeeded |= item.BlendMode != CssBlendMode.Normal;
         using var group = groupNeeded
             ? CssBlendGroup.Begin(this, capture, CssBlendMode.Normal, "background-blend-mode") : null;
-        if (layers.Bottom is CssLayeredBackgroundBrush bottom) DrawLayeredBackground(bottom, bounds, draw);
-        else draw(layers.Bottom);
+        if (layers.Bottom is CssLayeredBackgroundBrush bottom) DrawLayeredBackground(bottom, bounds, state, draw);
+        else draw(this, layers.Bottom, state);
         using (var image = layers.BlendMode != CssBlendMode.Normal
             ? CssBlendGroup.Begin(this, capture, layers.BlendMode, "background-blend-mode") : null)
         {
-            draw(layers.Top);
+            draw(this, layers.Top, state);
             image?.Complete();
         }
         group?.Complete(layers.Opacity);
@@ -1604,7 +1614,8 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
         if (_closed) return;
         if (brush is CssLayeredBackgroundBrush layers)
         {
-            DrawLayeredBackground(layers, rectangle, value => DrawRectangle(value, null, rectangle));
+            DrawLayeredBackground(layers, rectangle, rectangle,
+                static (context, value, rect) => context.DrawRectangle(value, null, rect));
             if (pen is not null) DrawRectangle(null, pen, rectangle);
             return;
         }
@@ -1656,7 +1667,8 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
         if (_closed) return;
         if (brush is CssLayeredBackgroundBrush layers)
         {
-            DrawLayeredBackground(layers, rectangle, value => DrawRoundedRectangle(value, null, rectangle, radiusX, radiusY));
+            DrawLayeredBackground(layers, rectangle, (rectangle, radiusX, radiusY),
+                static (context, value, shape) => context.DrawRoundedRectangle(value, null, shape.rectangle, shape.radiusX, shape.radiusY));
             if (pen is not null) DrawRoundedRectangle(null, pen, rectangle, radiusX, radiusY);
             return;
         }
@@ -1714,7 +1726,8 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
         if (_closed) return;
         if (brush is CssLayeredBackgroundBrush layers)
         {
-            DrawLayeredBackground(layers, rectangle, value => DrawRoundedRectangle(value, null, rectangle, cornerRadius));
+            DrawLayeredBackground(layers, rectangle, (rectangle, cornerRadius),
+                static (context, value, shape) => context.DrawRoundedRectangle(value, null, shape.rectangle, shape.cornerRadius));
             if (pen is not null) DrawRoundedRectangle(null, pen, rectangle, cornerRadius);
             return;
         }
@@ -1783,17 +1796,16 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
             return;
         }
 
-        if (pen.Brush is ImageBrush or GradientBrush)
+        bool dashed = pen.DashStyle.Dashes.Count > 0;
+        if (dashed && pen.Brush is SolidColorBrush { CssImageLayout: null } solid)
         {
-            for (int i = 0; i + 1 < endpoints.Length; i += 2)
-                DrawLine(pen, endpoints[i], endpoints[i + 1]);
+            DrawDashedLines(pen, solid, endpoints);
             return;
         }
 
-        if (pen.DashStyle.Dashes.Count > 0)
+        if (dashed || pen.Brush is ImageBrush or GradientBrush)
         {
-            for (int i = 0; i + 1 < endpoints.Length; i += 2)
-                DrawLine(pen, endpoints[i], endpoints[i + 1]);
+            base.DrawLines(pen, endpoints);
             return;
         }
 
@@ -1820,6 +1832,42 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
             _renderTarget.DrawLine(x0, y0, x1, y1, nativeBrush, thickness);
         }
     }
+
+    private void DrawDashedLines(Pen pen, SolidColorBrush brush, ReadOnlySpan<Point> endpoints)
+    {
+        Span<float> scratch = stackalloc float[InlineDashCapacity];
+        if (!TryCreateNativeDash(pen, scratch, out var dashes, out var dashOffset)) return;
+
+        var nativeBrush = GetNativeBrush(brush);
+        if (nativeBrush is null) return;
+
+        var offset = Offset;
+        var thickness = (float)pen.Thickness;
+        var join = (int)pen.LineJoin;
+        var miterLimit = (float)pen.MiterLimit;
+        var cap = dashes.IsEmpty ? (int)pen.StartLineCap : GetNativeLineDashCap(pen.DashCap);
+        Span<float> commands = stackalloc float[3];
+        commands[0] = 0;
+
+        // Stroke each line independently to preserve phase, caps and alpha at intersections.
+        for (int i = 0; i + 1 < endpoints.Length; i += 2)
+        {
+            var start = endpoints[i];
+            var end = endpoints[i + 1];
+            commands[1] = SnapCoordinate(end.X + offset.X);
+            commands[2] = SnapCoordinate(end.Y + offset.Y);
+            _renderTarget.StrokePathSpan(SnapCoordinate(start.X + offset.X), SnapCoordinate(start.Y + offset.Y),
+                commands, nativeBrush, thickness, closed: false, lineJoin: join, miterLimit: miterLimit,
+                lineCap: cap, dashPattern: dashes, dashOffset: dashOffset);
+        }
+    }
+
+    private static int GetNativeLineDashCap(PenLineCap cap) => cap switch
+    {
+        PenLineCap.Round => 2,
+        PenLineCap.Square => 1,
+        _ => 0,
+    };
 
     /// <inheritdoc />
     public override void DrawPoints(Brush? brush, ReadOnlySpan<Point> centers, double radius)
@@ -1874,7 +1922,9 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
         if (_closed) return;
         if (brush is CssLayeredBackgroundBrush layers)
         {
-            DrawLayeredBackground(layers, new Rect(center.X-radiusX, center.Y-radiusY, radiusX*2, radiusY*2), value => DrawEllipse(value, null, center, radiusX, radiusY));
+            var bounds = new Rect(center.X - radiusX, center.Y - radiusY, radiusX * 2, radiusY * 2);
+            DrawLayeredBackground(layers, bounds, (center, radiusX, radiusY),
+                static (context, value, shape) => context.DrawEllipse(value, null, shape.center, shape.radiusX, shape.radiusY));
             if (pen is not null) DrawEllipse(null, pen, center, radiusX, radiusY);
             return;
         }
@@ -2339,7 +2389,8 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
         }
         if (brush is CssLayeredBackgroundBrush layers)
         {
-            DrawLayeredBackground(layers, geometry.Bounds, value => DrawGeometry(value, null, geometry, edgeMode));
+            DrawLayeredBackground(layers, geometry.Bounds, (geometry, edgeMode),
+                static (context, value, shape) => context.DrawGeometry(value, null, shape.geometry, shape.edgeMode));
             if (pen is not null) DrawGeometry(null, pen, geometry, edgeMode);
             return;
         }
@@ -2718,7 +2769,7 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
         }
     }
 
-    private List<float> BuildCompoundStrokeCommands(Pen pen, PathGeometry geometry)
+    private List<float> BuildCompoundStrokeCommands(Pen pen, PathGeometry geometry, double? tolerance = null)
     {
         _pathCommandBuffer ??= new List<float>(256);
         var commands = _pathCommandBuffer;
@@ -2731,7 +2782,10 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
             var ox = Offset.X; var oy = Offset.Y;
             commands.Add(2f); commands.Add((float)(figure.StartPoint.X + ox)); commands.Add((float)(figure.StartPoint.Y + oy));
             commands.Add(7f); commands.Add((int)pen.StartLineCap); commands.Add((int)pen.EndLineCap); commands.Add((int)pen.DashCap);
-            AppendFigureSegments(commands, figure, figure.StartPoint, ox, oy, strokeMetadata: true, nativeArcs: true);
+            if (tolerance is double absoluteTolerance)
+                AppendFlattenedStrokeSegments(commands, figure, absoluteTolerance, ox, oy);
+            else
+                AppendFigureSegments(commands, figure, figure.StartPoint, ox, oy, strokeMetadata: true, nativeArcs: true);
             if (figure.IsClosed) commands.Add(5f);
         }
         return commands;
@@ -2739,16 +2793,18 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
 
     private void DrawCompoundPathStroke(Pen pen, PathGeometry geometry, Rect bounds)
     {
+        Span<float> scratch = stackalloc float[InlineDashCapacity];
         if (!double.IsFinite(pen.Thickness) || pen.Thickness <= 0 ||
-            !TryCreateNativeDash(pen, out var dashes, out var phase)) return;
-        if (pen.DashStyle.Dashes.Count > 0 && geometry.Figures.Any(FigureHasCurves))
-            geometry = geometry.GetFlattenedPathGeometry(Math.Min(.0001, DevicePathTolerance() / 1600), ToleranceType.Absolute);
-        var commands = BuildCompoundStrokeCommands(pen, geometry);
+            !TryCreateNativeDash(pen, scratch, out var dashes, out var phase)) return;
+        double? tolerance = pen.DashStyle.Dashes.Count > 0 && geometry.Figures.Any(FigureHasCurves)
+            ? Math.Min(.0001, DevicePathTolerance() / 1600)
+            : null;
+        var commands = BuildCompoundStrokeCommands(pen, geometry, tolerance);
         if (commands.Count == 0) return;
         var brush = GetNativeStrokeBrush(pen, (float)(bounds.X + Offset.X), (float)(bounds.Y + Offset.Y),
             (float)bounds.Width, (float)bounds.Height);
         if (brush == null) return;
-        _renderTarget.StrokePath(0, 0, CopyPathCommands(commands), commands.Count, brush,
+        _renderTarget.StrokePathSpan(0, 0, CopyPathCommands(commands).AsSpan(0, commands.Count), brush,
             (float)pen.Thickness, false, (int)pen.LineJoin, (float)pen.MiterLimit,
             (int)pen.DashCap, dashes, phase, _pathEdgeMode);
     }
@@ -3023,11 +3079,18 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
     /// </summary>
     // Reusable command buffer for path rendering to reduce GC pressure.
     private List<float>? _pathCommandBuffer;
+    private List<Point>? _flattenedSegmentPoints;
     private float[]? _pathCommandArray;
 
     private float[] CopyPathCommands(List<float> commands)
     {
-        var required = commands.Count;
+        var destination = GetPathCommandArray(commands.Count);
+        commands.CopyTo(destination, 0);
+        return destination;
+    }
+
+    private float[] GetPathCommandArray(int required)
+    {
         if (_pathCommandArray is null || _pathCommandArray.Length < required)
         {
             var capacity = 128;
@@ -3039,50 +3102,151 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
             _pathCommandArray = new float[capacity];
         }
 
-        commands.CopyTo(_pathCommandArray, 0);
         return _pathCommandArray;
+    }
+
+    private void AppendFlattenedStrokeSegments(List<float> commands, PathFigure figure, double tolerance, double ox, double oy)
+    {
+        var points = _flattenedSegmentPoints ??= new List<Point>();
+        var current = figure.StartPoint;
+        foreach (var segment in figure.Segments)
+        {
+            points.Clear();
+            current = PathGeometry.FlattenSegment(segment, current, tolerance, points);
+            for (int i = 0; i < points.Count; i++)
+            {
+                bool smoothJoin = segment.IsSmoothJoin || (i > 0 && segment is not PolyLineSegment);
+                commands.Add(6f);
+                commands.Add((segment.IsStroked ? 1 : 0) | (smoothJoin ? 2 : 0));
+                commands.Add(0f);
+                commands.Add((float)(points[i].X + ox));
+                commands.Add((float)(points[i].Y + oy));
+            }
+        }
+    }
+
+    private ReadOnlySpan<Point> GetDashedCurvePoints(PathFigure figure, double tolerance)
+    {
+        var frozen = figure.IsFrozen;
+        FlattenedDashFigure? cached = null;
+        if (frozen && s_frozenDashFigures.TryGetValue(figure, out cached) && cached.Tolerance == tolerance)
+            return cached.Points;
+
+        var points = _flattenedSegmentPoints ??= new List<Point>();
+        points.Clear();
+        var current = figure.StartPoint;
+        foreach (var segment in figure.Segments)
+            current = PathGeometry.FlattenSegment(segment, current, tolerance, points);
+
+        // Keep one exact tolerance per frozen figure. Zoom and DPI changes
+        // can still request their own points from the reusable scratch list.
+        if (frozen && cached is null)
+            s_frozenDashFigures.GetOrAdd(figure,
+                static (_, state) => new(state.Tolerance, state.Points.ToArray()),
+                (Tolerance: tolerance, Points: points));
+
+        return CollectionsMarshal.AsSpan(points);
+    }
+
+    private float[] BuildDashedCurveCommands(
+        PathFigure figure, double tolerance, double ox, double oy, out int commandCount)
+    {
+        var points = GetDashedCurvePoints(figure, tolerance);
+        if (points.IsEmpty)
+        {
+            commandCount = 0;
+            return [];
+        }
+
+        bool closed = figure.IsClosed;
+        int lineLength = checked(points.Length * 3);
+        commandCount = checked(lineLength + (closed ? 1 : 0));
+        var commands = GetPathCommandArray(commandCount);
+        if (Vector128.IsHardwareAccelerated && points.Length >= 32)
+        {
+            WriteDashedCurveCommands(points, commands.AsSpan(0, lineLength), ox, oy);
+        }
+        else
+        {
+            int index = 0;
+            foreach (ref readonly var point in points)
+            {
+                commands[index++] = 0f; // LineTo
+                commands[index++] = (float)(point.X + ox);
+                commands[index++] = (float)(point.Y + oy);
+            }
+        }
+        if (closed) commands[lineLength] = 5f; // ClosePath
+
+        return commands;
+    }
+
+    private static void WriteDashedCurveCommands(
+        ReadOnlySpan<Point> points, Span<float> commands, double ox, double oy)
+    {
+        // Preserve double-precision translation before narrowing to the native float format.
+        var coordinates = MemoryMarshal.Cast<Point, Vector128<double>>(points);
+        var output = MemoryMarshal.Cast<float, DashedCurveLineCommand>(commands);
+        var offset = Vector128.Create(ox, oy);
+        for (int i = 0; i + 1 < coordinates.Length; i += 2)
+        {
+            var translated = Vector128.Narrow(coordinates[i] + offset, coordinates[i + 1] + offset);
+            output[i] = new(translated.GetElement(0), translated.GetElement(1));
+            output[i + 1] = new(translated.GetElement(2), translated.GetElement(3));
+        }
+        if ((points.Length & 1) != 0)
+        {
+            ref readonly var last = ref points[^1];
+            output[^1] = new((float)(last.X + ox), (float)(last.Y + oy));
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly struct DashedCurveLineCommand(float x, float y)
+    {
+        public readonly float Tag = 0; // LineTo
+        public readonly float X = x;
+        public readonly float Y = y;
     }
 
     private void DrawPathFigureNative(Brush? brush, Pen? pen, PathFigure figure, FillRule fillRule, Rect geoBounds)
     {
-        if (pen?.DashStyle.Dashes.Count > 0 && FigureHasCurves(figure))
-        {
-            var centerline = new PathGeometry(); centerline.Figures.Add(figure);
-            var flat = centerline.GetFlattenedPathGeometry(Math.Min(.0001, DevicePathTolerance() / 1600), ToleranceType.Absolute);
-            if (flat.Figures.Count == 0) return;
-            figure = flat.Figures[0];
-        }
         if (_svgDiagActive)
             _svgDrawPathNativeCount++;
 
         // Build command buffer: tag 0 = LineTo [0,x,y], tag 1 = BezierTo [1,cp1x,cp1y,cp2x,cp2y,ex,ey]
         long pathBuildStart = _svgDiagActive ? Stopwatch.GetTimestamp() : 0;
 
-        _pathCommandBuffer ??= new List<float>(128);
-        _pathCommandBuffer.Clear();
-        var cmds = _pathCommandBuffer;
         var ox = Offset.X;
         var oy = Offset.Y;
 
-        AppendFigureSegments(cmds, figure, figure.StartPoint, ox, oy);
+        float[] cmdArray;
+        int commandCount;
+        if (pen?.DashStyle.Dashes.Count > 0 && FigureHasCurves(figure))
+        {
+            cmdArray = BuildDashedCurveCommands(
+                figure, Math.Min(.0001, DevicePathTolerance() / 1600), ox, oy, out commandCount);
+            if (commandCount == 0) return;
+        }
+        else
+        {
+            _pathCommandBuffer ??= new List<float>(128);
+            var cmds = _pathCommandBuffer;
+            cmds.Clear();
+            AppendFigureSegments(cmds, figure, figure.StartPoint, ox, oy);
+            if (cmds.Count == 0) return;
 
-        if (cmds.Count == 0) return;
-
-        // A closed figure's final edge (last point back to StartPoint) exists
-        // only as the ClosePath tag — AppendFigureSegments emits segments, not
-        // the wrap. Without it the native flattener produced an open contour
-        // and the stroker drew every side of the outline except the closing
-        // one (the "warehouse icon has no right wall" bug). The multi-figure
-        // fill path already emits this tag; the single-figure path did not.
-        if (figure.IsClosed) cmds.Add(5f); // ClosePath tag
+            // AppendFigureSegments emits only explicit segments. ClosePath
+            // supplies the final edge back to the start of the figure.
+            if (figure.IsClosed) cmds.Add(5f);
+            commandCount = cmds.Count;
+            cmdArray = CopyPathCommands(cmds);
+        }
 
         float startX = (float)(figure.StartPoint.X + ox);
         float startY = (float)(figure.StartPoint.Y + oy);
         float bx = (float)(geoBounds.X + ox), by = (float)(geoBounds.Y + oy);
         float bw = (float)geoBounds.Width, bh = (float)geoBounds.Height;
-        var cmdArray = CopyPathCommands(cmds);
-        var commandCount = cmds.Count;
-
         if (_svgDiagActive)
             _svgPathBuildTicks += Stopwatch.GetTimestamp() - pathBuildStart;
 
@@ -3112,8 +3276,9 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
 
             if (strokeBrush != null)
             {
-                if (!TryCreateNativeDash(pen, out var dashArray, out var dashOff)) return;
-                var cap = dashArray is null ? pen.StartLineCap : pen.DashCap;
+                Span<float> scratch = stackalloc float[InlineDashCapacity];
+                if (!TryCreateNativeDash(pen, scratch, out var dashPattern, out var dashOff)) return;
+                var cap = dashPattern.IsEmpty ? pen.StartLineCap : pen.DashCap;
                 int nativeLineCap = cap switch
                 {
                     PenLineCap.Round => 2,
@@ -3121,7 +3286,9 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
                     _ => 0,
                 };
                 long nativeStart = _svgDiagActive ? Stopwatch.GetTimestamp() : 0;
-                _renderTarget.StrokePath(startX, startY, cmdArray, commandCount, strokeBrush, (float)pen.Thickness, figure.IsClosed, (int)pen.LineJoin, (float)pen.MiterLimit, nativeLineCap, dashArray, dashOff);
+                _renderTarget.StrokePathSpan(startX, startY, cmdArray.AsSpan(0, commandCount), strokeBrush,
+                    (float)pen.Thickness, figure.IsClosed, (int)pen.LineJoin, (float)pen.MiterLimit, nativeLineCap,
+                    dashPattern, dashOff);
                 if (_svgDiagActive)
                     _svgNativeCallTicks += Stopwatch.GetTimestamp() - nativeStart;
             }
@@ -3862,6 +4029,10 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
         _renderTarget.DrawBitmap(bitmap, x, y, width, height, 1.0f, scalingMode);
     }
 
+    internal bool CanSkipBackdropUnderOpaqueFill =>
+        !_closed && _opacityDepth == 0 && _nativeTransformDepth == 0 &&
+        !_inLayerCapture && _offscreenCaptureBounds.Count == 0;
+
     /// <inheritdoc />
     public override void DrawBackdropEffect(
         Rect rectangle,
@@ -4170,9 +4341,7 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
 
         if (clipGeometry.Bounds.IsEmpty)
         {
-            PushClipBounds(new Rect(0, 0, 0, 0));
-            _renderTarget.PushClip(0, 0, 0, 0);
-            _stateStack.Push(new DrawingState(DrawingStateType.Clip, Point.Zero));
+            PushBoundsClip(Rect.Empty, null);
             return;
         }
 
@@ -4202,6 +4371,24 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
             }
             ? rectangleGeometry.BoundsClipRect
             : clipGeometry.Bounds;
+        PushBoundsClip(bounds, rectangleGeometry);
+    }
+
+    internal override void PushRectangleClip(Rect bounds)
+    {
+        if (!_closed) PushBoundsClip(bounds, null);
+    }
+
+    private void PushBoundsClip(Rect bounds, RectangleGeometry? rectangleGeometry)
+    {
+        if (bounds.IsEmpty)
+        {
+            PushClipBounds(new Rect(0, 0, 0, 0));
+            _renderTarget.PushClip(0, 0, 0, 0);
+            _stateStack.Push(new DrawingState(DrawingStateType.Clip, Point.Zero));
+            return;
+        }
+
         var offsetBounds = new Rect(
             bounds.X + Offset.X,
             bounds.Y + Offset.Y,
@@ -5699,29 +5886,7 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
 
         if (brush is SolidColorBrush solidBrush)
         {
-            var color = solidBrush.Color;
-            double opacity = Math.Clamp(solidBrush.Opacity, 0.0, 1.0);
-            float alpha = EffectiveBrushAlpha(color.A, opacity);
-            // 缓存实际传给原生的值，临时画刷和属性往返变化均可复用资源。
-            var cacheKey = new BrushCacheKey(color, alpha);
-            if (_brushCache.TryGetValue(cacheKey, out var cached))
-            {
-                cached.LastAccessSequence = ++_brushCacheSequence;
-                return cached;
-            }
-
-            // Pass sRGB values to native: D2D expects sRGB, and the direct D3D12
-            // path converts to linear internally (SRGB RTV handles gamma).
-            var nb = _context.CreateSolidBrush(
-                color.R / 255f,
-                color.G / 255f,
-                color.B / 255f,
-                alpha);
-            nb.CachedColor = color;
-            nb.CachedOpacity = opacity;
-            nb.LastAccessSequence = ++_brushCacheSequence;
-            _brushCache[cacheKey] = nb;
-            return nb;
+            return GetSolidNativeBrush(solidBrush.Color, Math.Clamp(solidBrush.Opacity, 0.0, 1.0));
         }
 
         if (brush is LinearGradientBrush linear)
@@ -5765,6 +5930,34 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
         }
 
         return null;
+    }
+
+    internal void FillOpaqueBackground(Rect rect, Color color)
+    {
+        // The window has already applied its damage clip in surface coordinates.
+        _renderTarget.FillRectangle((float)rect.X, (float)rect.Y, (float)rect.Width, (float)rect.Height,
+            GetSolidNativeBrush(color, 1.0));
+    }
+
+    private NativeBrush GetSolidNativeBrush(Color color, double opacity)
+    {
+        float alpha = EffectiveBrushAlpha(color.A, opacity);
+        // Cache the values sent to native so equivalent managed brushes share resources.
+        var cacheKey = new BrushCacheKey(color, alpha);
+        if (_brushCache.TryGetValue(cacheKey, out var cached))
+        {
+            cached.LastAccessSequence = ++_brushCacheSequence;
+            return cached;
+        }
+
+        // Pass sRGB values to native: D2D expects sRGB, and the direct D3D12
+        // path converts to linear internally (SRGB RTV handles gamma).
+        var brush = _context.CreateSolidBrush(color.R / 255f, color.G / 255f, color.B / 255f, alpha);
+        brush.CachedColor = color;
+        brush.CachedOpacity = opacity;
+        brush.LastAccessSequence = ++_brushCacheSequence;
+        _brushCache[cacheKey] = brush;
+        return brush;
     }
 
     /// <summary>

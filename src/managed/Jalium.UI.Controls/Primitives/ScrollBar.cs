@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Jalium.UI.Data;
 using Jalium.UI.Input;
 using Jalium.UI.Input.Internal.Gestures;
@@ -318,7 +319,7 @@ public class ScrollBar : RangeBase
     private bool _isOverlayThumbTouchDragUnlocked;
     private bool _isOverlayLongPressExpanded;
     private DispatcherTimer? _autoHideVisualTimer;
-    private long _autoHideVisualAnimStartTick;
+    private long _autoHideVisualAnimStartTimestamp;
     private double _autoHideVisualAnimFrom;
     private double _autoHideVisualAnimTo;
     private double _autoHideCollapseProgress;
@@ -1266,23 +1267,23 @@ public class ScrollBar : RangeBase
         }
     }
 
-    // ViewportSize changes every frame as content extent fluctuates (e.g. a
-    // live-updating panel). Unlike Orientation, it does NOT affect the
-    // ScrollBar's own desired size — MeasureOverride derives that purely from
-    // Orientation + Width/Height. The value is forwarded to the Track via
-    // UpdateTrackBindings, and Track.OnLayoutPropertyChanged invalidates the
-    // Track's arrange to reposition the thumb — which is absorbed within the
-    // SAME arrange pass when the ScrollBar arranges its template. Calling
-    // InvalidateMeasure here (as the shared layout callback did) re-queued the
-    // ScrollBar for measure during the arrange pass, forcing LayoutManager to
-    // run a second iteration every frame ("tree re-invalidate", Iterations=2).
-    // Routing only the binding update keeps layout settling in one pass.
     private static void OnViewportSizeChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         if (d is ScrollBar scrollBar)
         {
-            scrollBar.UpdateTrackBindings();
+            scrollBar.UpdateTrackMetric(Track.ViewportSizeProperty, scrollBar.ViewportSize);
         }
+    }
+
+    private void UpdateTrackMetric(DependencyProperty property, double value)
+    {
+        // Range updates can arrive repeatedly while a list realizes new rows.
+        // The built-in host owns the bar's slot and chrome. Only the track needs
+        // this metric to adjust the size and position of its parts.
+        if (IsHostOwnedLayout && GetType() == typeof(ScrollBar))
+            _track?.SetCurrentValue(property, value);
+        else
+            UpdateTrackBindings();
     }
 
     private static void OnPartStylePropertyChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
@@ -1330,11 +1331,8 @@ public class ScrollBar : RangeBase
         if (_autoHideVisualTimer != null)
             return;
 
-        _autoHideVisualTimer = new DispatcherTimer
-        {
-            Interval = CompositionTarget.FrameInterval
-        };
-        _autoHideVisualTimer.Tick += OnAutoHideVisualTimerTick;
+        _autoHideVisualTimer = new DispatcherTimer(
+            TimeSpan.Zero, DispatcherPriority.Render, OnAutoHideVisualTimerTick, Dispatcher);
     }
 
     internal void StartAutoHideVisualTransition(double targetProgress)
@@ -1353,18 +1351,10 @@ public class ScrollBar : RangeBase
         StartAutoHideTransition(targetCollapse, targetProgress);
     }
 
-    private void StartAutoHideTransition(double targetCollapseProgress, double targetVisibilityProgress)
+    internal void StartAutoHideTransition(double targetCollapseProgress, double targetVisibilityProgress)
     {
         targetCollapseProgress = Math.Clamp(targetCollapseProgress, 0.0, 1.0);
         targetVisibilityProgress = Math.Clamp(targetVisibilityProgress, 0.0, 1.0);
-
-        if (UseMacOSScrollBarBehavior && Controls.Platform.MacOSScrollBarSettings.PrefersReducedMotion)
-        {
-            StopAutoHideVisualTimer();
-            ApplyAutoHideVisualState(targetCollapseProgress);
-            ApplyAutoHideVisibilityState(targetVisibilityProgress);
-            return;
-        }
 
         if (Math.Abs(_autoHideCollapseProgress - targetCollapseProgress) <= 0.001 &&
             Math.Abs(_autoHideVisibilityProgress - targetVisibilityProgress) <= 0.001)
@@ -1375,7 +1365,16 @@ public class ScrollBar : RangeBase
             // harmless no-op because ApplyAutoHideVisualState invalidates the
             // ScrollBar unconditionally. Nested ScrollViewer MouseEnter routes
             // otherwise multiply one pointer sample into redundant dirty work.
+            if (_autoHideVisualTimer is { IsEnabled: true })
+                StopAutoHideVisualTimer();
+            return;
+        }
+
+        if (UseMacOSScrollBarBehavior && Controls.Platform.MacOSScrollBarSettings.PrefersReducedMotion)
+        {
             StopAutoHideVisualTimer();
+            ApplyAutoHideVisualState(targetCollapseProgress);
+            ApplyAutoHideVisibilityState(targetVisibilityProgress);
             return;
         }
 
@@ -1393,7 +1392,7 @@ public class ScrollBar : RangeBase
         _autoHideVisualAnimTo = targetCollapseProgress;
         _autoHideVisibilityAnimFrom = _autoHideVisibilityProgress;
         _autoHideVisibilityAnimTo = targetVisibilityProgress;
-        _autoHideVisualAnimStartTick = Environment.TickCount64;
+        _autoHideVisualAnimStartTimestamp = Stopwatch.GetTimestamp();
 
         EnsureAutoHideVisualTimer();
         _autoHideVisualTimer!.Start();
@@ -1408,7 +1407,7 @@ public class ScrollBar : RangeBase
 
     private void OnAutoHideVisualTimerTick(object? sender, EventArgs e)
     {
-        var elapsedMs = Environment.TickCount64 - _autoHideVisualAnimStartTick;
+        var elapsedMs = Stopwatch.GetElapsedTime(_autoHideVisualAnimStartTimestamp).TotalMilliseconds;
         var raw = Math.Clamp(elapsedMs / AutoHideVisualTransitionDurationMs, 0.0, 1.0);
         var eased = SmoothStep(raw);
 
@@ -1799,21 +1798,23 @@ public class ScrollBar : RangeBase
     protected override void OnValueChanged(double oldValue, double newValue)
     {
         base.OnValueChanged(oldValue, newValue);
-        UpdateTrackBindings();
+        // An offset change moves the track parts. Range, orientation and
+        // presentation changes synchronize the rest of the template separately.
+        _track?.SetCurrentValue(Track.ValueProperty, Value);
     }
 
     /// <inheritdoc />
     protected override void OnMinimumChanged(double oldMinimum, double newMinimum)
     {
         base.OnMinimumChanged(oldMinimum, newMinimum);
-        UpdateTrackBindings();
+        UpdateTrackMetric(Track.MinimumProperty, Minimum);
     }
 
     /// <inheritdoc />
     protected override void OnMaximumChanged(double oldMaximum, double newMaximum)
     {
         base.OnMaximumChanged(oldMaximum, newMaximum);
-        UpdateTrackBindings();
+        UpdateTrackMetric(Track.MaximumProperty, Maximum);
     }
 
     #endregion

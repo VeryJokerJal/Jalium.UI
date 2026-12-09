@@ -2,6 +2,7 @@ using System.Collections;
 using System.Reflection;
 using Jalium.UI.Interop;
 using Jalium.UI.Media;
+using Jalium.UI.Styling;
 
 namespace Jalium.UI.Tests;
 
@@ -16,6 +17,49 @@ public sealed class TextMeasurementRenderContextTests : IDisposable
     public TextMeasurementRenderContextTests()
     {
         ResetState();
+    }
+
+    [Fact]
+    public void FormattedText_ReusesTheFontFeatureIdentityWhenNoWidthEncodingIsNeeded()
+    {
+        string source = FontFeatureRenderingSource.Wrap("Segoe UI",
+            [new FontFeature(FontFeature.TagOf("kern"), 0)], CssCapsVariant.SmallCaps,
+            new FontFeatureRenderingSource.CapsContext(Language: "tr"));
+
+        Assert.Same(source, FontWidthRenderingSource.ForFormattedText(source, stretch: 3));
+    }
+
+    [Fact]
+    public void FontFeatureSource_PreservesTagsAndUnsignedValues()
+    {
+        FontFeature[] expected =
+        [
+            new(FontFeature.TagOf("kern"), 0),
+            new(FontFeature.TagOf("liga"), 10),
+            new(FontFeature.TagOf("ss01"), uint.MaxValue),
+        ];
+
+        string source = FontFeatureRenderingSource.Wrap(CssFontFaces.BlockPrefix + "Segoe UI", expected);
+
+        Assert.Equal(CssFontFaces.BlockPrefix + "\u0004font-features:6B65726E=0,6C696761=10,73733031=4294967295:Segoe UI", source);
+        Assert.True(FontFeatureRenderingSource.TryUnwrap(source, out var features, out var family));
+        Assert.Equal("Segoe UI", family);
+        Assert.Equal(expected, features);
+    }
+
+    [Fact]
+    public void FontLigatures_KeepFeatureOrderAndExplicitDisablePrecedence()
+    {
+        var owner = new DependencyObject();
+        Assert.Empty(CssFontLigatures.Features(owner));
+        owner.SetValue(CssFontLigatures.KerningProperty, CssFontKerning.Normal);
+        owner.SetValue(CssFontLigatures.VariantProperty,
+            CssLigatureVariant.Common | CssLigatureVariant.NoCommon | CssLigatureVariant.Discretionary);
+
+        Assert.Equal<FontFeature>(
+            [new(FontFeature.TagOf("kern"), 1), new(FontFeature.TagOf("liga"), 0),
+             new(FontFeature.TagOf("clig"), 0), new(FontFeature.TagOf("dlig"), 1)],
+            CssFontLigatures.Features(owner));
     }
 
     [Fact]
@@ -259,7 +303,7 @@ public sealed class TextMeasurementRenderContextTests : IDisposable
         Assert.NotNull(method);
         return (NativeTextFormat?)method!.Invoke(
             null,
-            [context, fontFamily, fontSize, fontWeight, fontStyle]);
+            [context, fontFamily, fontSize, fontWeight, fontStyle, false]);
     }
 
     private static T GetCacheKeyProperty<T>(object key, string propertyName)

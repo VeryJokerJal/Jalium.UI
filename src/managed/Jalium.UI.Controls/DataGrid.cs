@@ -1215,9 +1215,12 @@ public class DataGrid : MultiSelector, IColumnHeaderHost
             UpdateRealizedRows();
         }
 
-        // Counter-translate the frozen columns so they stay pinned to the left
-        // edge as the rest of the grid scrolls horizontally.
-        UpdateFrozenColumnOffsets();
+        // A newly realized row already receives the current horizontal offset.
+        // Only horizontal movement changes the pinning of existing cells.
+        if (e.HorizontalChange != 0)
+        {
+            UpdateFrozenColumnOffsets();
+        }
     }
 
     /// <summary>
@@ -1239,8 +1242,11 @@ public class DataGrid : MultiSelector, IColumnHeaderHost
     {
         if (_dataScrollViewer == null) return;
 
-        // Sync horizontal offset
-        _columnHeadersScrollViewer?.ScrollToHorizontalOffset(_dataScrollViewer.HorizontalOffset);
+        var offset = _dataScrollViewer.HorizontalOffset;
+        if (_columnHeadersScrollViewer is { } headers && headers.HorizontalOffset != offset)
+        {
+            headers.ScrollToHorizontalOffset(offset);
+        }
 
         // Adjust column headers border right margin to match vertical scrollbar space
         if (_columnHeadersBorder != null)
@@ -1248,7 +1254,11 @@ public class DataGrid : MultiSelector, IColumnHeaderHost
             var needsVerticalScrollBar = VerticalScrollBarVisibility == ScrollBarVisibility.Visible ||
                 (VerticalScrollBarVisibility == ScrollBarVisibility.Auto && _dataScrollViewer.ScrollableHeight > 0);
             var rightMargin = needsVerticalScrollBar ? ScrollBarReservedWidth : 0.0;
-            _columnHeadersBorder.Margin = new Thickness(0, 0, rightMargin, 0);
+            var margin = new Thickness(0, 0, rightMargin, 0);
+            if (_columnHeadersBorder.Margin != margin)
+            {
+                _columnHeadersBorder.Margin = margin;
+            }
         }
     }
 
@@ -1828,7 +1838,6 @@ public class DataGrid : MultiSelector, IColumnHeaderHost
         var columnRangeUnchanged = columnStart == _realizedColumnStartIndex && columnEnd == _realizedColumnEndIndex;
         if (!forceRefresh && rowRangeUnchanged && columnRangeUnchanged)
         {
-            UpdateRowSelectionVisuals();
             return;
         }
 
@@ -1855,7 +1864,7 @@ public class DataGrid : MultiSelector, IColumnHeaderHost
             }
         }
 
-        RebuildRowsHost(startIndex, endIndex, rowHeight);
+        RebuildRowsHost(startIndex, endIndex, rowHeight, rebuildPlaceholder: forceRefresh || !columnRangeUnchanged);
         _realizedStartIndex = startIndex;
         _realizedEndIndex = endIndex;
         _realizedColumnStartIndex = columnStart;
@@ -1863,7 +1872,7 @@ public class DataGrid : MultiSelector, IColumnHeaderHost
         UpdateRowSelectionVisuals();
     }
 
-    private void RebuildRowsHost(int startIndex, int endIndex, double rowHeight)
+    private void RebuildRowsHost(int startIndex, int endIndex, double rowHeight, bool rebuildPlaceholder)
     {
         if (_rowsHost == null)
         {
@@ -1905,7 +1914,10 @@ public class DataGrid : MultiSelector, IColumnHeaderHost
             // independent of which rows the virtualizer currently realizes.
             if (ShowNewItemPlaceholder)
             {
-                _placeholderRow = BuildPlaceholderRow(rowHeight);
+                if (rebuildPlaceholder || _placeholderRow is null)
+                {
+                    _placeholderRow = BuildPlaceholderRow(rowHeight);
+                }
                 desiredChildren.Add(_placeholderRow);
             }
             else
@@ -2646,17 +2658,28 @@ public class DataGrid : MultiSelector, IColumnHeaderHost
     {
         foreach (var row in _realizedRows.Values)
         {
-            row.IsSelected = row.DataItem != null && IsItemSelected(row.DataItem);
-            if (row.RowHeader != null)
+            SetSelectionValue(row, DataGridRow.IsSelectedProperty, row.DataItem != null && IsItemSelected(row.DataItem));
+            if (row.RowHeader is { } header)
             {
-                row.RowHeader.IsRowSelected = row.IsSelected;
+                SetSelectionValue(header, DataGridRowHeader.IsRowSelectedProperty, row.IsSelected);
             }
 
             foreach (var pair in row.CellsByColumn)
             {
-                pair.Value.IsSelected = row.DataItem != null &&
-                    _selectedCells.Contains(new DataGridCellInfo(row.DataItem, Columns[pair.Key]));
+                var selected = row.DataItem is { } item && _selectedCells.Count != 0 &&
+                    _selectedCells.Contains(new DataGridCellInfo(item, Columns[pair.Key]));
+                SetSelectionValue(pair.Value, DataGridCell.IsSelectedProperty, selected);
             }
+        }
+    }
+
+    private static void SetSelectionValue(DependencyObject visual, DependencyProperty property, bool selected)
+    {
+        // Publish the local value for new containers. Existing rows keep it
+        // across viewport changes, so there is no value mutation to dispatch.
+        if (visual.ReadLocalValue(property) is not bool previous || previous != selected)
+        {
+            visual.SetValue(property, selected);
         }
     }
 
@@ -4038,6 +4061,10 @@ public class DataGrid : MultiSelector, IColumnHeaderHost
             {
                 cell.Width = effectiveWidth;
             }
+        }
+        if (_placeholderRow?.CellsByColumn.TryGetValue(colIndex, out var placeholderCell) == true)
+        {
+            placeholderCell.Width = effectiveWidth;
         }
 
         UpdateLayoutMetrics();

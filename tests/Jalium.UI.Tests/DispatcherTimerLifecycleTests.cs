@@ -11,6 +11,38 @@ public sealed class DispatcherTimerLifecycleTests
     private static readonly TimeSpan LongInterval = TimeSpan.FromMilliseconds(int.MaxValue);
 
     [Fact]
+    public void FrameRateIdleTimerLetsInputRunBeforeItsTick()
+    {
+        RunOnFreshDispatcherThread(dispatcher =>
+        {
+            var timer = new DispatcherTimer(DispatcherPriority.ContextIdle, dispatcher)
+            {
+                Interval = TimeSpan.FromMilliseconds(8),
+            };
+            var order = new List<string>();
+            timer.Tick += (_, _) =>
+            {
+                order.Add("tick");
+                timer.Stop();
+            };
+
+            try
+            {
+                timer.Start();
+                InvokeTimerCallbackFromWorker(timer, CaptureActiveGeneration(timer));
+                dispatcher.BeginInvoke(DispatcherPriority.Input, () => order.Add("input"));
+                dispatcher.ProcessQueue();
+
+                Assert.Equal(new[] { "input", "tick" }, order);
+            }
+            finally
+            {
+                timer.Stop();
+            }
+        });
+    }
+
+    [Fact]
     public void QueuedTickFromStoppedGenerationDoesNotRunAfterRestart()
     {
         RunOnFreshDispatcherThread(dispatcher =>

@@ -194,10 +194,4 @@ internal sealed partial class CssTableLayout
             CssContentsLayout.BoxParent(element) is FrameworkElement { CssDisplayMode: CssDisplayMode.Flex or CssDisplayMode.Grid } or FlexPanel { CssDisplayMode: CssDisplayMode.Native }) return CssDisplayMode.Block;
         return mode;
     }
-    internal static bool ColumnSuppressed(DependencyObject source)
-    {
-        for (var visual = source as Visual; visual is not null; visual = visual.VisualParent)
-            if (visual is FrameworkElement element && Role(element) is CssDisplayMode.TableColumn or CssDisplayMode.TableColumnGroup) return true;
-        return false;
-    }
 }

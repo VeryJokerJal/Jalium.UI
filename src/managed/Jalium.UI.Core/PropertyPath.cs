@@ -128,7 +128,11 @@ public sealed class PropertyPath
     }
 
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("Binding path segments use PropertyAccessorRegistry and public indexer reflection when no typed accessor exists.")]
-    internal bool TryReadBindingSegment(object current, string segment, out object? value)
+    internal bool TryReadBindingSegment(object current, string segment, out object? value) =>
+        TryReadBindingSegment(current, segment, out value, null);
+
+    [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("Binding path segments use PropertyAccessorRegistry and public indexer reflection when no typed accessor exists.")]
+    internal bool TryReadBindingSegment(object current, string segment, out object? value, PropertyInfo? resolvedProperty)
     {
         if (current is DependencyObject source && TryGetAttachedDependencyProperty(segment) is { } property)
         {
@@ -147,12 +151,23 @@ public sealed class PropertyPath
             value = null;
             return false;
         }
-        if (segment.IndexOfAny(['[', ']', '(', ')']) >= 0)
+        if (segment.AsSpan().IndexOfAny("[]()") >= 0)
         {
             value = null;
             return false;
         }
-        return PropertyAccessorRegistry.TryReadProperty(current, segment, out value);
+        if (PropertyAccessorRegistry.TryReadProperty(current, segment, out value, resolvedProperty))
+            return true;
+
+        // A dependency property can remain registered after its CLR wrapper is trimmed.
+        if (current is DependencyObject dependencySource &&
+            DependencyProperty.FromName(dependencySource.GetType(), segment) is { } registeredProperty)
+        {
+            value = dependencySource.GetValue(registeredProperty);
+            return true;
+        }
+
+        return false;
     }
 
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("Owner-qualified property paths use the existing registered type resolver, with FindType reflection fallback.")]

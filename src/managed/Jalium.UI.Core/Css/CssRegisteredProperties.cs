@@ -24,6 +24,11 @@ internal static class CssRegisteredProperties
         var document = s_documents.GetValue(root, static _ => new());
         var viewport = CssEngine.ViewportSize(root);
         if (!document.Dirty && document.Version == CssEngine.CascadeVersion && document.Viewport == viewport) return document.Properties;
+        return Rebuild(root, document, viewport);
+    }
+
+    private static IReadOnlyDictionary<string, CssPropertyRegistration> Rebuild(CssNode root, Document document, Size viewport)
+    {
         var properties = new Dictionary<string, CssPropertyRegistration>(StringComparer.Ordinal);
         var layerOrder=new CssLayerOrder();
         var propertyLayers=new Dictionary<string,int[]>(StringComparer.Ordinal);

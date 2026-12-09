@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Jalium.UI.Styling;
 
@@ -30,6 +31,27 @@ internal static class FontFeatureRenderingSource
     private const string ContinuationPrefix = "\u0004font-features-caps-continuation:";
     private const string PositionPrefix = "\u0004font-features-position:";
     private const string TextVariantsPrefix = "\u0004font-features-text-variants:";
+
+    // Most controls use the same family across many labels, with optical sizing
+    // as the only annotation. Keep both directions tied to the strings' lifetimes.
+    private static readonly ConditionalWeakTable<string, OpticalSizingSources> s_opticalSizingSources = new();
+
+    private sealed class OpticalSizingSources
+    {
+        internal readonly string Family;
+        internal readonly string Auto;
+        internal readonly string None;
+
+        internal OpticalSizingSources(string family)
+        {
+            Family = family;
+            Auto = string.Concat(OpticalPrefix, "1:", family);
+            None = string.Concat(OpticalPrefix, "2:", family);
+            s_opticalSizingSources.Add(Auto, this);
+            s_opticalSizingSources.Add(None, this);
+        }
+    }
+
     internal static string ForOwner(string source, DependencyObject owner)
         => Wrap(source, CssFontFeatureSettings.ForRendering(owner), (CssCapsVariant)owner.GetValue(CssFontCaps.VariantProperty)!,
             new((owner.GetValue(FrameworkElement.LanguageProperty) as Jalium.UI.Markup.XmlLanguage)?.IetfLanguageTag,
@@ -100,6 +122,14 @@ internal static class FontFeatureRenderingSource
         if (options.OpticalSizing != 0)
         {
             if (options.OpticalSizing > 2) throw new ArgumentOutOfRangeException(nameof(context));
+            if (!blocked && source.Length != 0 && !char.IsControl(source[0]) &&
+                features.Length == 0 && variant == CssCapsVariant.Normal &&
+                options.Variations is not { Length: > 0 } && options.Position == 0 && options.Emoji == 0 && options.EmojiAfter == 0)
+            {
+                var sources = s_opticalSizingSources.GetValue(source, static family => new OpticalSizingSources(family));
+                return options.OpticalSizing == 1 ? sources.Auto : sources.None;
+            }
+
             return (blocked ? CssFontFaces.BlockPrefix : "") + OpticalPrefix + options.OpticalSizing.ToString(CultureInfo.InvariantCulture) + ":" +
                 WrapCore(source, features, variant, options with { OpticalSizing = 0 });
         }
@@ -117,26 +147,71 @@ internal static class FontFeatureRenderingSource
         bool contextual = boundary || options.DisableSynthesis || language != "en-us";
         if (features.Length == 0 && variant == CssCapsVariant.Normal && options.Position == 0 && options.Emoji == 0 && options.EmojiAfter == 0)
             return (blocked ? CssFontFaces.BlockPrefix : "") + source;
+
+        string blockPrefix = blocked ? CssFontFaces.BlockPrefix : "";
+        string header;
         if (options.Emoji != 0 || options.EmojiAfter != 0)
-            return (blocked ? CssFontFaces.BlockPrefix : "") + TextVariantsPrefix + ((int)variant).ToString(CultureInfo.InvariantCulture) + ":" +
+        {
+            header = blockPrefix + TextVariantsPrefix + ((int)variant).ToString(CultureInfo.InvariantCulture) + ":" +
                 (options.DisableSynthesis ? "0:" : "1:") + language + ":" + options.BoundaryFlags.ToString(CultureInfo.InvariantCulture) + ":" +
                 options.Continuation.ToString(CultureInfo.InvariantCulture) + ":" + options.Position.ToString(CultureInfo.InvariantCulture) + ":" +
                 (options.DisablePositionSynthesis ? "0:" : "1:") + options.PositionRun.ToString(CultureInfo.InvariantCulture) + ":" +
-                options.Emoji.ToString(CultureInfo.InvariantCulture) + ":" + options.EmojiAfter.ToString(CultureInfo.InvariantCulture) + ":" +
-                string.Join(',', features.Select(f => f.Tag.ToString("X8", CultureInfo.InvariantCulture) + "=" + f.Value.ToString(CultureInfo.InvariantCulture))) + ":" + source;
-        if (options.Position != 0)
-            return (blocked ? CssFontFaces.BlockPrefix : "") + PositionPrefix + ((int)variant).ToString(CultureInfo.InvariantCulture) + ":" +
+                options.Emoji.ToString(CultureInfo.InvariantCulture) + ":" + options.EmojiAfter.ToString(CultureInfo.InvariantCulture) + ":";
+        }
+        else if (options.Position != 0)
+        {
+            header = blockPrefix + PositionPrefix + ((int)variant).ToString(CultureInfo.InvariantCulture) + ":" +
                 (options.DisableSynthesis ? "0:" : "1:") + language + ":" + options.BoundaryFlags.ToString(CultureInfo.InvariantCulture) + ":" +
                 options.Continuation.ToString(CultureInfo.InvariantCulture) + ":" + options.Position.ToString(CultureInfo.InvariantCulture) + ":" +
-                (options.DisablePositionSynthesis ? "0:" : "1:") + options.PositionRun.ToString(CultureInfo.InvariantCulture) + ":" +
-                string.Join(',', features.Select(f => f.Tag.ToString("X8", CultureInfo.InvariantCulture) + "=" + f.Value.ToString(CultureInfo.InvariantCulture))) + ":" + source;
-        return (blocked ? CssFontFaces.BlockPrefix : "") +
-            (variant == CssCapsVariant.Normal ? Prefix :
+                (options.DisablePositionSynthesis ? "0:" : "1:") + options.PositionRun.ToString(CultureInfo.InvariantCulture) + ":";
+        }
+        else
+        {
+            header = blockPrefix + (variant == CssCapsVariant.Normal ? Prefix :
                 (continuation ? ContinuationPrefix : boundary ? BoundaryPrefix : contextual ? ContextPrefix : CapsPrefix) + ((int)variant).ToString(CultureInfo.InvariantCulture) + ":" +
                 (contextual ? (options.DisableSynthesis ? "0:" : "1:") + language + ":" : "") +
                 (boundary ? options.BoundaryFlags.ToString(CultureInfo.InvariantCulture) + ":" : "") +
-                (continuation ? options.Continuation.ToString(CultureInfo.InvariantCulture) + ":" : "")) +
-            string.Join(',', features.Select(f => f.Tag.ToString("X8", CultureInfo.InvariantCulture) + "=" + f.Value.ToString(CultureInfo.InvariantCulture))) + ":" + source;
+                (continuation ? options.Continuation.ToString(CultureInfo.InvariantCulture) + ":" : ""));
+        }
+        return EncodeFeatureSource(header, features, source);
+    }
+
+    private static string EncodeFeatureSource(string header, FontFeature[] features, string source)
+    {
+        if (features.Length == 0)
+            return string.Concat(header, ":", source);
+
+        // Eight hex digits, '=' and a separator for each feature, plus its decimal value.
+        int length = checked(header.Length + source.Length + features.Length * 10);
+        foreach (var feature in features)
+        {
+            uint value = feature.Value;
+            do
+            {
+                length = checked(length + 1);
+                value /= 10;
+            } while (value != 0);
+        }
+
+        return string.Create(length, (header, features, source), static (target, state) =>
+        {
+            state.header.AsSpan().CopyTo(target);
+            int offset = state.header.Length;
+            for (int i = 0; i < state.features.Length; i++)
+            {
+                if (i != 0)
+                    target[offset++] = ',';
+
+                var feature = state.features[i];
+                feature.Tag.TryFormat(target[offset..], out int tagLength, "X8", CultureInfo.InvariantCulture);
+                offset += tagLength;
+                target[offset++] = '=';
+                feature.Value.TryFormat(target[offset..], out int valueLength, provider: CultureInfo.InvariantCulture);
+                offset += valueLength;
+            }
+            target[offset++] = ':';
+            state.source.AsSpan().CopyTo(target[offset..]);
+        });
     }
 
     internal static bool TryUnwrap(string source, out FontFeature[] features, out string family)
@@ -149,6 +224,8 @@ internal static class FontFeatureRenderingSource
     {
         features = []; family = source; caps = CssCapsVariant.Normal; context = default;
         var text = CssFontFaces.Unblock(source);
+        if (text.Length == 0 || text[0] != '\u0004') return false;
+
         if (text.StartsWith(FaceMetricsPrefix, StringComparison.Ordinal))
         {
             int separator = text.IndexOf(':', FaceMetricsPrefix.Length);
@@ -176,12 +253,20 @@ internal static class FontFeatureRenderingSource
         {
             int at = OpticalPrefix.Length;
             if (at + 2 > text.Length || text[at] is not ('1' or '2') || text[at + 1] != ':') return false;
+            byte opticalSizing = (byte)(text[at] - '0');
+            if (s_opticalSizingSources.TryGetValue(text, out var sources))
+            {
+                family = sources.Family;
+                context = new(OpticalSizing: opticalSizing);
+                return true;
+            }
+
             string inner = text[(at + 2)..];
             if (inner.StartsWith(OpticalPrefix, StringComparison.Ordinal) || inner.StartsWith(SizeAdjustPrefix, StringComparison.Ordinal) || inner.StartsWith(FaceMetricsPrefix, StringComparison.Ordinal)) return false;
             if (!TryUnwrap(inner, out var nestedFeatures, out var nestedFamily, out var nestedCaps, out var nestedContext))
             { nestedFeatures = []; nestedFamily = inner; nestedCaps = CssCapsVariant.Normal; nestedContext = default; }
             features = nestedFeatures; family = nestedFamily; caps = nestedCaps;
-            context = nestedContext with { OpticalSizing = (byte)(text[at] - '0') }; return true;
+            context = nestedContext with { OpticalSizing = opticalSizing }; return true;
         }
         if (text.StartsWith(VariationsPrefix, StringComparison.Ordinal))
         {

@@ -9,8 +9,9 @@
     <AssemblyName>jalxamlc</AssemblyName>
     <ImplicitUsings>enable</ImplicitUsings>
 
-    <!-- The portable compiler runs on every .NET 10 host via
-         `dotnet exec jalxamlc.dll`; do not emit an OS-specific apphost. -->
+    <!-- dotnet exec uses this runtime policy for packaged JALXAML and CSS
+         compilation, including on hosts that only have .NET 11 installed. -->
+    <RollForward>Major</RollForward>
     <SelfContained>false</SelfContained>
     <UseAppHost>false</UseAppHost>
   </PropertyGroup>

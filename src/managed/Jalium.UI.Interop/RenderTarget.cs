@@ -22,6 +22,7 @@ namespace Jalium.UI.Interop;
 ///    GPU work** — includes DWM composition and DXGI queue latency. Use
 ///    the hardware-timestamp GPU breakdown (<see cref="GpuTimingStats"/>)
 ///    for the canonical "what did the GPU actually do" number.
+///  • PresentBlockNs measures time in DXGI Present or a synchronous Metal drawable request.
 /// Unimplemented backends report 0 for these fields.
 /// </summary>
 public readonly record struct GpuResourceStats(
@@ -957,22 +958,8 @@ public sealed class RenderTarget : IDisposable
     /// <param name="edgeMode">-1 = inherit / backend default, 1 = Aliased, 2 = Antialiased.</param>
     public void StrokePath(float startX, float startY, float[] commands, NativeBrush brush, float strokeWidth = 1.0f, bool closed = true, int lineJoin = 0, float miterLimit = 10.0f, int lineCap = 0,
         float[]? dashPattern = null, float dashOffset = 0.0f, int edgeMode = -1)
-    {
-        ThrowIfDisposed();
-        if (brush == null || !brush.IsValid || commands == null || commands.Length == 0) return;
-        int dashCount = dashPattern?.Length ?? 0;
-        long t0 = ApiStart();
-        unsafe
-        {
-            fixed (float* p = commands)
-            fixed (float* dp = dashPattern)
-            {
-                NativeMethods.StrokePath(_handle, startX, startY, p, commands.Length, brush.Handle, strokeWidth, closed ? 1 : 0, lineJoin, miterLimit, lineCap,
-                    dp, dashCount, dashOffset, edgeMode);
-            }
-        }
-        ApiEnd("StrokePath", t0);
-    }
+        => StrokePathSpan(startX, startY, commands, brush, strokeWidth, closed, lineJoin, miterLimit, lineCap,
+            dashPattern, dashOffset, edgeMode);
 
     /// <summary>
     /// Strokes a path using only the first <paramref name="commandLength"/> floats of
@@ -985,15 +972,24 @@ public sealed class RenderTarget : IDisposable
     {
         ThrowIfDisposed();
         if (brush == null || !brush.IsValid || commands == null || commandLength <= 0) return;
-        int dashCount = dashPattern?.Length ?? 0;
+        StrokePathSpan(startX, startY, commands.AsSpan(0, commandLength), brush, strokeWidth, closed, lineJoin,
+            miterLimit, lineCap, dashPattern, dashOffset, edgeMode);
+    }
+
+    internal void StrokePathSpan(float startX, float startY, ReadOnlySpan<float> commands, NativeBrush brush,
+        float strokeWidth, bool closed, int lineJoin, float miterLimit, int lineCap,
+        ReadOnlySpan<float> dashPattern = default, float dashOffset = 0, int edgeMode = -1)
+    {
+        ThrowIfDisposed();
+        if (brush == null || !brush.IsValid || commands.IsEmpty) return;
         long t0 = ApiStart();
         unsafe
         {
             fixed (float* p = commands)
             fixed (float* dp = dashPattern)
             {
-                NativeMethods.StrokePath(_handle, startX, startY, p, commandLength, brush.Handle, strokeWidth, closed ? 1 : 0, lineJoin, miterLimit, lineCap,
-                    dp, dashCount, dashOffset, edgeMode);
+                NativeMethods.StrokePath(_handle, startX, startY, p, commands.Length, brush.Handle, strokeWidth, closed ? 1 : 0, lineJoin, miterLimit, lineCap,
+                    dp, dashPattern.Length, dashOffset, edgeMode);
             }
         }
         ApiEnd("StrokePath", t0);
@@ -1081,7 +1077,7 @@ public sealed class RenderTarget : IDisposable
     public void DrawText(string text, NativeTextFormat format, float x, float y, float width, float height, NativeBrush brush)
     {
         ThrowIfDisposed();
-        if (string.IsNullOrEmpty(text) || format == null || !format.IsValid || brush == null || !brush.IsValid) return;
+        if (string.IsNullOrEmpty(text) || format == null || brush == null || !brush.IsValid) return;
 
         // Hard guard against unexpected re-entrant draw recursion from native/interop paths.
         // Normal rendering should never exceed a very small depth on a single thread.
@@ -1090,9 +1086,8 @@ public sealed class RenderTarget : IDisposable
             return;
         }
 
-        // IsValid above is only a fast rejection. Cache eviction can dispose the
-        // format between that check and P/Invoke; keep its handle pinned until
-        // the synchronous draw has consumed it.
+        // Cache eviction can retire a format before the draw. Keep its handle
+        // pinned until the synchronous native call has consumed it.
         if (!format.TryAcquireNativeUse(out var acquiredFormat)) return;
         using var formatUse = acquiredFormat;
         _drawTextDepth++;
@@ -1132,7 +1127,7 @@ public sealed class RenderTarget : IDisposable
         ReadOnlySpan<float> inverseMatrix)
     {
         ThrowIfDisposed();
-        if (string.IsNullOrEmpty(text) || format == null || !format.IsValid ||
+        if (string.IsNullOrEmpty(text) || format == null ||
             brush == null || !brush.IsValid || inverseMatrix.Length < 6)
         {
             return;
@@ -1289,7 +1284,7 @@ public sealed class RenderTarget : IDisposable
     }
 
     internal unsafe bool TryPushStrokePathClip(float[] commands, int length, Jalium.UI.Media.Pen pen,
-        float[]? dash, float phase, int edgeMode)
+        ReadOnlySpan<float> dash, float phase, int edgeMode)
     {
         ThrowIfDisposed();
         JaliumResult result;
@@ -1300,7 +1295,7 @@ public sealed class RenderTarget : IDisposable
             {
                 result = NativeMethods.PushStrokePathClip(_handle, 0, 0, commandPtr, (uint)length,
                     (float)pen.Thickness, 0, (int)pen.LineJoin, (float)pen.MiterLimit,
-                    (int)pen.DashCap, dashPtr, (uint)(dash?.Length ?? 0), phase, edgeMode);
+                    (int)pen.DashCap, dashPtr, (uint)dash.Length, phase, edgeMode);
             }
             catch (EntryPointNotFoundException) { return false; }
         }

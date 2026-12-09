@@ -304,7 +304,7 @@ bool D3D12RenderTarget::Initialize() {
     if (!CreateSwapChain()) return false;
 
     // Create DirectRenderer
-    directRenderer_ = std::make_unique<D3D12DirectRenderer>(backend_);
+    directRenderer_ = std::make_unique<D3D12DirectRenderer>(backend_, hwnd_);
     // swapBufferCount_ 已在上面的 CreateSwapChain() 内解析定值。
     if (!directRenderer_->Initialize(swapChain_.Get(), swapBufferCount_))
         return false;
@@ -1948,7 +1948,8 @@ extern uint64_t g_velloGateHitSite[8];
 extern uint64_t g_velloGateDumpBudget;
 extern uint64_t g_velloGateReroute;
 
-void D3D12RenderTarget::FlushVelloIfNeeded(float x, float y, float w, float h, int siteTag) {
+void D3D12RenderTarget::FlushVelloIfNeeded(float x, float y, float w, float h, int siteTag,
+    IDWriteTextLayout* textLayout) {
     if (!pendingStateOps_.empty()) {
         CommitDeferredState();
     }
@@ -1963,6 +1964,17 @@ void D3D12RenderTarget::FlushVelloIfNeeded(float x, float y, float w, float h, i
     if (!directRenderer_->HasVelloPaths()) {
         if (hasHybridBatches) FlushImpellerBatches();
         return;
+    }
+    // The text layout box can be effectively unbounded. Use its measured
+    // extent for the ordering test only when a Vello sub-scene is pending.
+    if (textLayout) {
+        DWRITE_TEXT_METRICS metrics{};
+        if (SUCCEEDED(textLayout->GetMetrics(&metrics))) {
+            x += metrics.left;
+            y += metrics.top;
+            w = metrics.widthIncludingTrailingWhitespace;
+            h = metrics.height;
+        }
     }
     // Painter-order gate: the pending Vello sub-scene only has to composite
     // BEFORE this draw when the two can touch the same pixels. Icon-dense UIs
@@ -3413,22 +3425,7 @@ void D3D12RenderTarget::RenderText(
     uint64_t layoutKey = 0;
     if (FAILED(tf->CreateLayout(text, textLength, w, h, &layout, &layoutKey))) return;
 
-    // Painter-order gate bounds: the LAYOUT box arrives as "practically
-    // unbounded" (10000 DIP) for auto-sized text, which would make every text
-    // run overlap every pending path on its row band. The DWrite metrics give
-    // the real ink extent (cached inside the layout object, which is itself
-    // cached by layoutKey).
-    {
-        float gx = x, gy = y, gw = w, gh = h;
-        DWRITE_TEXT_METRICS tm{};
-        if (SUCCEEDED(layout->GetMetrics(&tm))) {
-            gx = x + tm.left;
-            gy = y + tm.top;
-            gw = tm.widthIncludingTrailingWhitespace;
-            gh = tm.height;
-        }
-        FlushVelloIfNeeded(gx, gy, gw, gh, 1);
-    }
+    FlushVelloIfNeeded(x, y, w, h, 1, layout.Get());
     // Resolve per-element TextOptions against the process-wide fallback chain
     // here at the boundary so AddText / GenerateGlyphs / RasterizeGlyph only
     // see concrete modes; the glyph atlas keys off the resolved AA mode so
@@ -3666,6 +3663,9 @@ void D3D12RenderTarget::EmitRoundedClipPair(float x, float y, float w, float h,
     const float cw = std::max(0.0f, cx1 - cx0);
     const float ch = std::max(0.0f, cy1 - cy0);
 
+    // Vello composites its pending paths with the live rounded mask. Finish
+    // those paths before installing a different mask.
+    directRenderer_->FlushVelloPaths();
     directRenderer_->PushScissor(cx0, cy0, cw, ch);
 
     if (perCorner) {
@@ -3693,20 +3693,12 @@ void D3D12RenderTarget::EmitDeferredOp(const DeferredStateOp& op)
             SyncScissorToImpeller();
             break;
         case DeferredOpKind::ClipRoundedRect:
-            // No flush at the clip boundary: Impeller batches snapshot the rounded
-            // clip per batch (SyncScissorToImpeller mirrors it into the engine), so
-            // pending batches keep their draw-time clip even after the live stack
-            // moves on. This is what lets path batches coalesce across rounded-clip
-            // pushes instead of forcing a GPU flush at every Border/titlebar.
-            //
-            // The scissor and the SDF mask deliberately get DIFFERENT rects — see
-            // ExpandScissorForClip for why feeding both the same rect leaks 1px.
+            // Impeller keeps the draw-time mask on each batch.
             EmitRoundedClipPair(op.data[0], op.data[1], op.data[2], op.data[3],
                                 op.data[4], op.data[5], op.data[4], op.data[5],
                                 /*perCorner=*/false);
             break;
         case DeferredOpKind::ClipPerCornerRounded:
-            // See ClipRoundedRect: per-batch rounded-clip snapshot, no flush.
             EmitRoundedClipPair(op.data[0], op.data[1], op.data[2], op.data[3],
                                 op.data[4], op.data[5], op.data[6], op.data[7],
                                 /*perCorner=*/true);
@@ -3797,17 +3789,14 @@ void D3D12RenderTarget::PopClip() {
             return;
         }
     }
-    if (directRenderer_->ResolveCurrentEllipticalClips()) directRenderer_->FlushVelloPaths();
     uint8_t wasRounded = 0;
     if (!clipFrameIsRounded_.empty()) {
         wasRounded = clipFrameIsRounded_.back();
         clipFrameIsRounded_.pop_back();
     }
+    if (wasRounded || directRenderer_->ResolveCurrentEllipticalClips())
+        directRenderer_->FlushVelloPaths();
     if (wasRounded) {
-        // No flush on pop: pending path batches already snapshotted this rounded
-        // clip (per-batch payload), so popping it here doesn't disturb them — on
-        // replay FlushImpellerBatches feeds each batch's snapshot back as a forced
-        // override. (See EmitDeferredOp::ClipRoundedRect.)
         directRenderer_->PopRoundedClip();
     }
     if (wasRounded != 2) directRenderer_->PopScissor();

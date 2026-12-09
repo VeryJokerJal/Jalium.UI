@@ -1,5 +1,6 @@
 using Jalium.UI.Diagnostics;
 using Jalium.UI.Interop;
+using Jalium.UI.Media;
 using Jalium.UI.Media.Imaging;
 using Jalium.UI.Media.Rendering;
 using Jalium.UI.Styling;
@@ -338,7 +339,7 @@ public sealed class ImageBrushDecodeTests
         // 0x11 and 0x22 fills make "which publication did this thumbnail come from?" readable off a
         // single probe byte, whatever the box filter does to the geometry.
         var small = MakeSnapshot(256, 256, 0x11, canonicalWidth: 1024, canonicalHeight: 1024);
-        var large = MakeSnapshot(1024, 1024, 0x22, canonicalWidth: 1024, canonicalHeight: 1024);
+        var large = MakeSnapshot(1024, 1024, 0x22, canonicalWidth: 1024, canonicalHeight: 1024, format: NativePixelFormat.Rgba8);
         Assert.True(
             large.Generation > small.Generation,
             "publication generations must increase, or a generation-keyed cache cannot notice a " +
@@ -368,6 +369,36 @@ public sealed class ImageBrushDecodeTests
                       candidate.RawPixelData is { Length: > 0 } bytes && bytes[0] == 0x22,
                 ImagePipelineTestHarness.DecodeTimeout),
             "the upgraded publication never produced a thumbnail of its own");
+        Assert.True(BitmapDownscaleCache.TryGetOrCreate(owner, large, 32, 32, out var fromLarge));
+        Assert.True(fromLarge.TryGetPixelSnapshot(out var filteredRaster));
+        Assert.Equal(NativePixelFormat.Rgba8, filteredRaster!.Format);
+    }
+
+    [Fact]
+    public void DownscaleFilterAveragesPaddedRowsWhenTheWidthIncreases()
+    {
+        const int stride = 16;
+        var source = new byte[stride * 4];
+        Array.Fill(source, (byte)255);
+        for (var y = 0; y < 4; y++)
+        {
+            for (var x = 0; x < 3; x++)
+            {
+                var offset = y * stride + x * 4;
+                var value = y * 10 + x;
+                source[offset] = (byte)value;
+                source[offset + 1] = (byte)(64 + value);
+                source[offset + 2] = (byte)(128 + value);
+            }
+        }
+
+        byte[] expected =
+        [
+            5, 69, 133, 255, 5, 69, 133, 255, 6, 70, 134, 255, 7, 71, 135, 255,
+            25, 89, 153, 255, 25, 89, 153, 255, 26, 90, 154, 255, 27, 91, 155, 255
+        ];
+
+        Assert.Equal(expected, BitmapDownscaleCache.BoxFilterDownscale(source, 3, 4, stride, 4, 2));
     }
 
     /// <summary>
@@ -477,6 +508,66 @@ public sealed class ImageBrushDecodeTests
         AssertOpaqueWhite(pixels, PaintRect);
     }
 
+    [RequiresWindowsBackendFact(RenderBackend.D3D12)]
+    public void PixelsPublishedDuringVectorRasterizationInvalidateTheCachedFrame()
+    {
+        using var decodeGate = new ManualResetEventSlim();
+        var decoder = new RecordingImageDecoder
+        {
+            NaturalWidth = 64,
+            NaturalHeight = 64,
+            Fill = 0xFF,
+            DecodeGate = decodeGate,
+        };
+        BitmapImage.SetDecoder(decoder);
+        using var file = new TempImageFile();
+        using var bitmap = file.CreateDeferredImage();
+        using var surface = new GpuSurface();
+        bool publishedDuringRasterization = false;
+
+        var group = new DrawingGroup();
+        group.Children.Add(new ImageDrawing(bitmap, PaintRect));
+        // The later drawing lets the worker publish after the first drawing has
+        // sampled the pending bitmap, while the resulting vector raster is still being built.
+        group.Children.Add(new GeometryDrawing(null, null, new DecodeFenceGeometry(PaintRect, () =>
+        {
+            if (decodeGate.IsSet) return;
+            decodeGate.Set();
+            publishedDuringRasterization = ImagePipelineTestHarness.SpinUntil(
+                () => bitmap.TryGetPixelSnapshot(out var snapshot) && snapshot is not null,
+                ImagePipelineTestHarness.DecodeTimeout);
+        })));
+        var drawingImage = new DrawingImage(group);
+
+        try
+        {
+            var first = surface.DrawFrameAndReadBack(context => context.DrawImage(drawingImage, PaintRect));
+            Assert.True(publishedDuringRasterization);
+            Assert.InRange(SampleChannelAverage(first, PaintRect), 0, 1);
+
+            var second = surface.DrawFrameAndReadBack(context => context.DrawImage(drawingImage, PaintRect));
+            AssertOpaqueWhite(second, PaintRect);
+        }
+        finally
+        {
+            decodeGate.Set();
+            decoder.DecodeGate = null;
+        }
+    }
+
+    private sealed class DecodeFenceGeometry(Rect bounds, Action afterImageSample) : Geometry
+    {
+        public override Rect Bounds => bounds;
+
+        public override PathGeometry GetFlattenedPathGeometry(double tolerance, ToleranceType toleranceType)
+        {
+            afterImageSample();
+            return new PathGeometry();
+        }
+
+        protected override Freezable CreateInstanceCore() => new DecodeFenceGeometry(bounds, afterImageSample);
+    }
+
     /// <summary>
     /// An <see cref="ImageBrush"/> used as a vector FILL drives its own decode, and paints nothing
     /// rather than opaque black while that decode is in flight.
@@ -584,11 +675,11 @@ public sealed class ImageBrushDecodeTests
         Assert.True(drawnBitmap.IsDeferredDecodePending);
         Assert.True(filledBitmap.IsDeferredDecodePending);
 
-        var touched = new HashSet<ImageSource>();
+        var touched = new SoftwareVectorRasterizer.ImageDependencies();
         _ = SoftwareVectorRasterizer.Rasterize(group, 16, 16, new Rect(0, 0, 16, 16), touched);
 
-        Assert.Contains(drawnBitmap, touched);
-        Assert.Contains(filledBitmap, touched);
+        Assert.True(touched.Contains(drawnBitmap));
+        Assert.True(touched.Contains(filledBitmap));
         Assert.Equal(2, touched.Count);
     }
 
@@ -944,13 +1035,14 @@ public sealed class ImageBrushDecodeTests
     }
 
     private static BitmapPixelSnapshot MakeSnapshot(
-        int width, int height, byte fill, int canonicalWidth, int canonicalHeight)
+        int width, int height, byte fill, int canonicalWidth, int canonicalHeight,
+        NativePixelFormat format = NativePixelFormat.Bgra8)
     {
         var stride = width * 4;
         var pixels = new byte[stride * height];
         Array.Fill(pixels, fill);
         return BitmapPixelSnapshot.Create(
-            pixels, width, height, stride, NativePixelFormat.Bgra8,
+            pixels, width, height, stride, format,
             canonicalWidth, canonicalHeight);
     }
 }

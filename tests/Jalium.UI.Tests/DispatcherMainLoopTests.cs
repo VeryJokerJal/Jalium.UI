@@ -23,6 +23,24 @@ public partial class DispatcherMainLoopTests
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool PostThreadMessageW(uint thread, uint message, nuint wParam, nint lParam);
 
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool PostMessageW(nint hwnd, uint message, nuint wParam, nint lParam);
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate nint SubclassProcedure(nint hwnd, uint message, nuint wParam, nint lParam, nuint id, nuint data);
+
+    [LibraryImport("comctl32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetWindowSubclass(nint hwnd, SubclassProcedure procedure, nuint id, nuint data);
+
+    [LibraryImport("comctl32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool RemoveWindowSubclass(nint hwnd, SubclassProcedure procedure, nuint id);
+
+    [LibraryImport("comctl32.dll")]
+    private static partial nint DefSubclassProc(nint hwnd, uint message, nuint wParam, nint lParam);
+
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool PeekMessageW(out NativeMessage message, nint hwnd, uint first, uint last, uint flags);
@@ -136,6 +154,51 @@ public partial class DispatcherMainLoopTests
                 Assert.False(stillQueued ?? true, "Posted client input must be drained before managed work.");
             }
             finally { dispatcher.DisposeCore(); }
+        });
+    }
+
+    [Fact]
+    public void RunMainMessageLoop_YieldsToManagedWorkDuringSlowNativeInput()
+    {
+        if (!IsWindows) return;
+
+        RunOnPumpThread(() =>
+        {
+            const uint wheel = 0x020A;
+            const int wheelCount = 3;
+            var dispatcher = Dispatcher.GetForCurrentThread();
+            using var window = new HiddenNativeWindow(1, 1);
+            int wheelsHandled = 0;
+            int wheelsBeforeManagedWork = -1;
+            SubclassProcedure handleWheel = (hwnd, message, wParam, lParam, _, _) =>
+            {
+                if (message != wheel)
+                    return DefSubclassProc(hwnd, message, wParam, lParam);
+
+                wheelsHandled++;
+                if (wheelsHandled == 1)
+                    Thread.Sleep(20);
+                if (wheelsHandled == wheelCount)
+                    PostQuitMessage(0);
+                return 0;
+            };
+
+            try
+            {
+                Assert.True(SetWindowSubclass(window.Hwnd, handleWheel, 1, 0));
+                for (int i = 0; i < wheelCount; i++)
+                    Assert.True(PostMessageW(window.Hwnd, wheel, 0, 0));
+
+                dispatcher.BeginInvoke(() => wheelsBeforeManagedWork = wheelsHandled);
+                Assert.Equal(0, dispatcher.RunMainMessageLoop());
+                Assert.Equal(1, wheelsBeforeManagedWork);
+                Assert.Equal(wheelCount, wheelsHandled);
+            }
+            finally
+            {
+                RemoveWindowSubclass(window.Hwnd, handleWheel, 1);
+                dispatcher.DisposeCore();
+            }
         });
     }
 

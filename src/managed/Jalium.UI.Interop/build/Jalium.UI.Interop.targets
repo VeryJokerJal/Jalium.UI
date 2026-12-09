@@ -26,4 +26,15 @@
           CopyToPublishDirectory="PreserveNewest"
           Visible="false" />
   </ItemGroup>
+
+  <!-- The SDK uses AssetType to select native files for single-file bundles.
+       The RID fallback above contributes ordinary copy items without that metadata. -->
+  <Target Name="JaliumInteropMarkLinuxNativeBundleAssets" BeforeTargets="_ComputeFilesToBundle"
+          Condition="'$(PublishSingleFile)' == 'true' and '$(_JaliumInteropIsLinuxDistro)' == 'true'">
+    <ItemGroup>
+      <ResolvedFileToPublish Condition="'%(ResolvedFileToPublish.AssetType)' == '' and '%(ResolvedFileToPublish.Extension)' == '.so' and $([System.String]::Copy('%(ResolvedFileToPublish.Filename)').StartsWith('libjalium.native.'))">
+        <AssetType>native</AssetType>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
 </Project>

@@ -11,7 +11,7 @@ inline constexpr const char* kMetalCoreShaderSource = R"METAL(
 using namespace metal;
 
 struct VertexIn { packed_float4 data; };
-kernel void jalium_core_abi_v7() {}
+kernel void jalium_core_abi_v8() {}
 struct VertexOut {
     float4 position [[position]];
     float2 uv [[user(locn0)]];
@@ -31,6 +31,22 @@ vertex VertexOut jalium_vertex(
     out.uv = v.zw;
     out.pixel = v.xy;
     return out;
+}
+
+vertex float4 jalium_present_vertex(uint vertexIndex [[vertex_id]])
+{
+    const float2 corners[] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+    return float4(corners[vertexIndex], 0, 1);
+}
+
+fragment float4 jalium_present_fragment(float4 position [[position]],
+    texture2d<float> scene [[texture(0)]], constant float2& inverseDrawableSize [[buffer(0)]])
+{
+    if (inverseDrawableSize.x == 0)
+        return scene.read(uint2(position.xy));
+
+    constexpr sampler linearClamp(coord::normalized, address::clamp_to_edge, filter::linear);
+    return scene.sample(linearClamp, position.xy * inverseDrawableSize);
 }
 
 float spread_value(float t, uint spread)
@@ -233,11 +249,17 @@ float clip_coverage(constant float* p, float2 pixel, texture2d<float> pathClip)
             p[base + 1u] * pixel.x + p[base + 3u] * pixel.y + p[base + 5u]);
         const float4 rect = float4(p[base + 6u], p[base + 7u],
                                    p[base + 8u], p[base + 9u]);
-        const float4 radii = float4(p[base + 10u], p[base + 11u],
-                                    p[base + 12u], p[base + 13u]);
         const uint mode = uint(max(p[base + 14u], 0.0));
-        const float4 radiiY = float4(p[base+15u],p[base+16u],p[base+17u],p[base+18u]);
-        const float d = sd_elliptical_box(local,rect,radii,radiiY,uint(p[base+19u]));
+        float d;
+        if ((mode & 8u) != 0u) {
+            const float2 q = local - rect.xy;
+            const float2 sides = max(-q, q - rect.zw);
+            d = rect.z <= 0.0 || rect.w <= 0.0 ? 1e10 : max(max(sides.x, sides.y), -1e10);
+        } else {
+            const float4 radii = float4(p[base + 10u], p[base + 11u], p[base + 12u], p[base + 13u]);
+            const float4 radiiY = float4(p[base + 15u], p[base + 16u], p[base + 17u], p[base + 18u]);
+            d = sd_elliptical_box(local, rect, radii, radiiY, uint(p[base + 19u]));
+        }
         const float aa = max(fwidth(d),1e-4);
         float inside = (mode & 4u) != 0u
             ? (d <= 0.0 ? 1.0 : 0.0)

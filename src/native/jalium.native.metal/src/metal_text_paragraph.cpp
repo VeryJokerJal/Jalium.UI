@@ -1,6 +1,8 @@
 #include "apple_vertical_features.h"
 #include "apple_vertical_metrics.h"
 #include "metal_text_paragraph.h"
+#include "metal_text_raster_origin.h"
+#include "metal_scissor.h"
 #include "metal_word_navigation.h"
 #include "metal_font_visibility.h"
 #include "metal_font_size_adjust.h"
@@ -15,6 +17,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <mutex>
 #ifdef __APPLE__
 #import <CoreText/CoreText.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -64,6 +67,8 @@ struct MetalTextParagraph::Impl {
         std::map<CTRunRef, std::vector<SpacedGlyphs>> spacedGlyphs;
         std::map<CTRunRef, std::vector<double>> metricGlyphShifts;
         CGFloat minGlyphShift = 0, maxGlyphShift = 0;
+        mutable CGRect rasterInkBounds = CGRectNull;
+        mutable bool hasRasterInkBounds = false;
 #endif
     };
     std::vector<Row> rows;
@@ -74,7 +79,32 @@ struct MetalTextParagraph::Impl {
     CFMutableAttributedStringRef attributed = nullptr;
     CTFrameRef frame = nullptr;
     std::vector<CTLineRef> retainedLines;
+    mutable std::mutex rasterInkBoundsMutex;
     ~Impl() { for (auto line : retainedLines) CFRelease(line); if (frame) CFRelease(frame); if (attributed) CFRelease(attributed); }
+
+    CGRect GetRasterInkBounds(const Row& row) const
+    {
+        std::lock_guard lock(rasterInkBoundsMutex);
+        if (row.hasRasterInkBounds) return row.rasterInkBounds;
+
+        // Line-local ink is independent of the device transform and pixel phase.
+        CGRect bounds = CTLineGetBoundsWithOptions(row.line, static_cast<CTLineBoundsOptions>(0));
+        CGRect glyphBounds = CTLineGetBoundsWithOptions(row.line,
+            static_cast<CTLineBoundsOptions>(kCTLineBoundsUseGlyphPathBounds | kCTLineBoundsIncludeLanguageExtents));
+        if (!CGRectIsNull(glyphBounds) && !CGRectIsInfinite(glyphBounds))
+            bounds = CGRectUnion(bounds, glyphBounds);
+        if (upright.HasUnits()) {
+            auto runs = CTLineGetGlyphRuns(row.line);
+            for (CFIndex i = 0; i < CFArrayGetCount(runs); ++i) {
+                auto run = static_cast<CTRunRef>(CFArrayGetValueAtIndex(runs, i));
+                auto ink = upright.Bounds(run, row.line, 0);
+                if (!CGRectIsNull(ink)) bounds = CGRectUnion(bounds, ink);
+            }
+        }
+        row.rasterInkBounds = bounds;
+        row.hasRasterInkBounds = true;
+        return bounds;
+    }
 
     CFStringRef String() const { return CFAttributedStringGetString(attributed); }
     CFStringRef Source() const { return caps.source ? caps.source : String(); }
@@ -1023,49 +1053,52 @@ bool MetalTextParagraph::RasterizeLine(uint32_t line, float x, float y, float op
     const uint32_t* ranges, uint32_t rangeCount, int32_t visibility, const float* paintColor,
     uint32_t ownerStart, uint32_t ownerLength) const
 {
+    return RasterizeLine(line, x, y, opacity, matrix, clipWidth, clipHeight,
+        pixels, pixelWidth, pixelHeight, deviceX, deviceY, ranges, rangeCount,
+        visibility, paintColor, ownerStart, ownerLength, nullptr);
+}
+
+bool MetalTextParagraph::RasterizeLine(uint32_t line, float x, float y, float opacity,
+    const float* matrix, float clipWidth, float clipHeight, std::vector<uint8_t>& pixels,
+    uint32_t& pixelWidth, uint32_t& pixelHeight, float& deviceX, float& deviceY,
+    const uint32_t* ranges, uint32_t rangeCount, int32_t visibility, const float* paintColor,
+    uint32_t ownerStart, uint32_t ownerLength, const MetalScissorPixels* visibilityClip) const
+{
     pixels.clear(); pixelWidth = pixelHeight = 0; deviceX = deviceY = 0;
 #ifdef __APPLE__
     if (line >= impl_->rows.size() || !matrix || !(clipWidth > 0) || !(clipHeight > 0)) return false;
-    std::vector<uint32_t> mappedRanges;
-    if (impl_->caps.Active()) {
-        mappedRanges = impl_->caps.PaintRanges(ranges, rangeCount); ranges = mappedRanges.data(); rangeCount = mappedRanges.size() / 2;
-        auto owner = impl_->caps.PaintOwnedRange(CFRangeMake(ownerStart, ownerLength)); ownerStart = owner.location; ownerLength = owner.length;
-    }
     const auto& row = impl_->rows[line];
     if (!row.line || opacity <= 0) return false;
     for (int i = 0; i < 6; ++i) if (!std::isfinite(matrix[i])) return false;
-    CGRect bounds = CTLineGetBoundsWithOptions(row.line, static_cast<CTLineBoundsOptions>(0));
-    CGRect glyphBounds = CTLineGetBoundsWithOptions(row.line,
-        static_cast<CTLineBoundsOptions>(kCTLineBoundsUseGlyphPathBounds | kCTLineBoundsIncludeLanguageExtents));
-    if (!CGRectIsNull(glyphBounds) && !CGRectIsInfinite(glyphBounds)) bounds = CGRectUnion(bounds, glyphBounds);
-    if (impl_->upright.HasUnits()) {
-        auto runs = CTLineGetGlyphRuns(row.line);
-        for (CFIndex i = 0; i < CFArrayGetCount(runs); ++i) {
-            auto ink = impl_->upright.Bounds(static_cast<CTRunRef>(CFArrayGetValueAtIndex(runs, i)), row.line, 0);
-            if (!CGRectIsNull(ink)) bounds = CGRectUnion(bounds, ink);
-        }
-    }
+    CGRect bounds = impl_->GetRasterInkBounds(row);
     if (!row.spacedGlyphs.empty()) {
         bounds.origin.x += row.minGlyphShift;
         bounds.size.width += row.maxGlyphShift - row.minGlyphShift;
     }
     if (CGRectIsNull(bounds) || CGRectIsInfinite(bounds) || bounds.size.width <= 0 || bounds.size.height <= 0) return false;
-    double baselineX = x + row.originX, baselineY = y + row.metrics.baseline;
+    const auto origin = GetTextRasterOrigin(matrix, x, y);
+    const double baseline = row.metrics.baseline;
+    const double baselineX = origin.x + matrix[0] * row.originX + matrix[2] * baseline;
+    const double baselineY = origin.y + matrix[1] * row.originX + matrix[3] * baseline;
     auto mapPoint = [&](double cx, double cy) {
-        return CGPointMake(matrix[0] * (baselineX + cx) + matrix[2] * (baselineY - cy) + matrix[4],
-            matrix[1] * (baselineX + cx) + matrix[3] * (baselineY - cy) + matrix[5]);
+        return CGPointMake(baselineX + matrix[0] * cx - matrix[2] * cy,
+                           baselineY + matrix[1] * cx - matrix[3] * cy);
     };
     CGPoint corners[] = {mapPoint(CGRectGetMinX(bounds), CGRectGetMinY(bounds)),
         mapPoint(CGRectGetMaxX(bounds), CGRectGetMinY(bounds)), mapPoint(CGRectGetMinX(bounds), CGRectGetMaxY(bounds)),
         mapPoint(CGRectGetMaxX(bounds), CGRectGetMaxY(bounds))};
     double left = corners[0].x, right = left, top = corners[0].y, bottom = top;
     for (const auto& p : corners) { left = std::min(left, p.x); right = std::max(right, p.x); top = std::min(top, p.y); bottom = std::max(bottom, p.y); }
-    if (!std::isfinite(left) || !std::isfinite(right) || !std::isfinite(top) || !std::isfinite(bottom)) return false;
-    left = std::max(0.0, std::floor(left - 2)); top = std::max(0.0, std::floor(top - 2));
-    right = std::min(static_cast<double>(clipWidth), std::ceil(right + 2));
-    bottom = std::min(static_cast<double>(clipHeight), std::ceil(bottom + 2));
-    if (right <= left || bottom <= top || right - left > 32768 || bottom - top > 32768) return false;
-    pixelWidth = static_cast<uint32_t>(right - left); pixelHeight = static_cast<uint32_t>(bottom - top);
+    const auto raster = GetTextRasterBounds(left, top, right, bottom,
+        0, 0, clipWidth, clipHeight, visibilityClip);
+    if (!raster) return false;
+
+    std::vector<uint32_t> mappedRanges;
+    if (impl_->caps.Active()) {
+        mappedRanges = impl_->caps.PaintRanges(ranges, rangeCount); ranges = mappedRanges.data(); rangeCount = mappedRanges.size() / 2;
+        auto owner = impl_->caps.PaintOwnedRange(CFRangeMake(ownerStart, ownerLength)); ownerStart = owner.location; ownerLength = owner.length;
+    }
+    pixelWidth = static_cast<uint32_t>(raster->Width()); pixelHeight = static_cast<uint32_t>(raster->Height());
     size_t rowBytes = static_cast<size_t>(pixelWidth) * 4;
     if (pixelHeight > std::numeric_limits<size_t>::max() / rowBytes) return false;
     pixels.assign(rowBytes * pixelHeight, 0);
@@ -1074,8 +1107,7 @@ bool MetalTextParagraph::RasterizeLine(uint32_t line, float x, float y, float op
         rowBytes, colorSpace.value, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little));
     if (!context.value) { pixels.clear(); pixelWidth = pixelHeight = 0; return false; }
     CGAffineTransform transform = CGAffineTransformMake(matrix[0], -matrix[1], -matrix[2], matrix[3],
-        matrix[0] * baselineX + matrix[2] * baselineY + matrix[4] - left,
-        pixelHeight - (matrix[1] * baselineX + matrix[3] * baselineY + matrix[5] - top));
+        baselineX - raster->left, pixelHeight - (baselineY - raster->top));
     CGContextConcatCTM(context.value, transform); CGContextSetTextMatrix(context.value, CGAffineTransformIdentity);
     CFHandle<CGColorRef> overrideColor(paintColor ? CGColorCreateGenericRGB(paintColor[0], paintColor[1], paintColor[2], 1) : nullptr);
     CFArrayRef runs = CTLineGetGlyphRuns(row.line);
@@ -1109,9 +1141,9 @@ bool MetalTextParagraph::RasterizeLine(uint32_t line, float x, float y, float op
                 impl_->String(), ranges, rangeCount, visibility, cluster.glyphs, owned, paintColor && !impl_->contextPaint);
         CGContextRestoreGState(context.value);
     }
-    deviceX = static_cast<float>(left); deviceY = static_cast<float>(top); return true;
+    deviceX = static_cast<float>(raster->left); deviceY = static_cast<float>(raster->top); return true;
 #else
-    (void)line; (void)x; (void)y; (void)opacity; (void)matrix; (void)clipWidth; (void)clipHeight;
+    (void)line; (void)x; (void)y; (void)opacity; (void)matrix; (void)clipWidth; (void)clipHeight; (void)visibilityClip;
     return false;
 #endif
 }

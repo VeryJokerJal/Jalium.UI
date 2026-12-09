@@ -168,9 +168,10 @@ public partial class TextBlock
         var baseSize = FontSize;
         var baseMetrics = TextMeasurement.GetFontMetrics(FontFamily.GetRenderingSource(this),
             baseSize, FontWeight.ToOpenTypeWeight(), FontStyle.ToOpenTypeStyle());
+        var baseLineHeight = GetLineHeight(baseSize, baseMetrics);
         var ascent = baseMetrics.Ascent > 0 ? baseMetrics.Ascent : baseSize * 0.8;
         var descent = baseMetrics.Descent > 0 ? baseMetrics.Descent : baseSize * 0.2;
-        var gap = Math.Max(0, GetLineHeight() - ascent - descent);
+        var gap = Math.Max(0, baseLineHeight - ascent - descent);
         if (_usesInlineFontLayout && length > 0)
         {
             var end = start + length;
@@ -188,11 +189,11 @@ public partial class TextBlock
                 ascent = Math.Max(ascent, runAscent);
                 descent = Math.Max(descent, runDescent);
                 gap = Math.Max(gap, Math.Max(0,
-                    TextMeasurement.GetLineHeight(family, size, weight, style) -
+                    TextMeasurement.GetLineHeight(metrics) -
                     runAscent - runDescent));
             }
         }
-        return new InlineLineMetrics(Math.Max(GetLineHeight(), ascent + descent + gap),
+        return new InlineLineMetrics(Math.Max(baseLineHeight, ascent + descent + gap),
             ascent, ascent + descent);
     }
 
@@ -332,8 +333,7 @@ public partial class TextBlock
             run?.FontStyle.ToOpenTypeStyle() ?? FontStyle.ToOpenTypeStyle());
         var ascent = metrics.Ascent > 0 ? metrics.Ascent : size * 0.8;
         formatted.Foreground = run?.Foreground ?? Foreground;
-        formatted.MaxTextWidth = double.MaxValue;
-        formatted.MaxTextHeight = Math.Max(line.Height, size * 2);
+        formatted.SetLayoutConstraints(double.MaxValue, Math.Max(line.Height, size * 2));
         formatted.Trimming = TextTrimming.None;
         formatted.ApplyTextOptionsFrom(this);
         DrawDocumentGlyphs(context, formatted, UsesCssLineMetrics ? TextPaintOrigin(formatted, line, x, lineY)

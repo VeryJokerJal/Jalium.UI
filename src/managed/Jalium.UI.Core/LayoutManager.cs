@@ -40,9 +40,12 @@ internal sealed class LayoutManager
 {
     private readonly HashSet<UIElement> _measureQueue = new();
     private readonly HashSet<UIElement> _arrangeQueue = new();
+    private HashSet<UIElement>? _arrangeWithinSlot;
+    private bool _canDeferPendingLayoutForWheel;
     private readonly List<UIElement> _measureSorted = new();
     private readonly List<UIElement> _arrangeSorted = new();
     private readonly Dictionary<Visual, int> _depthCache = new();
+    private readonly Comparison<UIElement> _compareDepth;
     private bool _isUpdating;
     private int _layoutIterations;
     private const int MaxLayoutIterations = 250;
@@ -50,6 +53,11 @@ internal sealed class LayoutManager
     // "a couple of invalidations settled". Well clear of any legitimate pass.
     private const int RunawayLayoutIterationThreshold = 32;
     private bool _reportedRunawayLayout;
+
+    public LayoutManager()
+    {
+        _compareDepth = (first, second) => GetCachedDepth(first).CompareTo(GetCachedDepth(second));
+    }
 
     /// <summary>
     /// Names the elements driving a pass that will not settle. A tree that keeps
@@ -83,14 +91,18 @@ internal sealed class LayoutManager
     /// Queues an element for re-measurement.
     /// Measure invalidation implies arrange invalidation (matching WPF behavior).
     /// </summary>
-    public void InvalidateMeasure(UIElement? element)
+    public void InvalidateMeasure(UIElement? element) => InvalidateMeasure(element, fromScrolling: false);
+
+    internal void InvalidateMeasure(UIElement? element, bool fromScrolling)
     {
         if (element is null)
             return;
 
+        RecordWheelLayoutDeferral(fromScrolling);
         if (_measureQueue.Add(element))
         {
             _arrangeQueue.Add(element);
+            _arrangeWithinSlot?.Remove(element);
             PropagateInvalidMeasureUp(element);
         }
     }
@@ -98,12 +110,22 @@ internal sealed class LayoutManager
     /// <summary>
     /// Queues an element for re-arrangement.
     /// </summary>
-    public void InvalidateArrange(UIElement? element)
+    public void InvalidateArrange(UIElement? element, bool withinCurrentSlot = false) =>
+        InvalidateArrange(element, withinCurrentSlot, fromScrolling: false);
+
+    internal void InvalidateArrange(UIElement? element, bool withinCurrentSlot, bool fromScrolling)
     {
         if (element is null)
             return;
 
-        if (_arrangeQueue.Add(element))
+        RecordWheelLayoutDeferral(withinCurrentSlot || fromScrolling);
+        bool added = _arrangeQueue.Add(element);
+        if (withinCurrentSlot)
+        {
+            if (added)
+                (_arrangeWithinSlot ??= new()).Add(element);
+        }
+        else if (added || _arrangeWithinSlot?.Remove(element) == true)
         {
             PropagateInvalidArrangeUp(element);
         }
@@ -119,12 +141,28 @@ internal sealed class LayoutManager
 
         _measureQueue.Remove(element);
         _arrangeQueue.Remove(element);
+        _arrangeWithinSlot?.Remove(element);
     }
 
     /// <summary>
     /// Gets whether there are any elements pending layout.
     /// </summary>
     public bool HasPendingLayout => _measureQueue.Count > 0 || _arrangeQueue.Count > 0;
+
+    // The other queued work only repositions children inside existing slots.
+    internal bool HasPendingLayoutOutsideCurrentSlots =>
+        _measureQueue.Count > 0 || _arrangeQueue.Count != (_arrangeWithinSlot?.Count ?? 0);
+
+    internal bool HasPendingLayoutOutsideScrolling =>
+        HasPendingLayoutOutsideCurrentSlots && !_canDeferPendingLayoutForWheel;
+
+    private void RecordWheelLayoutDeferral(bool canDefer)
+    {
+        // Once another change joins the batch, input must flush it even if it
+        // invalidates a control that scrolling already queued.
+        _canDeferPendingLayoutForWheel = canDefer &&
+            (!HasPendingLayoutOutsideCurrentSlots || _canDeferPendingLayoutForWheel);
+    }
 
     /// <summary>
     /// Monotonically increasing token bumped each time UpdateLayout completes.
@@ -202,7 +240,7 @@ internal sealed class LayoutManager
 
                     // Pre-compute depths for all elements before sorting
                     PrecomputeDepths(_measureSorted);
-                    _measureSorted.Sort((a, b) => GetCachedDepth(a).CompareTo(GetCachedDepth(b)));
+                    _measureSorted.Sort(_compareDepth);
 
                     long mStart = Stopwatch.GetTimestamp();
                     foreach (var element in _measureSorted)
@@ -228,9 +266,10 @@ internal sealed class LayoutManager
                 if (_arrangeQueue.Count > 0)
                 {
                     DrainQueue(_arrangeQueue, _arrangeSorted);
+                    _arrangeWithinSlot?.Clear();
 
                     PrecomputeDepths(_arrangeSorted);
-                    _arrangeSorted.Sort((a, b) => GetCachedDepth(a).CompareTo(GetCachedDepth(b)));
+                    _arrangeSorted.Sort(_compareDepth);
 
                     long aStart = Stopwatch.GetTimestamp();
                     foreach (var element in _arrangeSorted)
@@ -300,6 +339,7 @@ internal sealed class LayoutManager
             if (parent.IsArrangeValid)
                 parent.MarkArrangeInvalid();
             _arrangeQueue.Add(parent);
+            _arrangeWithinSlot?.Remove(parent);
 
             // The host itself still has to run: stop once it is queued.
             if (parent.IsLayoutIsolated)
@@ -321,6 +361,7 @@ internal sealed class LayoutManager
                 parent.MarkMeasureInvalid();
             _measureQueue.Add(parent);
             _arrangeQueue.Add(parent);
+            _arrangeWithinSlot?.Remove(parent);
 
             if (parent.IsLayoutIsolated)
                 return;

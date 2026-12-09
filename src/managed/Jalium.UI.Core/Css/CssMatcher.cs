@@ -216,7 +216,7 @@ internal static partial class CssMatcher
                 if (!evaluateStates && CssCompound.ToStateMask(pseudo) != CssStateMask.None) continue;
                 if (!(pseudo is CssPseudoClass.Scope or CssPseudoClass.NestingScope ? ReferenceEquals(element, context.Scope ?? Root(element)) :
                     pseudo == CssPseudoClass.RelativeAnchor ? ReferenceEquals(element, context.RelativeAnchor) :
-                    pseudo is >= CssPseudoClass.Empty and <= CssPseudoClass.OnlyOfType ? EvaluateStructural(element, pseudo) : CssPseudoStates.Evaluate(element, pseudo)))
+                    pseudo is >= CssPseudoClass.Empty and <= CssPseudoClass.OnlyOfType ? EvaluateStructural(element, pseudo, context) : CssPseudoStates.Evaluate(element, pseudo)))
                 {
                     return false;
                 }

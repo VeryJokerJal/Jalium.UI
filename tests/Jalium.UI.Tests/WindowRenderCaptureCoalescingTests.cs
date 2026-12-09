@@ -23,7 +23,7 @@ public sealed class WindowRenderCaptureCoalescingTests
         Write(setup.Window, "_nativeWindowHidden", true);
         setup.Content.Value = 1000;
         setup.Content.InvalidateVisual();
-        Invoke(setup.Window, "OnFrameStarting");
+        Invoke(setup.Window, "OnFrameReady");
         Dispatcher.GetForCurrentThread().ProcessQueue();
         Assert.Null(Read(setup.Window, "_rtPendingFrame"));
         Assert.Equal(1L, Read(setup.Window, "_rtRecordedFrameCount"));
@@ -289,6 +289,7 @@ public sealed class WindowRenderCaptureCoalescingTests
         Write(window, "_renderThread", new Thread(static () => { }));
         Write(window, "_rtActive", true);
         Write(window, "<Handle>k__BackingField", new nint(0x6191));
+        Write(window, "_nativeWindowHidden", false);
         try
         {
             window.ForceRenderFrame();

@@ -163,6 +163,14 @@ internal sealed class DependencyValueStore
         set => _secondEntry.StoragePayload = value;
     }
 
+    // Expansion leaves the second slot's property index free. Its bits
+    // summarize the property indices in the overflow array modulo 32.
+    private int OverflowPropertyBits
+    {
+        get => _secondEntry.PropertyIndex;
+        set => _secondEntry.PropertyIndex = value;
+    }
+
     internal int Count => _count;
 
     // Coercion can reject a tentative property write. Snapshot only that
@@ -290,6 +298,16 @@ internal sealed class DependencyValueStore
         }
         value = GetLayerValue(values, layer.Value);
         return true;
+    }
+
+    internal bool HasOnlyLayerValue(DependencyProperty property, LayerMask layer, object? value)
+    {
+        var index = FindIndex(property);
+        if (index < 0)
+            return false;
+
+        ref readonly var entry = ref GetEntry(index);
+        return entry.Mask == layer && ReferenceEquals(entry.EffectiveValue, value);
     }
 
     internal void SetLayer(
@@ -441,6 +459,11 @@ internal sealed class DependencyValueStore
             return _count == 2 && _secondEntry.PropertyIndex == propertyIndex ? 1 : -1;
         }
 
+        // A cleared bit rules out the property. Collisions and removed entries
+        // can leave bits set, so a hit still requires an exact lookup.
+        if ((OverflowPropertyBits & (1 << propertyIndex)) == 0)
+            return -1;
+
         var entries = ExpandedEntries;
         int overflowCount = _count - 1;
         if (_count <= BinarySearchThreshold)
@@ -476,6 +499,7 @@ internal sealed class DependencyValueStore
             promoted[0] = _secondEntry;
             _secondEntry = default;
             ExpandedEntries = promoted;
+            OverflowPropertyBits = 1 << promoted[0].PropertyIndex;
             _expanded = true;
             return;
         }
@@ -506,6 +530,7 @@ internal sealed class DependencyValueStore
         if (!_expanded)
             return ref GetEntry(_count++);
 
+        OverflowPropertyBits |= 1 << propertyIndex;
         var entries = ExpandedEntries;
         int insertion = _count - 1;
         while (insertion > 0 && entries[insertion - 1].PropertyIndex > propertyIndex)

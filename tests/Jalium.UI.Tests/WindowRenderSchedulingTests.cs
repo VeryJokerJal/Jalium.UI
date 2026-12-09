@@ -3,9 +3,11 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Jalium.UI.Controls;
+using Jalium.UI.Controls.Primitives;
 using Jalium.UI.Interop;
 using Jalium.UI.Media;
 using Jalium.UI.Media.Rendering;
+using Jalium.UI.Rendering;
 
 namespace Jalium.UI.Tests;
 
@@ -80,7 +82,7 @@ public class WindowRenderSchedulingTests
     }
 
     [Fact]
-    public void Window_InvalidateWindow_WhenCompositionTargetIsUncapped_BanksDirtyUntilFrameStarting()
+    public void Window_InvalidateWindow_BanksDirtyUntilFrameReady()
     {
         var window = new Window
         {
@@ -90,6 +92,7 @@ public class WindowRenderSchedulingTests
 
         SetPrivateField(window, "_dispatcher", Dispatcher.GetForCurrentThread());
         SetPrivateField(window, "<Handle>k__BackingField", new nint(0x2104));
+        SetPrivateField(window, "_nativeWindowHidden", false);
 
         EventHandler noop = static (_, _) => { };
         CompositionTarget.Rendering += noop;
@@ -102,7 +105,7 @@ public class WindowRenderSchedulingTests
             Assert.False(HasRenderFlag(window, RenderFlag_Scheduled));
             Assert.True(HasRenderFlag(window, RenderFlag_DirtyBetween));
 
-            InvokePrivateMethod(window, "OnFrameStarting");
+            InvokePrivateMethod(window, "OnFrameReady");
 
             Assert.True(HasRenderFlag(window, RenderFlag_Scheduled));
             Assert.False(HasRenderFlag(window, RenderFlag_DirtyBetween));
@@ -113,6 +116,96 @@ public class WindowRenderSchedulingTests
             CompositionTarget.Rendering -= noop;
             SetPrivateField(window, "<Handle>k__BackingField", nint.Zero);
             GetPrivateField<Timer?>(window, "_renderThrottleTimer")?.Dispose();
+        }
+    }
+
+    [Fact]
+    public void HiddenWindowBanksDamageAfterAScheduledCallbackAndResumesOnShow()
+    {
+        var window = new Window { Width = 300, Height = 200 };
+        nint handle = new(0x2218);
+        SetPrivateField(window, "_dispatcher", Dispatcher.GetForCurrentThread());
+        SetPrivateField(window, "<Handle>k__BackingField", handle);
+        SetPrivateField(window, "_nativeWindowHidden", false);
+        var native = new RenderTargetTestNative { BeginDrawResult = (int)JaliumResult.InvalidState };
+        using var renderTarget = CreateRenderTarget(native, 300, 200, handle);
+        SetPrivateProperty(window, "RenderTarget", renderTarget);
+        try
+        {
+            window.InvalidateWindow();
+            InvokePrivateMethod(window, "OnFrameReady");
+            Assert.True(HasRenderFlag(window, RenderFlag_Scheduled));
+
+            SetPrivateField(window, "_nativeWindowHidden", true);
+            InvokePrivateMethod(window, "ProcessRender");
+            Assert.False(HasRenderFlag(window, RenderFlag_Scheduled));
+            Assert.True(HasRenderFlag(window, RenderFlag_DirtyBetween));
+            Assert.Equal(0, native.BeginDrawCalls);
+
+            SetPrivateField(window, "_fullInvalidation", false);
+            window.AddDirtyRect(new Rect(1, 1, 20, 20));
+            window.AddDirtyRect(new Rect(30, 30, 20, 20));
+            window.InvalidateWindow();
+            InvokePrivateMethod(window, "OnFrameReady");
+            Assert.False(HasRenderFlag(window, RenderFlag_Scheduled));
+            Assert.True(HasRenderFlag(window, RenderFlag_DirtyBetween));
+            Assert.True(GetPrivateField<bool>(window, "_fullInvalidation"));
+            Assert.Empty(GetPrivateField<List<Rect>>(window, "_dirtyFreeRects"));
+
+            SetPrivateField(window, "_nativeWindowHidden", false);
+            InvokePrivateMethod(window, "OnFrameReady");
+            Assert.True(HasRenderFlag(window, RenderFlag_Scheduled));
+        }
+        finally
+        {
+            SetPrivateField(window, "<Handle>k__BackingField", nint.Zero);
+            SetPrivateField(window, "_renderState", 0);
+            GetPrivateField<Timer?>(window, "_renderThrottleTimer")?.Dispose();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Window_AnimationInvalidationsAreScheduledInTheCurrentFrame(bool dirtyBeforeAnimation)
+    {
+        var window = new Window { Width = 300, Height = 200 };
+        SetPrivateField(window, "_dispatcher", Dispatcher.GetForCurrentThread());
+        SetPrivateField(window, "<Handle>k__BackingField", new nint(0x2104));
+        SetPrivateField(window, "_nativeWindowHidden", false);
+        var native = new RenderTargetTestNative();
+        using var renderTarget = CreateRenderTarget(native, 300, 200, window.Handle);
+        SetPrivateProperty(window, "RenderTarget", renderTarget);
+
+        bool ranAnimation = false;
+        bool renderScheduledDuringAnimation = false;
+        EventHandler tick = (_, _) =>
+        {
+            ranAnimation = true;
+            window.InvalidateWindow();
+            window.InvalidateWindow();
+            renderScheduledDuringAnimation = HasRenderFlag(window, RenderFlag_Scheduled);
+        };
+        InvokePrivateMethod(window, "SetFrameStartingSubscription", true);
+        CompositionTarget.Rendering += tick;
+        try
+        {
+            if (dirtyBeforeAnimation)
+                window.InvalidateWindow();
+
+            typeof(CompositionTarget).GetMethod("RaiseRendering", BindingFlags.Static | BindingFlags.NonPublic)!
+                .Invoke(null, null);
+
+            Assert.True(ranAnimation);
+            Assert.False(renderScheduledDuringAnimation);
+            Assert.True(HasRenderFlag(window, RenderFlag_Scheduled));
+            Assert.False(HasRenderFlag(window, RenderFlag_DirtyBetween));
+        }
+        finally
+        {
+            CompositionTarget.Rendering -= tick;
+            InvokePrivateMethod(window, "SetFrameStartingSubscription", false);
+            SetPrivateField(window, "<Handle>k__BackingField", nint.Zero);
         }
     }
 
@@ -565,6 +658,7 @@ public class WindowRenderSchedulingTests
         var window = new Window { Width = 300, Height = 200 };
         SetPrivateField(window, "_dispatcher", Dispatcher.GetForCurrentThread());
         SetPrivateField(window, "<Handle>k__BackingField", new nint(0x2120));
+        SetPrivateField(window, "_nativeWindowHidden", false);
         var native = new RenderTargetTestNative();
         using var renderTarget = CreateRenderTarget(native, 300, 200, new nint(0x2120));
         SetPrivateProperty(window, "RenderTarget", renderTarget);
@@ -586,7 +680,7 @@ public class WindowRenderSchedulingTests
             // These assertions happen while _isSizing is still true: the latest
             // WM_SIZE must already be eligible for a frame before EXITSIZEMOVE.
             Assert.True(HasRenderFlag(window, RenderFlag_DirtyBetween));
-            InvokePrivateMethod(window, "OnFrameStarting");
+            InvokePrivateMethod(window, "OnFrameReady");
             Assert.True(HasRenderFlag(window, RenderFlag_Scheduled));
             Assert.False(HasRenderFlag(window, RenderFlag_DirtyBetween));
 
@@ -848,6 +942,40 @@ public class WindowRenderSchedulingTests
     }
 
     [Fact]
+    public void Window_FailedFrameMergesCapturedAndNewDirtyBounds()
+    {
+        var window = new Window();
+        var element = new FrameworkElement();
+        element.Measure(new Size(80, 80));
+        element.Arrange(new Rect(10, 15, 40, 30));
+        var originalBounds = element.GetDirtyRenderBounds();
+        var lastPainted = new Rect(5, 8, 40, 30);
+        var capturedRect = new Rect(2, 4, 6, 8);
+        var newRect = new Rect(3, 5, 7, 9);
+        element.LastDirtyBounds = lastPainted;
+        window.AddDirtyElement(element, capturedRect);
+        InvokePrivateMethod(window, "SwapDirtyForFrame");
+
+        element.Arrange(new Rect(20, 25, 40, 30));
+        element.LastDirtyBounds = element.GetDirtyRenderBounds();
+        window.AddDirtyElement(element, newRect);
+        InvokePrivateMethod(window, "MergeBackFrameDirty");
+
+        var dirtyElements = GetPrivateField<IDictionary>(window, "_dirtyElements");
+        var entry = Assert.IsAssignableFrom<object>(dirtyElements[element]);
+        Assert.Equal(originalBounds, GetPrivateField<Rect>(entry, "PreLayoutBounds"));
+        Assert.Equal(lastPainted, GetPrivateField<Rect>(entry, "PrevPaintedBounds"));
+        Assert.Equal(new[] { newRect, capturedRect }, GetPrivateField<List<Rect>>(entry, "PreciseLocalRects"));
+        Assert.Empty(GetPrivateField<IDictionary>(window, "_frameDirtyElements"));
+
+        window.AddDirtyElement(element);
+        window.AddDirtyElement(element, newRect);
+        entry = Assert.IsAssignableFrom<object>(dirtyElements[element]);
+        Assert.Null(GetPrivateField<List<Rect>?>(entry, "PreciseLocalRects"));
+        Assert.Equal(lastPainted, GetPrivateField<Rect>(entry, "PrevPaintedBounds"));
+    }
+
+    [Fact]
     public void Window_FullLayout_AlwaysClearsDirtyRectElisionAfterLayoutFailure()
     {
         var window = new Window
@@ -869,6 +997,94 @@ public class WindowRenderSchedulingTests
         Assert.Contains(lateRect, GetPrivateField<List<Rect>>(window, "_dirtyFreeRects"));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Window_RealizedRowDisplacementRepaintsVisibleOldAndNewBounds(bool clipToBounds)
+    {
+        var panel = new VirtualizingStackPanel { ClipToBounds = clipToBounds };
+        var row = new Border();
+        panel.Children.Add(row);
+        var size = new Size(320, 240);
+        var window = new Window { Width = size.Width, Height = size.Height, Content = panel };
+        window.Measure(size);
+        window.Arrange(new Rect(size));
+        panel.Measure(new Size(160, 80));
+        panel.Arrange(new Rect(35, 100, 160, 80));
+        row.Measure(new Size(160, 24));
+        row.Arrange(new Rect(0, -12, 160, 24));
+        Assert.Same(window, row.GetWindowHostOrNull());
+
+        var viewport = panel.GetDirtyRenderBounds();
+        var before = row.GetDirtyRenderBounds();
+        Assert.True(before.Top < viewport.Top && before.Bottom > viewport.Top);
+        var visibleBefore = clipToBounds ? Rect.Intersect(before, viewport) : before;
+        var dirtyElements = GetPrivateField<IDictionary>(window, "_dirtyElements");
+        var freeRects = GetPrivateField<List<Rect>>(window, "_dirtyFreeRects");
+        window.AddDirtyElement(row);
+        InvokePrivateMethod(window, "ComputeDirtyRegions", dirtyElements, freeRects);
+        Assert.Equal(visibleBefore, row.LastDirtyBounds);
+        dirtyElements.Clear();
+        freeRects.Clear();
+
+        row.InvalidateArrange();
+        row.Arrange(new Rect(0, 8, 160, 24));
+        var after = row.GetDirtyRenderBounds();
+        Assert.Equal(visibleBefore, Assert.Single(freeRects));
+        var final = InvokePrivateMethod<DirtyRegionAggregator>(
+            window, "ComputeDirtyRegions", dirtyElements, freeRects);
+        Assert.Equal(Rect.Union(visibleBefore, after), final.GetBoundingBox());
+        Assert.Equal(after, row.LastDirtyBounds);
+
+        dirtyElements.Clear();
+        freeRects.Clear();
+        row.InvalidateArrange();
+        row.Arrange(new Rect(0, -32, 160, 24));
+        var outside = row.GetDirtyRenderBounds();
+        var visibleOutside = clipToBounds ? Rect.Intersect(outside, viewport) : outside;
+        Assert.Equal(after, Assert.Single(freeRects));
+        final = InvokePrivateMethod<DirtyRegionAggregator>(
+            window, "ComputeDirtyRegions", dirtyElements, freeRects);
+        Assert.Equal(Rect.Union(after, visibleOutside), final.GetBoundingBox());
+        Assert.Equal(visibleOutside, row.LastDirtyBounds);
+    }
+
+    [Fact]
+    public void Window_ViewportDamageCoversResizedRowAndItsChildren()
+    {
+        var child = new Border();
+        var row = new Border { Child = child };
+        var viewport = new VirtualizingStackPanel { ClipToBounds = true };
+        viewport.Children.Add(row);
+        var size = new Size(320, 240);
+        var window = new Window { Width = size.Width, Height = size.Height, Content = viewport };
+        window.Measure(size);
+        window.Arrange(new Rect(size));
+        viewport.Arrange(new Rect(35, 65, 160, 80));
+        row.Arrange(new Rect(0, -12, 160, 30));
+        var before = child.GetDirtyRenderBounds();
+        var rects = GetPrivateField<List<Rect>>(window, "_dirtyFreeRects");
+        rects.Clear();
+
+        var damage = Assert.IsType<UIElement.LayoutViewportDamage>(viewport.InvalidateArrangedChildrenViewport());
+        row.ArrangeInViewport(new Rect(0, 9, 145, 42), damage);
+
+        Assert.Equal(new Size(145, 42), child.RenderSize);
+        Assert.NotEqual(before, child.GetDirtyRenderBounds());
+        Assert.Equal(viewport.GetScreenBounds(), Assert.Single(rects));
+
+        var dirtyElements = GetPrivateField<IDictionary>(window, "_dirtyElements");
+        dirtyElements.Clear();
+        rects.Clear();
+        child.RenderTransform = new TranslateTransform(80, 0);
+        var entry = Assert.IsAssignableFrom<object>(dirtyElements[child]);
+        Assert.Equal(viewport.GetScreenBounds(), GetPrivateField<Rect>(entry, "PrevPaintedBounds"));
+
+        rects.Clear();
+        row.Arrange(new Rect(0, 20, 140, 48));
+        Assert.NotEmpty(rects);
+    }
+
     [Fact]
     public void Window_BackBufferConvergence_IsOnlyRequiredForPartialD3D12Targets()
     {
@@ -878,15 +1094,17 @@ public class WindowRenderSchedulingTests
         Assert.False(Window.RequiresBackBufferConvergence(RenderBackend.Software, supportsPartialPresentation: true));
     }
 
-    [Fact]
-    public void Window_BackBufferConvergence_DebouncesNormalActivity_ButNotLiveResize()
+    [Theory]
+    [InlineData(4, 8, 32)]
+    [InlineData(6, 12, 32)]
+    [InlineData(16, 32, 48)]
+    [InlineData(33, 50, 50)]
+    public void Window_BackBufferConvergence_UsesScrollCadenceAndKeepsLiveResizeImmediate(
+        int frameIntervalMs, int expectedNormalDelay, int expectedScrollDelay)
     {
-        int normalDelay = Window.ComputeBackBufferConvergenceDelayMs(isSizing: false);
-        int liveResizeDelay = Window.ComputeBackBufferConvergenceDelayMs(isSizing: true);
-
-        Assert.InRange(normalDelay, 8, 50);
-        Assert.Equal(1, liveResizeDelay);
-        Assert.True(normalDelay > liveResizeDelay);
+        Assert.Equal(expectedNormalDelay, Window.ComputeBackBufferConvergenceDelayMs(frameIntervalMs, isSizing: false));
+        Assert.Equal(expectedScrollDelay, Window.ComputeBackBufferConvergenceDelayMs(frameIntervalMs, isSizing: false, scrollFrame: true));
+        Assert.Equal(1, Window.ComputeBackBufferConvergenceDelayMs(frameIntervalMs, isSizing: true, scrollFrame: true));
     }
 
     [Fact]
@@ -898,10 +1116,198 @@ public class WindowRenderSchedulingTests
         SetPrivateProperty(window, "RenderTarget", renderTarget);
         SetPrivateField(window, "_isSizing", true);
 
-        InvokePrivateMethod(window, "HandlePresentedFrameFlush", false);
+        InvokePrivateMethod(window, "HandlePresentedFrameFlush", false, false);
 
         Assert.Equal(1, GetPrivateField<int>(window, "_partialPresentsToFlush"));
-        Assert.Equal(1, Window.ComputeBackBufferConvergenceDelayMs(isSizing: true));
+        Assert.Equal(1, Window.ComputeBackBufferConvergenceDelayMs(CompositionTarget.FrameIntervalMs, isSizing: true));
+    }
+
+    [Fact]
+    public void Window_ConvergenceFrameClockWakeBeforeDeadline_KeepsFlushArmed()
+    {
+        var window = new Window { Width = 300, Height = 200 };
+        window.Measure(new Size(300, 200));
+        window.Arrange(new Rect(0, 0, 300, 200));
+        var native = new RenderTargetTestNative { BeginDrawResult = (int)JaliumResult.InvalidState };
+        using var renderTarget = CreateRenderTarget(native, 300, 200, new nint(0x2132));
+        SetPrivateProperty(window, "RenderTarget", renderTarget);
+        SetPrivateField(window, "_fullInvalidation", false);
+        GetPrivateField<IDictionary>(window, "_dirtyElements").Clear();
+        GetPrivateField<List<Rect>>(window, "_dirtyFreeRects").Clear();
+        InvokePrivateMethod(window, "HandlePresentedFrameFlush", false, false);
+
+        long future = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency;
+        SetPrivateField(window, "_backBufferConvergenceDeadline", future);
+        InvokePrivateMethod(window, "RenderFrame");
+
+        Assert.Equal(1, GetPrivateField<int>(window, "_partialPresentsToFlush"));
+        Assert.Equal(0, native.BeginDrawCalls);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void Window_ScrollActivity_PostsEarlyOnlyAfterADisplayInterval(bool recentFrame, bool thumbDrag)
+    {
+        var window = new Window { Width = 300, Height = 200 };
+        var hwnd = new nint(0x2134);
+        using var renderTarget = CreateRenderTarget(new RenderTargetTestNative(), 300, 200, hwnd);
+        SetPrivateField(window, "_dispatcher", Dispatcher.GetForCurrentThread());
+        SetPrivateField(window, "<Handle>k__BackingField", hwnd);
+        SetPrivateField(window, "_nativeWindowHidden", false);
+        SetPrivateProperty(window, "RenderTarget", renderTarget);
+        if (recentFrame)
+        {
+            // Keep the test inside the interval even if the test thread is interrupted.
+            long futureStart = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency;
+            SetPrivateField(window, "_lastRenderFrameStart", futureStart);
+        }
+
+        try
+        {
+            if (thumbDrag)
+            {
+                var viewer = new ScrollViewer();
+                var target = new WeakReference<ScrollViewer>(viewer);
+                window.QueueScrollDragCommit(target);
+                window.QueueScrollDragCommit(target);
+                Assert.Single(GetPrivateField<Queue<WeakReference<ScrollViewer>>>(window, "_scrollDragCommits"));
+            }
+            else
+            {
+                window.NoteScrollOffsetChanged();
+                window.NoteScrollOffsetChanged();
+                Assert.NotEqual(0, GetPrivateField<long>(window, "_lastScrollOffsetChange"));
+            }
+
+            Assert.Equal(!recentFrame, HasRenderFlag(window, RenderFlag_Scheduled));
+            Assert.Equal(recentFrame, HasRenderFlag(window, RenderFlag_DirtyBetween));
+        }
+        finally
+        {
+            SetPrivateField(window, "<Handle>k__BackingField", nint.Zero);
+            SetPrivateProperty(window, "RenderTarget", null);
+        }
+    }
+
+    [Fact]
+    public void Window_ScrollOffsetChange_RequestsMetalFrameWithoutAScrollBarInvalidation()
+    {
+        var window = new Window { Width = 300, Height = 200 };
+        var handle = new nint(0x2134);
+        using var renderTarget = new RenderTarget(RenderBackend.Metal, new nint(0x1234),
+            NativeSurfaceDescriptor.ForMacOSView(handle), 300, 200, false, new RenderTargetTestNative());
+        SetPrivateField(window, "<Handle>k__BackingField", handle);
+        SetPrivateField(window, "_nativeWindowHidden", false);
+        SetPrivateProperty(window, "RenderTarget", renderTarget);
+
+        try
+        {
+            window.NoteScrollOffsetChanged();
+
+            Assert.True(HasRenderFlag(window, RenderFlag_DirtyBetween));
+            Assert.False(HasRenderFlag(window, RenderFlag_Scheduled));
+        }
+        finally
+        {
+            SetPrivateField(window, "<Handle>k__BackingField", nint.Zero);
+            SetPrivateProperty(window, "RenderTarget", null);
+        }
+    }
+
+    [Fact]
+    public void Window_ThumbDrag_AppliesLatestContentOffsetBeforeDrawing()
+    {
+        ScrollBarTemplateTestHelper.Register();
+        try
+        {
+            var content = new Border { Height = 1200 };
+            var viewer = new ScrollViewer
+            {
+                Content = content,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Visible,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+            };
+            var size = new Size(300, 200);
+            var window = new Window { Width = size.Width, Height = size.Height, Content = viewer };
+            window.Measure(size);
+            window.Arrange(new Rect(size));
+            var bar = GetPrivateField<ScrollBar>(viewer, "_verticalScrollBar");
+            Assert.True(viewer.ScrollableHeight >= 300);
+            double initialTop = ((Visual)content).TransformToAncestor(viewer).Transform(new Point(0, 0)).Y;
+            var hwnd = new nint(0x2133);
+            var native = new RenderTargetTestNative
+            {
+                BeginDrawResult = (int)JaliumResult.InvalidState,
+                OnBeginDraw = () =>
+                {
+                    Assert.Equal(300, viewer.VerticalOffset, 3);
+                    var top = ((Visual)content).TransformToAncestor(viewer).Transform(new Point(0, 0)).Y;
+                    Assert.Equal(initialTop - 300, top, 3);
+                }
+            };
+            using var renderTarget = CreateRenderTarget(native, 300, 200, hwnd);
+            SetPrivateProperty(window, "RenderTarget", renderTarget);
+            SetPrivateField(window, "<Handle>k__BackingField", hwnd);
+            try
+            {
+                bar.RaiseEvent(new ScrollEventArgs(ScrollBar.ScrollEvent, ScrollEventType.ThumbTrack, 100) { Source = bar });
+                bar.RaiseEvent(new ScrollEventArgs(ScrollBar.ScrollEvent, ScrollEventType.ThumbTrack, 300) { Source = bar });
+                Assert.Equal(0, viewer.VerticalOffset, 3);
+
+                window.ForceRenderFrame();
+
+                Assert.Equal(1, native.BeginDrawCalls);
+            }
+            finally
+            {
+                SetPrivateField(window, "<Handle>k__BackingField", nint.Zero);
+                SetPrivateProperty(window, "RenderTarget", null);
+            }
+        }
+        finally
+        {
+            ScrollBarTemplateTestHelper.Reset();
+        }
+    }
+
+    [RequiresBackendFact(RenderBackend.Software)]
+    public void Window_OnlyReplaysInvalidationsThatSurviveTheFrameSnapshot()
+    {
+        using var context = RenderContext.CreateRasterizerContext();
+        using var renderTarget = context.CreateOffscreenRenderTarget(300, 200);
+        var element = new InvalidateOnMeasureElement();
+        var window = new InvalidateOnRenderWindow { Width = 300, Height = 200, Content = element };
+        PrepareWindowForLayout(window);
+        SetPrivateProperty(window, "RenderTarget", renderTarget);
+
+        try
+        {
+            window.ForceRenderFrame();
+            SetPrivateField(window, "<Handle>k__BackingField", new nint(0x2135));
+
+            element.InvalidateMeasure();
+            SetPrivateField(window, "_renderState", 0);
+            int measuresBefore = element.MeasureCount;
+            window.ForceRenderFrame();
+            Assert.True(element.MeasureCount > measuresBefore);
+            Assert.False(HasRenderFlag(window, RenderFlag_DirtyBetween));
+
+            element.InvalidateMeasure();
+            SetPrivateField(window, "_renderState", 0);
+            window.DuringRender = element.InvalidateVisual;
+            window.ForceRenderFrame();
+            Assert.True(HasRenderFlag(window, RenderFlag_DirtyBetween));
+            Assert.Contains(element, GetPrivateField<IDictionary>(window, "_dirtyElements").Keys.Cast<object>());
+        }
+        finally
+        {
+            SetPrivateField(window, "<Handle>k__BackingField", nint.Zero);
+            InvokePrivateMethod(window, "ReleaseDrawingContextBeforeRenderTargetDisposal", true);
+            SetPrivateProperty(window, "RenderTarget", null);
+        }
     }
 
     [Fact]
@@ -918,7 +1324,7 @@ public class WindowRenderSchedulingTests
         SetPrivateField(window, "_dirtyHistoryIndex", 1);
         SetPrivateField(window, "_partialPresentsToFlush", 1);
 
-        InvokePrivateMethod(window, "HandlePresentedFrameFlush", true);
+        InvokePrivateMethod(window, "HandlePresentedFrameFlush", true, false);
 
         Assert.Equal(0, GetPrivateField<int>(window, "_partialPresentsToFlush"));
         Assert.Equal(0, window.DirtyHistoryIndexForTests);
@@ -938,7 +1344,7 @@ public class WindowRenderSchedulingTests
         history[0] = fullWindow;
         SetPrivateField(window, "_partialPresentsToFlush", 2);
 
-        InvokePrivateMethod(window, "HandlePresentedFrameFlush", true);
+        InvokePrivateMethod(window, "HandlePresentedFrameFlush", true, false);
 
         Assert.Equal(1, GetPrivateField<int>(window, "_partialPresentsToFlush"));
         Assert.Same(fullWindow, history[0]);
@@ -1272,6 +1678,25 @@ public class WindowRenderSchedulingTests
         public void InvokeOnRender(RenderTarget renderTarget) => OnRender(renderTarget);
 
         protected override void OnRender(RenderTarget renderTarget) => Close();
+    }
+
+    private sealed class InvalidateOnRenderWindow : Window
+    {
+        internal Action? DuringRender { get; set; }
+
+        protected override void OnRender(RenderTarget renderTarget) => DuringRender?.Invoke();
+    }
+
+    private sealed class InvalidateOnMeasureElement : FrameworkElement
+    {
+        internal int MeasureCount { get; private set; }
+
+        protected override Size MeasureOverride(Size availableSize)
+        {
+            MeasureCount++;
+            InvalidateVisual();
+            return new Size(40, 40);
+        }
     }
 
     private sealed class CloseOnMeasureElement : FrameworkElement

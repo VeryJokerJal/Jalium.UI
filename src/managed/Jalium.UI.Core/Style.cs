@@ -703,7 +703,6 @@ public class Setter : SetterBase, ISupportInitialize
     /// 镜像进 StyleSetter 层的结果值。一个 Setter 实例一个 shadow DP，跨元素靠 attached 值天然隔离。
     /// </summary>
     private DependencyProperty? _bindingShadowProperty;
-    private readonly object _bindingShadowGate = new();
     private static int s_styleSetterBindingPropertyCounter;
 
     private sealed class BindingSetterState
@@ -714,17 +713,18 @@ public class Setter : SetterBase, ISupportInitialize
         public required Action<DependencyProperty, object?, object?> Handler { get; init; }
     }
 
-    private readonly ConditionalWeakTable<DependencyObject, BindingSetterState> _bindingStates = new();
+    private ConditionalWeakTable<DependencyObject, BindingSetterState>? _bindingStates;
     private static readonly ConditionalWeakTable<DependencyObject,
         Dictionary<(DependencyProperty Property, DependencyObject.LayerValueSource Source), Setter>>
         s_activeBindingSetters = new();
 
-    private DependencyProperty GetBindingShadowProperty()
+    private DependencyProperty GetBindingShadowProperty(
+        ConditionalWeakTable<DependencyObject, BindingSetterState> bindingStates)
     {
         if (_bindingShadowProperty != null)
             return _bindingShadowProperty;
 
-        lock (_bindingShadowGate)
+        lock (bindingStates)
         {
             return _bindingShadowProperty ??= DependencyProperty.RegisterAttached(
                 $"_StyleSetterBindingValue{Interlocked.Increment(ref s_styleSetterBindingPropertyCounter)}",
@@ -739,13 +739,15 @@ public class Setter : SetterBase, ISupportInitialize
         DependencyProperty actualProperty,
         BindingBase binding, DependencyObject.LayerValueSource source)
     {
-        if (_bindingStates.TryGetValue(target, out var existing))
+        // Constant and resource setters never need a binding table.
+        var bindingStates = LazyInitializer.EnsureInitialized(ref _bindingStates, static () => new());
+        if (bindingStates.TryGetValue(target, out var existing))
         {
             PublishBindingValue(target, existing);
             return;
         }
 
-        var shadowProperty = GetBindingShadowProperty();
+        var shadowProperty = GetBindingShadowProperty(bindingStates);
 
         BindingSetterState? state = null;
         Action<DependencyProperty, object?, object?> handler = (changedProperty, _, _) =>
@@ -764,7 +766,7 @@ public class Setter : SetterBase, ISupportInitialize
             Handler = handler
         };
 
-        _bindingStates.Add(target, state);
+        bindingStates.Add(target, state);
         s_activeBindingSetters.GetOrCreateValue(target)[(actualProperty, source)] = this;
         target.PropertyChangedInternal += handler;
         target.SetBinding(shadowProperty, binding);
@@ -796,10 +798,11 @@ public class Setter : SetterBase, ISupportInitialize
 
     private void RemoveBindingValue(DependencyObject target)
     {
-        if (!_bindingStates.TryGetValue(target, out var state))
+        var bindingStates = Volatile.Read(ref _bindingStates);
+        if (bindingStates == null || !bindingStates.TryGetValue(target, out var state))
             return;
 
-        _bindingStates.Remove(target);
+        bindingStates.Remove(target);
         if (s_activeBindingSetters.TryGetValue(target, out var activeSetters) &&
             activeSetters.TryGetValue((state.TargetProperty, state.Source), out var activeSetter) &&
             ReferenceEquals(activeSetter, this))

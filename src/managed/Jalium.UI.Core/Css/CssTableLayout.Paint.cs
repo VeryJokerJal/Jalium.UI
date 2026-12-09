@@ -31,8 +31,17 @@ internal sealed partial class CssTableLayout
         if (visual is not FrameworkElement element || Assigned(element) is not { } state) return false;
         if (state.Caption) return false;
         if (state.Cell) return state.Empty;
-        var regions = state.Regions.Select(rect => new Rect(rect.X - state.Bounds.X, rect.Y - state.Bounds.Y, rect.Width, rect.Height)).ToArray();
-        PaintBackground(element, context, new Rect(state.Bounds.Size), regions); return true;
+        var assignedRegions = state.Regions;
+        if (assignedRegions.Length == 0) return true;
+
+        var regions = new Rect[assignedRegions.Length];
+        var bounds = state.Bounds;
+        for (var index = 0; index < regions.Length; index++)
+        {
+            var rect = assignedRegions[index];
+            regions[index] = new Rect(rect.X - bounds.X, rect.Y - bounds.Y, rect.Width, rect.Height);
+        }
+        PaintBackground(element, context, new Rect(bounds.Size), regions); return true;
     }
 
     internal static void PaintColumns(Visual visual, DrawingContext context)

@@ -10,6 +10,17 @@ internal sealed class MouseWheelGestureRouting
     private readonly List<WeakReference<UIElement>> _ancestors = [];
     private bool _retired;
 
+    internal bool UsesEstablishedRoute(MouseWheelPhase phase, MouseWheelPhase momentumPhase) =>
+        _target is not null && !_retired &&
+        (phase != MouseWheelPhase.None || momentumPhase != MouseWheelPhase.None) &&
+        !StartsGesture(phase);
+
+    internal bool HasTargetInSubtree(UIElement subtree) =>
+        _target?.TryGetTarget(out var target) == true && IsWithin(target, subtree);
+
+    private static bool StartsGesture(MouseWheelPhase phase) =>
+        (phase & (MouseWheelPhase.Began | MouseWheelPhase.MayBegin)) != 0;
+
     internal UIElement? ResolveTarget(UIElement proposed, UIElement root, MouseWheelPhase phase, MouseWheelPhase momentumPhase)
     {
         if (phase == MouseWheelPhase.None && momentumPhase == MouseWheelPhase.None)
@@ -19,8 +30,7 @@ internal sealed class MouseWheelGestureRouting
             return proposed;
         }
 
-        bool begins = (phase & (MouseWheelPhase.Began | MouseWheelPhase.MayBegin)) != 0;
-        if (begins)
+        if (StartsGesture(phase))
         {
             _retired = false;
             Remember(proposed, root);
@@ -71,10 +81,32 @@ internal sealed class MouseWheelGestureRouting
             MouseButtonState.Released, MouseButtonState.Released, ModifierKeys.None, Environment.TickCount,
             MouseWheelPhase.Cancelled, MouseWheelPhase.None), current);
 
-    internal void ClearWithin(UIElement root)
+    internal void OnSubtreeDetached(UIElement subtree, UIElement window)
     {
-        if (_target != null && _target.TryGetTarget(out var target) && IsWithin(target, root))
-        { Clear(); _retired = true; }
+        if (_target?.TryGetTarget(out var target) != true || !IsWithin(target, subtree))
+            return;
+
+        // A virtualized leaf can leave the tree while its scroll viewer is
+        // still handling the gesture. Keep using the original viewer for
+        // remaining packets, including native momentum.
+        if (target is not ScrollViewer && !IsWithin(subtree, window))
+        {
+            for (int i = 0; i < _ancestors.Count; i++)
+            {
+                if (!_ancestors[i].TryGetTarget(out var ancestor) || ancestor is not ScrollViewer viewer)
+                    continue;
+                if (IsWithin(viewer, window))
+                {
+                    _target = _ancestors[i];
+                    _ancestors.RemoveRange(0, i + 1);
+                    return;
+                }
+                break;
+            }
+        }
+
+        Clear();
+        _retired = true;
     }
 
     private void Remember(UIElement target, UIElement root)

@@ -1,6 +1,7 @@
 using Jalium.UI;
 using Jalium.UI.Controls;
 using Jalium.UI.Data;
+using Jalium.UI.Markup;
 
 namespace Jalium.UI.Tests;
 
@@ -55,13 +56,81 @@ public class TemplateBindingPrecedenceTests
         Assert.Equal(BaseValueSource.ParentTemplate, DependencyPropertyHelper.GetValueSource(textBlock, TextBlock.TextProperty).BaseValueSource);
     }
 
-    private static ControlTemplate BuildTemplate()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InheritedContextRefresh_ReplacesCurrentValue(bool deferred)
+    {
+        var value = new string('a', 4);
+        var (parent, child) = CreateTemplatedControl(value, deferred);
+        Assert.Same(value, child.Text);
+
+        child.SetCurrentValue(TextBlock.TextProperty, "Temporary");
+        Assert.Equal("Temporary", child.Text);
+
+        parent.DataContext = new object();
+
+        Assert.Same(value, child.Text);
+        Assert.Equal(BaseValueSource.ParentTemplate,
+            DependencyPropertyHelper.GetValueSource(child, TextBlock.TextProperty).BaseValueSource);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InheritedContextRefresh_PreservesEqualSourceIdentityAndObservers(bool deferred)
+    {
+        var value = new string('a', 4);
+        var (parent, child) = CreateTemplatedControl(value, deferred);
+        int invalidations = 0;
+        child.ValueSourceInvalidatedInternal += property =>
+        {
+            if (property == TextBlock.TextProperty)
+                invalidations++;
+        };
+
+        var updatedValue = new string('a', 4);
+        parent.Tag = updatedValue;
+        Assert.Same(value, child.Text);
+
+        parent.DataContext = new object();
+
+        Assert.Same(updatedValue, child.Text);
+        Assert.True(invalidations > 0);
+
+        invalidations = 0;
+        parent.DataContext = new object();
+        Assert.True(invalidations > 0);
+    }
+
+    private static (Control Parent, TextBlock Child) CreateTemplatedControl(string value, bool deferred)
+    {
+        var parent = new TemplateProbeControl
+        {
+            Template = BuildTemplate(deferred),
+            DataContext = new object(),
+            Tag = value
+        };
+        parent.Measure(new Size(200, 50));
+        parent.Arrange(new Rect(0, 0, 200, 50));
+        return (parent, Assert.IsType<TextBlock>(parent.GetVisualChild(0)));
+    }
+
+    private static ControlTemplate BuildTemplate(bool deferred = false)
     {
         var template = new ControlTemplate(typeof(TemplateProbeControl));
         template.SetVisualTree(() =>
         {
             var text = new TextBlock();
-            text.SetTemplateBinding(TextBlock.TextProperty, FrameworkElement.TagProperty);
+            if (deferred)
+            {
+                text.SetBinding(TextBlock.TextProperty, new DeferredTemplateBinding(nameof(FrameworkElement.Tag)));
+            }
+            else
+            {
+                text.SetTemplateBinding(TextBlock.TextProperty, FrameworkElement.TagProperty);
+            }
+
             return text;
         });
         return template;

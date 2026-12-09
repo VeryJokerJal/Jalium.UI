@@ -657,7 +657,7 @@ public class EditorFeatureTests
                 _ => fallback,
             }
         };
-        var drawingContext = new PreviewRecordingDrawingContext();
+        var drawingContext = new TextRecordingDrawingContext();
 
         view.RenderSyntaxHighlightedPreviewLine(
             drawingContext,
@@ -669,9 +669,160 @@ public class EditorFeatureTests
             13,
             neutralBrush);
 
-        Assert.Contains(drawingContext.Texts, item => item.text == ">1 " && ReferenceEquals(item.brush, neutralBrush));
-        Assert.Contains(drawingContext.Texts, item => item.text == "alpha" && ReferenceEquals(item.brush, keywordBrush));
-        Assert.Contains(drawingContext.Texts, item => item.text == " beta" && ReferenceEquals(item.brush, stringBrush));
+        Assert.Contains(drawingContext.Texts, item => item.Text == ">1 " && ReferenceEquals(item.Foreground, neutralBrush));
+        Assert.Contains(drawingContext.Texts, item => item.Text == "alpha" && ReferenceEquals(item.Foreground, keywordBrush));
+        Assert.Contains(drawingContext.Texts, item => item.Text == " beta" && ReferenceEquals(item.Foreground, stringBrush));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EditorView_ReusesTextRunsUntilTheirDrawInputsChange(bool highlight)
+    {
+        var document = new TextDocument("alpha beta");
+        var keywordBrush = Brushes.Red;
+        var view = new EditorView
+        {
+            Document = document,
+            Highlighter = highlight ? new PreviewSyntaxHighlighter() : null,
+            ClassificationBrushResolver = (classification, fallback) =>
+                classification == TokenClassification.Keyword ? keywordBrush : fallback,
+        };
+        var caret = new CaretManager();
+        var selection = new SelectionManager();
+
+        FormattedText[] Draw(double size, Brush brush)
+        {
+            var context = new TextRecordingDrawingContext();
+            view.UpdateLayout("Cascadia Code", size);
+            view.Render(context, new Size(500, 40), caret, selection,
+                showLineNumbers: false, highlightCurrentLine: false,
+                brush, brush, brush, brush, brush, brush,
+                "Cascadia Code", size, FontWeights.Normal, FontStyles.Normal, suppressCaret: true);
+            return context.Texts.ToArray();
+        }
+
+        var first = Draw(14, Brushes.Black);
+        view.HorizontalOffset = 2;
+        var scrolled = Draw(14, Brushes.Black);
+        Assert.Equal(highlight ? 2 : 1, first.Length);
+        for (int i = 0; i < first.Length; i++)
+            Assert.Same(first[i], scrolled[i]);
+
+        keywordBrush = Brushes.Blue;
+        var recolored = Draw(14, Brushes.Green);
+        Assert.Same(highlight ? Brushes.Blue : Brushes.Green, recolored[0].Foreground);
+        Assert.Same(highlight ? Brushes.Red : Brushes.Black, first[0].Foreground);
+
+        document.Replace(0, 5, "delta");
+        var edited = Draw(14, Brushes.Green);
+        Assert.Equal(highlight ? "delta" : "delta beta", edited[0].Text);
+        Assert.Equal(highlight ? "alpha" : "alpha beta", first[0].Text);
+
+        var resized = Draw(18, Brushes.Green);
+        Assert.Equal(18, resized[0].FontSize);
+        Assert.Equal(14, edited[0].FontSize);
+    }
+
+    [Fact]
+    public void EditorView_LineNumberCacheIsSharedByBothGutterPassesAndTracksAppearance()
+    {
+        const string family = "Cascadia Code";
+        var view = new EditorView { Document = new TextDocument("alpha\nbeta"), ViewportHeight = 80 };
+        view.UpdateLayout(family, 14);
+        var caret = new CaretManager();
+        using var combined = new TextRecordingDrawingContext();
+        view.Render(combined, new Size(500, 80), caret, new SelectionManager(),
+            showLineNumbers: true, highlightCurrentLine: false, Brushes.Black, Brushes.Black,
+            Brushes.Black, Brushes.Red, Brushes.White, Brushes.White,
+            family, 14, FontWeights.Normal, FontStyles.Normal, suppressCaret: true);
+        var original = Assert.Single(combined.Texts, text => text.Text == "2");
+
+        view.VerticalOffset = 3;
+        using var gutter = new TextRecordingDrawingContext();
+        view.RenderLineNumbers(gutter, caret, Brushes.Black, Brushes.Red, family, 14);
+        Assert.Same(original, Assert.Single(gutter.Texts, text => text.Text == "2"));
+
+        view.UpdateLayout(family, 16);
+        using var updated = new TextRecordingDrawingContext();
+        view.RenderLineNumbers(updated, caret, Brushes.Black, Brushes.Blue, family, 16);
+        var changed = Assert.Single(updated.Texts, text => text.Text == "2");
+        Assert.Equal(16, changed.FontSize);
+        Assert.Same(Brushes.Blue, changed.Foreground);
+        Assert.Equal(14, original.FontSize);
+        Assert.Same(Brushes.Red, original.Foreground);
+    }
+
+    [Fact]
+    public void MinimapRenderer_LineStripsTrackPositionDocumentChangesAndSize()
+    {
+        var document = new TextDocument("abc\n  defgh");
+        var view = new EditorView { Document = document };
+        var renderer = new MinimapRenderer();
+
+        Rect[] Draw(Rect bounds)
+        {
+            using var context = new TextRecordingDrawingContext();
+            renderer.Render(context, document, view, null, bounds, Brushes.White, Brushes.Black, Brushes.Blue);
+            return context.Rectangles.Where(item => ReferenceEquals(item.Brush, Brushes.Black)).Select(item => item.Bounds).ToArray();
+        }
+
+        var first = Draw(new Rect(10, 3, 60, 100));
+        var moved = Draw(new Rect(30, 13, 60, 100));
+        Assert.Equal(2, first.Length);
+        Assert.Equal(new Rect(first[0].X + 20, first[0].Y + 10, first[0].Width, first[0].Height), moved[0]);
+
+        document.Replace(0, 3, " abcdef");
+        var edited = Draw(new Rect(30, 13, 60, 100));
+        Assert.True(edited[0].X > moved[0].X);
+        Assert.True(edited[0].Width > moved[0].Width);
+
+        var resized = Draw(new Rect(30, 13, 4, 120));
+        Assert.True(resized[0].Width < edited[0].Width);
+        Assert.True(resized[1].Y > edited[1].Y);
+    }
+
+    [Fact]
+    public void RegexHighlighter_RechecksOverlappingMatchAfterHigherPriorityRule()
+    {
+        var highlighter = new RegexSyntaxHighlighter();
+        highlighter.Rules.Add(new HighlightingRule("xa", TokenClassification.Keyword));
+        highlighter.Rules.Add(new HighlightingRule("ab|bc", TokenClassification.String));
+
+        var (tokens, _) = highlighter.HighlightLine(1, " xabc", highlighter.GetInitialState());
+
+        Assert.Equal(new SyntaxToken[]
+        {
+            new(0, 1, TokenClassification.PlainText),
+            new(1, 2, TokenClassification.Keyword),
+            new(3, 2, TokenClassification.String),
+        }, tokens);
+    }
+
+    [Fact]
+    public void RegexHighlighter_UsesCurrentStartOffsetAndContinuesMultilineSpans()
+    {
+        var highlighter = new RegexSyntaxHighlighter();
+        highlighter.Rules.Add(new HighlightingRule(@"\Gx", TokenClassification.Keyword));
+        highlighter.SpanRules.Add(new SpanRule(@"/\*", @"\*/", TokenClassification.Comment));
+
+        var (first, state) = highlighter.HighlightLine(1, "  x /* open", highlighter.GetInitialState());
+        var (second, endState) = highlighter.HighlightLine(2, "continued */  x", state);
+
+        Assert.Equal(new SyntaxToken[]
+        {
+            new(0, 2, TokenClassification.PlainText),
+            new(2, 1, TokenClassification.Keyword),
+            new(3, 1, TokenClassification.PlainText),
+            new(4, 7, TokenClassification.Comment),
+        }, first);
+        Assert.Equal(new SyntaxToken[]
+        {
+            new(0, 12, TokenClassification.Comment),
+            new(12, 2, TokenClassification.PlainText),
+            new(14, 1, TokenClassification.Keyword),
+        }, second);
+        Assert.Equal(highlighter.GetInitialState(), endState);
     }
 
     [Fact]
@@ -737,15 +888,16 @@ public class EditorFeatureTests
         }
     }
 
-    private sealed class PreviewRecordingDrawingContext : DrawingContextAdapter
+    private sealed class TextRecordingDrawingContext : DrawingContextAdapter
     {
-        public List<(string text, Brush? brush)> Texts { get; } = [];
+        public List<FormattedText> Texts { get; } = [];
+        public List<(Brush? Brush, Rect Bounds)> Rectangles { get; } = [];
 
         public override void DrawLine(Pen pen, Point point0, Point point1) { }
-        public override void DrawRectangle(Brush? brush, Pen? pen, Rect rectangle) { }
+        public override void DrawRectangle(Brush? brush, Pen? pen, Rect rectangle) => Rectangles.Add((brush, rectangle));
         public override void DrawRoundedRectangle(Brush? brush, Pen? pen, Rect rectangle, double radiusX, double radiusY) { }
         public override void DrawEllipse(Brush? brush, Pen? pen, Point center, double radiusX, double radiusY) { }
-        public override void DrawText(FormattedText formattedText, Point origin) => Texts.Add((formattedText.Text, formattedText.Foreground));
+        public override void DrawText(FormattedText formattedText, Point origin) => Texts.Add(formattedText);
         public override void DrawGeometry(Brush? brush, Pen? pen, Geometry geometry) { }
         public override void DrawImage(ImageSource imageSource, Rect rectangle) { }
         public override void DrawBackdropEffect(Rect rectangle, IBackdropEffect effect, CornerRadius cornerRadius) { }

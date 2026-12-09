@@ -92,16 +92,17 @@ public class ExternalPresentPacingTests
     }
 
     [Fact]
-    public void FrameStarting_WithoutCredit_KeepsDirtyBankedUntilCreditArrives()
+    public void FrameReady_WithoutCredit_KeepsDirtyBankedUntilCreditArrives()
     {
         var (window, native) = CreatePacedWindow(beginDrawResult: (int)JaliumResult.Ok);
         SetPrivateField(window, "<Handle>k__BackingField", new nint(0x2002));
+        SetPrivateField(window, "_nativeWindowHidden", false);
         SetPrivateField(window, "_renderState", RenderFlagDirtyBetween);
         SetSwapCredit(window, 0);
 
         try
         {
-            InvokePrivateMethod(window, "OnFrameStarting");
+            InvokePrivateMethod(window, "OnFrameReady");
 
             Assert.Equal(0, (int)GetPrivateField(window, "_renderState")! & RenderFlagScheduled);
             Assert.NotEqual(0, (int)GetPrivateField(window, "_renderState")! & RenderFlagDirtyBetween);
@@ -109,7 +110,7 @@ public class ExternalPresentPacingTests
             Assert.Equal(0, native.BeginDrawCalls);
 
             SetSwapCredit(window, 1);
-            InvokePrivateMethod(window, "OnFrameStarting");
+            InvokePrivateMethod(window, "OnFrameReady");
 
             Assert.NotEqual(0, (int)GetPrivateField(window, "_renderState")! & RenderFlagScheduled);
             Assert.Equal(0, (int)GetPrivateField(window, "_renderState")! & RenderFlagDirtyBetween);

@@ -229,7 +229,7 @@ public static partial class SystemParameters
     // Visual and accessibility effects.
     public static bool ClientAreaAnimation => OperatingSystem.IsLinux()
         ? LinuxDesktopSettings.AnimationsEnabled
-        : OperatingSystem.IsMacOS() ? GetAnimationPreference(SPI_GETCLIENTAREAANIMATION) : s_clientAreaAnimation.Value;
+        : OperatingSystem.IsMacOS() ? GetAnimationPreference(SPI_GETCLIENTAREAANIMATION) : s_clientAreaAnimation.Value != 0;
     public static bool DropShadow => GetSpiBool(SPI_GETDROPSHADOW, true);
     public static bool FlatMenu => GetSpiBool(SPI_GETFLATMENU, true);
     public static int ForegroundFlashCount => (int)GetSpiUInt(SPI_GETFOREGROUNDFLASHCOUNT, 3);
@@ -242,7 +242,7 @@ public static partial class SystemParameters
     public static bool ToolTipAnimation => GetAnimationPreference(SPI_GETTOOLTIPANIMATION);
     public static bool UIEffects => OperatingSystem.IsLinux()
         ? LinuxDesktopSettings.AnimationsEnabled
-        : OperatingSystem.IsMacOS() ? GetAnimationPreference(SPI_GETUIEFFECTS) : s_uiEffects.Value;
+        : OperatingSystem.IsMacOS() ? GetAnimationPreference(SPI_GETUIEFFECTS) : s_uiEffects.Value != 0;
 
     public static double CaretWidth => PixelDip(GetSpiUInt(SPI_GETCARETWIDTH, 1));
     public static bool IsGlassEnabled => GetIsGlassEnabled();
@@ -250,6 +250,16 @@ public static partial class SystemParameters
     public static int WheelScrollLines => OperatingSystem.IsLinux()
         ? LinuxDesktopSettings.WheelScrollLines
         : (int)Math.Min(int.MaxValue, GetSpiUInt(SPI_GETWHEELSCROLLLINES, 3));
+
+    private static readonly UIntParameterCache s_wheelScrollLinesForInput =
+        new(static () => GetSpiUInt(SPI_GETWHEELSCROLLLINES, 3));
+
+    internal static uint WheelScrollLinesForInput => OperatingSystem.IsLinux()
+        ? (uint)Math.Max(0, LinuxDesktopSettings.WheelScrollLines)
+        : s_wheelScrollLinesForInput.Value;
+
+    internal static void InvalidateWheelScrollLinesForInput() => s_wheelScrollLinesForInput.Invalidate();
+
     public static PowerLineStatus PowerLineStatus => GetPowerLineStatus();
 
     private static bool HasEnvironment(SystemEnvironmentKind environment)
@@ -713,6 +723,8 @@ public static partial class SystemParameters
             s_clientAreaAnimation.Invalidate();
         if (string.IsNullOrEmpty(propertyName) || propertyName == nameof(UIEffects))
             s_uiEffects.Invalidate();
+        if (string.IsNullOrEmpty(propertyName) || propertyName == nameof(WheelScrollLines))
+            InvalidateWheelScrollLinesForInput();
         if (string.IsNullOrEmpty(propertyName) || propertyName == nameof(PrefersDarkColorScheme))
             RefreshPreferredColorSchemeFromPlatform();
         StaticPropertyChanged?.Invoke(null, new PropertyChangedEventArgs(propertyName));

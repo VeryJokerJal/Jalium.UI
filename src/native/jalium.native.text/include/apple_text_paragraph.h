@@ -5,6 +5,8 @@
 #include <vector>
 
 namespace jalium {
+struct MetalScissorPixels;
+
 class JALIUM_TEXT_API MetalTextParagraph final : public TextParagraph, public TextParagraphNavigationProvider,
     public TextParagraphSourceBoundsProvider, public TextParagraphCapsOperationsProvider, public TextParagraphPositionProvider {
 public:
@@ -64,6 +66,12 @@ public:
         float& deviceX, float& deviceY, const uint32_t* ranges = nullptr,
         uint32_t rangeCount = 0, int32_t visibility = 0, const float* paintColor = nullptr,
         uint32_t ownerStart = 0, uint32_t ownerLength = UINT32_MAX) const;
+    bool RasterizeLine(uint32_t line, float x, float y, float opacity,
+        const float* deviceTransform, float clipWidth, float clipHeight,
+        std::vector<uint8_t>& pixels, uint32_t& pixelWidth, uint32_t& pixelHeight,
+        float& deviceX, float& deviceY, const uint32_t* ranges,
+        uint32_t rangeCount, int32_t visibility, const float* paintColor,
+        uint32_t ownerStart, uint32_t ownerLength, const MetalScissorPixels* visibilityClip) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

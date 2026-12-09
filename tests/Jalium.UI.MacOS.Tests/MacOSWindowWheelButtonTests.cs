@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Jalium.UI.Controls;
 using Jalium.UI.Controls.Platform;
+using Jalium.UI.Controls.Primitives;
 using Jalium.UI.Input;
 using Jalium.UI.Media;
 
@@ -101,6 +102,363 @@ public sealed class MacOSWindowWheelButtonTests
         AssertGlobalMask(mask);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ContinuingPreciseWheelDoesNotArrangeTheHostedThumbBetweenSamples(bool useLayoutRounding)
+    {
+        ScrollBarTemplateTestHelper.Register();
+        var page = new StackPanel();
+        var firstRow = new Border { Height = 64, Background = Brushes.White };
+        var secondRow = new Border { Height = 2336, Background = Brushes.LightGray };
+        page.Children.Add(firstRow);
+        page.Children.Add(secondRow);
+        var viewer = new ScrollViewer
+        {
+            Content = page,
+            CanContentScroll = false,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Visible,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            IsOverlayScrollBarEnabled = true,
+            IsScrollBarAutoHideEnabled = false,
+            IsScrollInertiaEnabled = false,
+            UseLayoutRounding = useLayoutRounding,
+        };
+        using var fixture = new WheelFixture(viewer);
+        var window = fixture.Window;
+        var handle = typeof(Window).GetProperty(nameof(Window.Handle))!;
+        try
+        {
+            window.UpdateLayout();
+            var layout = ((ILayoutManagerHost)window).LayoutManager;
+            var bar = Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"));
+            var track = Assert.IsType<Track>(bar.Track);
+            var thumb = Assert.IsType<Thumb>(track.Thumb);
+            double initialY = thumb.VisualBounds.Y;
+
+            typeof(Window).GetField("_isFirstLayout", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(window, false);
+            handle.SetValue(window, (nint)11);
+            var input = new WindowInputDispatcher(window);
+            void Send(MouseWheelPhase phase) => input.HandleMouseWheel(new Point(50, 50),
+                0, -9, true, MouseButtonStates.AllReleased, ModifierKeys.None, 1, phase);
+
+            Send(MouseWheelPhase.Began);
+            Assert.Same(firstRow, Mouse.DirectlyOver);
+            long beforeSamples = layout.Generation;
+            for (int i = 0; i < 7; i++)
+                Send(MouseWheelPhase.Changed);
+
+            Assert.Equal(beforeSamples, layout.Generation);
+            Assert.Same(useLayoutRounding ? firstRow : secondRow, Mouse.DirectlyOver);
+            Assert.Equal(28.8, viewer.VerticalOffset, precision: 3);
+            Assert.Equal(viewer.VerticalOffset, bar.Value);
+            Assert.True(layout.HasPendingLayout);
+            Assert.Equal(useLayoutRounding, layout.HasPendingLayoutOutsideCurrentSlots);
+            Assert.False(layout.HasPendingLayoutOutsideScrolling);
+            Assert.True(bar.IsArrangeValid);
+            Assert.Equal(initialY, thumb.VisualBounds.Y);
+
+            window.UpdateLayout();
+            Assert.True(thumb.VisualBounds.Y > initialY);
+
+            Send(MouseWheelPhase.Changed);
+            track.InvalidateArrange();
+            Assert.True(layout.HasPendingLayoutOutsideCurrentSlots);
+            long beforeFullArrange = layout.Generation;
+            Send(MouseWheelPhase.Changed);
+            Assert.True(layout.Generation > beforeFullArrange);
+
+            long beforeNewGesture = layout.Generation;
+            Send(MouseWheelPhase.Began);
+            Assert.True(layout.Generation > beforeNewGesture);
+        }
+        finally
+        {
+            handle.SetValue(window, nint.Zero);
+            ScrollBarTemplateTestHelper.Reset();
+        }
+    }
+
+    [Fact]
+    public void PreciseWheelMovesRealizedListRowsBeforeTheNextLayoutPass()
+    {
+        ScrollBarTemplateTestHelper.Register();
+        var rows = Enumerable.Range(0, 1000).Select(i => new ListBoxItem
+        {
+            Height = 80,
+            Content = i.ToString(),
+        }).ToArray();
+        var list = new ListBox { ItemsSource = rows };
+        VirtualizingPanel.SetCacheLength(list, new VirtualizationCacheLength(0));
+        using var fixture = new WheelFixture(list);
+        var window = fixture.Window;
+        var handle = typeof(Window).GetProperty(nameof(Window.Handle))!;
+        try
+        {
+            var panel = Assert.IsType<VirtualizingStackPanel>(list.ItemsHostInternal);
+            var viewer = Assert.IsType<ScrollViewer>(panel.ScrollOwner);
+            viewer.IsOverlayScrollBarEnabled = true;
+            viewer.IsScrollBarAutoHideEnabled = false;
+            viewer.IsScrollInertiaEnabled = false;
+            window.UpdateLayout();
+
+            typeof(Window).GetField("_isFirstLayout", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(window, false);
+            handle.SetValue(window, (nint)11);
+            var input = new WindowInputDispatcher(window);
+            var layout = ((ILayoutManagerHost)window).LayoutManager;
+            var pointer = rows[1].TranslatePoint(new Point(50, -10), window);
+            double secondRowTop = rows[1].VisualBounds.Top;
+            long generation = layout.Generation;
+
+            void Send(MouseWheelPhase phase) => input.HandleMouseWheel(pointer, 0, -9, true,
+                MouseButtonStates.AllReleased, ModifierKeys.None, 1, phase);
+
+            Send(MouseWheelPhase.Began);
+            Assert.Same(rows[0], RowAt(Mouse.DirectlyOver as Visual));
+            for (int i = 0; i < 7; i++)
+                Send(MouseWheelPhase.Changed);
+
+            Assert.Same(rows[1], RowAt(Mouse.DirectlyOver as Visual));
+            Assert.Equal(28.8, viewer.VerticalOffset, precision: 3);
+            Assert.Equal(secondRowTop - viewer.VerticalOffset, rows[1].VisualBounds.Top, precision: 6);
+            Assert.Equal(generation, layout.Generation);
+            Assert.True(panel.IsArrangeValid);
+            Assert.True(viewer.IsArrangeValid);
+            Assert.Same(rows[1], RowAt(((IInputDispatcherHost)window).HitTestElement(pointer, "mouse-down")));
+
+            // Several input packets may arrive between two display frames, including
+            // enough movement to require a fresh row outside the realized window.
+            long beforeRealization = layout.Generation;
+            for (int i = 0; i < 25; i++)
+                Send(MouseWheelPhase.Changed);
+
+            Assert.Equal(118.8, viewer.VerticalOffset, precision: 3);
+            Assert.Equal(beforeRealization, layout.Generation);
+            Assert.False(panel.IsMeasureValid);
+
+            viewer.ScrollToVerticalOffset(90);
+            Assert.False(panel.IsMeasureValid);
+            _ = ((IInputDispatcherHost)window).HitTestElement(pointer, "mouse-down");
+            Assert.True(layout.Generation > beforeRealization);
+            Assert.Same(rows[3], list.ItemContainerGenerator.ContainerFromIndex(3));
+            Assert.True(rows[3].VisualBounds.Top < panel.ViewportHeight);
+
+            // An independent measure invalidation still takes effect before the next hit.
+            long beforeExplicitInvalidation = layout.Generation;
+            list.InvalidateMeasure();
+            Send(MouseWheelPhase.Changed);
+            Assert.True(layout.Generation > beforeExplicitInvalidation);
+        }
+        finally
+        {
+            handle.SetValue(window, nint.Zero);
+            ScrollBarTemplateTestHelper.Reset();
+        }
+
+        static ListBoxItem? RowAt(Visual? hit)
+        {
+            for (; hit != null; hit = hit.VisualParent)
+                if (hit is ListBoxItem row) return row;
+            return null;
+        }
+    }
+
+    [Fact]
+    public void ContinuingPreciseWheelBatchesLayoutRoundedListRows()
+    {
+        ScrollBarTemplateTestHelper.Register();
+        var rows = Enumerable.Range(0, 100).Select(i => new ListBoxItem
+        {
+            Height = 80,
+            Content = i.ToString(),
+        }).ToArray();
+        var list = new ListBox { ItemsSource = rows };
+        VirtualizingPanel.SetCacheLength(list, new VirtualizationCacheLength(0));
+        using var fixture = new WheelFixture(list);
+        var window = fixture.Window;
+        var handle = typeof(Window).GetProperty(nameof(Window.Handle))!;
+        try
+        {
+            var panel = Assert.IsType<VirtualizingStackPanel>(list.ItemsHostInternal);
+            panel.UseLayoutRounding = true;
+            var viewer = Assert.IsType<ScrollViewer>(panel.ScrollOwner);
+            viewer.IsOverlayScrollBarEnabled = true;
+            viewer.IsScrollBarAutoHideEnabled = false;
+            viewer.IsScrollInertiaEnabled = false;
+            window.UpdateLayout();
+
+            typeof(Window).GetField("_isFirstLayout", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(window, false);
+            handle.SetValue(window, (nint)11);
+            var input = new WindowInputDispatcher(window);
+            var layout = ((ILayoutManagerHost)window).LayoutManager;
+            var point = rows[1].TranslatePoint(new Point(50, -10), window);
+            double initialRowTop = rows[1].VisualBounds.Top;
+
+            void Send(MouseWheelPhase phase) => input.HandleMouseWheel(point, 0, -9, true,
+                MouseButtonStates.AllReleased, ModifierKeys.None, 1, phase);
+
+            Send(MouseWheelPhase.Began);
+            long beforeSamples = layout.Generation;
+            for (int i = 0; i < 7; i++)
+                Send(MouseWheelPhase.Changed);
+
+            Assert.Equal(beforeSamples, layout.Generation);
+            Assert.True(panel.IsMeasureValid);
+            Assert.False(panel.IsArrangeValid);
+            Assert.Equal(28.8, viewer.VerticalOffset, precision: 3);
+            Assert.Equal(initialRowTop, rows[1].VisualBounds.Top);
+
+            _ = ((IInputDispatcherHost)window).HitTestElement(point, "mouse-down");
+            Assert.True(layout.Generation > beforeSamples);
+            Assert.InRange(initialRowTop - rows[1].VisualBounds.Top, 28, 30);
+        }
+        finally
+        {
+            handle.SetValue(window, nint.Zero);
+            ScrollBarTemplateTestHelper.Reset();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HostedTrackRangeChangesStayInTheCurrentSlot(bool changeViewport)
+    {
+        ScrollBarTemplateTestHelper.Register();
+        var viewer = new ScrollViewer
+        {
+            Content = new Border { Height = 1200, Background = Brushes.White },
+            CanContentScroll = false,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Visible,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            IsScrollBarAutoHideEnabled = false,
+        };
+        using var fixture = new WheelFixture(viewer);
+        try
+        {
+            var window = fixture.Window;
+            window.UpdateLayout();
+            var layout = ((ILayoutManagerHost)window).LayoutManager;
+            var bar = Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"));
+            var track = Assert.IsType<Track>(bar.Track);
+            var thumb = Assert.IsType<Thumb>(track.Thumb);
+            double initialThumbHeight = thumb.RenderSize.Height;
+
+            if (changeViewport)
+                bar.ViewportSize *= 2;
+            else
+                bar.Maximum *= 2;
+
+            Assert.True(layout.HasPendingLayout);
+            Assert.False(layout.HasPendingLayoutOutsideCurrentSlots);
+            Assert.True(bar.IsArrangeValid);
+            Assert.Equal(initialThumbHeight, thumb.RenderSize.Height);
+
+            window.UpdateLayout();
+            Assert.True(track.IsArrangeValid);
+            if (changeViewport)
+                Assert.True(thumb.RenderSize.Height > initialThumbHeight);
+            else
+                Assert.True(thumb.RenderSize.Height < initialThumbHeight);
+        }
+        finally
+        {
+            ScrollBarTemplateTestHelper.Reset();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ContinuingPreciseWheelBatchesWrapPanelLayout(bool useAncestorScrollViewer)
+    {
+        ScrollBarTemplateTestHelper.Register();
+        var itemsPanel = new ItemsPanelTemplate();
+        itemsPanel.SetVisualTree(() => new VirtualizingWrapPanel
+        {
+            ItemWidth = 160,
+            ItemHeight = 64,
+            UseAncestorScrollViewer = useAncestorScrollViewer,
+        });
+        var list = new ListBox
+        {
+            ItemsPanel = itemsPanel,
+            ItemsSource = Enumerable.Range(0, 100).Select(i => new ListBoxItem
+            {
+                Background = Brushes.White,
+                Content = i.ToString(),
+            }).ToArray(),
+        };
+        VirtualizingPanel.SetCacheLength(list, new VirtualizationCacheLength(0));
+        var viewer = new ScrollViewer
+        {
+            CanContentScroll = !useAncestorScrollViewer,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Visible,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            IsOverlayScrollBarEnabled = true,
+            IsScrollBarAutoHideEnabled = false,
+            IsScrollInertiaEnabled = false,
+        };
+        var template = new ControlTemplate(typeof(ListBox));
+        template.SetVisualTree(() =>
+        {
+            var presenter = new ItemsPresenter();
+            if (useAncestorScrollViewer)
+                return presenter;
+            viewer.Content = presenter;
+            return viewer;
+        });
+        list.Template = template;
+        if (useAncestorScrollViewer)
+            viewer.Content = list;
+
+        using var fixture = new WheelFixture(useAncestorScrollViewer ? viewer : list);
+        var window = fixture.Window;
+        var handle = typeof(Window).GetProperty(nameof(Window.Handle))!;
+        try
+        {
+            window.UpdateLayout();
+            var panel = Assert.IsType<VirtualizingWrapPanel>(list.ItemsHostInternal);
+            if (!useAncestorScrollViewer)
+                Assert.Same(viewer, panel.ScrollOwner);
+            var layout = ((ILayoutManagerHost)window).LayoutManager;
+            typeof(Window).GetField("_isFirstLayout", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(window, false);
+            handle.SetValue(window, (nint)11);
+            var input = new WindowInputDispatcher(window);
+            void Send(MouseWheelPhase phase) => input.HandleMouseWheel(new Point(50, 50), 0, -30, true,
+                MouseButtonStates.AllReleased, ModifierKeys.None, 1, phase);
+
+            Send(MouseWheelPhase.Began);
+            long beforeSamples = layout.Generation;
+            for (int i = 0; i < 15; i++)
+                Send(MouseWheelPhase.Changed);
+
+            Assert.Equal(192, viewer.VerticalOffset, precision: 3);
+            Assert.Equal(beforeSamples, layout.Generation);
+            Assert.True(layout.HasPendingLayout);
+            Assert.False(layout.HasPendingLayoutOutsideScrolling);
+
+            window.UpdateLayout();
+            Assert.True(layout.Generation > beforeSamples);
+            Assert.True(panel.IsArrangeValid);
+            Assert.NotNull(list.ItemContainerGenerator.ContainerFromIndex(3));
+
+            list.InvalidateMeasure();
+            long beforeIndependentMeasure = layout.Generation;
+            Send(MouseWheelPhase.Changed);
+            Assert.True(layout.Generation > beforeIndependentMeasure);
+        }
+        finally
+        {
+            handle.SetValue(window, nint.Zero);
+            ScrollBarTemplateTestHelper.Reset();
+        }
+    }
+
     [Fact]
     public void AvailableReleasedSnapshotClearsStalePressWithoutSynthesizingMouseUp()
     {
@@ -152,12 +510,12 @@ public sealed class MacOSWindowWheelButtonTests
     {
         internal Border Target { get; } = new() { Background = Brushes.White };
         internal DisplayedTestWindow Window { get; }
-        internal WheelFixture()
+        internal WheelFixture(UIElement? content = null)
         {
             Mouse.Capture(null);
             Mouse.UpdateState(default, null, MouseButtonStates.AllReleased);
             Window = new DisplayedTestWindow
-            { Width = 240, Height = 180, TitleBarStyle = WindowTitleBarStyle.Native, Content = Target };
+            { Width = 240, Height = 180, TitleBarStyle = WindowTitleBarStyle.Native, Content = content ?? Target };
             Window.Measure(new Size(240, 180));
             Window.Arrange(new Rect(0, 0, 240, 180));
         }

@@ -33,7 +33,7 @@ internal sealed partial class WindowInputDispatcher
             Action? cancel = null;
             Notify(() => cancel = PrepareNativeMouseDragCompletion(inputLifetime: SamePress));
             var pressed = DetachPressedChain(_mousePressedChain);
-            ClearDetachedPressedChain(pressed, _mousePressedChain, _keyboardPressedChain, Notify);
+            ClearDetachedPressedChain(pressed, _mousePressedChain, _keyboardPressedChain, error => failure ??= error);
             if (cancel is not null) Notify(cancel);
         }
         if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();

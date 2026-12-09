@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reflection;
 using Jalium.UI.Controls;
 using Jalium.UI.Controls.Platform;
@@ -513,14 +514,15 @@ public sealed class ScrollViewerMacOSElasticityTests : IDisposable
         Assert.Equal(viewer.ScrollableHeight, viewer.VerticalOffset);
         Assert.True(Stretch(viewer, true) < 0);
         Assert.True(Bouncing(viewer));
+        Assert.Equal(TimeSpan.Zero, Field<DispatcherTimer>(viewer, "_bounceTimer").Interval);
         AdvanceBounce(viewer, 160);
         double stretch = Stretch(viewer, true);
-        long start = Field<long>(viewer, "_bounceStartTicks");
+        long start = Field<long>(viewer, "_bounceStartTimestamp");
         Raise(viewer, 0, -500, momentum: MouseWheelPhase.Changed);
         Assert.Equal(stretch, Stretch(viewer, true));
-        Assert.Equal(start, Field<long>(viewer, "_bounceStartTicks"));
+        Assert.Equal(start, Field<long>(viewer, "_bounceStartTimestamp"));
         Raise(viewer, 0, 0, momentum: MouseWheelPhase.Ended);
-        Assert.Equal(start, Field<long>(viewer, "_bounceStartTicks"));
+        Assert.Equal(start, Field<long>(viewer, "_bounceStartTimestamp"));
         AdvanceBounce(viewer, 1000);
         Assert.Equal(0, Stretch(viewer, true));
     }
@@ -617,7 +619,8 @@ public sealed class ScrollViewerMacOSElasticityTests : IDisposable
     private static T Field<T>(ScrollViewer viewer, string name) => (T)typeof(ScrollViewer).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(viewer)!;
     private static void AdvanceBounce(ScrollViewer viewer, int elapsed)
     {
-        typeof(ScrollViewer).GetField("_bounceStartTicks", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(viewer, Environment.TickCount64 - elapsed);
+        long timestamp = Stopwatch.GetTimestamp() - elapsed * Stopwatch.Frequency / 1000;
+        typeof(ScrollViewer).GetField("_bounceStartTimestamp", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(viewer, timestamp);
         typeof(ScrollViewer).GetMethod("OnBounceTick", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(viewer, [null, EventArgs.Empty]);
     }
 

@@ -1,4 +1,5 @@
 using Jalium.UI.Controls;
+using Jalium.UI.Controls.Editor;
 using Jalium.UI.Media;
 
 namespace Jalium.UI.Tests;
@@ -102,6 +103,42 @@ public class RenderCullingTests
         Assert.Equal(0, transparent.RenderCount);
     }
 
+    [Fact]
+    public void EditorViewSkipsLinesOutsideTheParentClipAndPaintsThemWhenExposed()
+    {
+        var view = new EditorView
+        {
+            Document = new TextDocument(string.Join("\n", Enumerable.Range(1, 40).Select(line => $"row {line}")))
+        };
+        view.UpdateLayout("Segoe UI", 13);
+        view.VerticalOffset = 4 * view.LineHeight + 2;
+        var size = new Size(280, 16 * view.LineHeight);
+        var origin = new Point(50, 120);
+        var rowTop = origin.Y + view.GetLineTop(11);
+
+        var clipped = new ClipAwareDrawingContext(new Rect(origin.X, rowTop + 2, size.Width, view.LineHeight - 4))
+        {
+            Offset = origin
+        };
+        RenderEditor(clipped);
+
+        Assert.Contains("row 11", clipped.Texts);
+        Assert.DoesNotContain("row 5", clipped.Texts);
+        Assert.DoesNotContain("row 17", clipped.Texts);
+        Assert.InRange(clipped.Texts.Count, 1, 4);
+
+        var exposed = new ClipAwareDrawingContext(new Rect(origin, size)) { Offset = origin };
+        RenderEditor(exposed);
+        Assert.Contains("row 5", exposed.Texts);
+        Assert.Contains("row 17", exposed.Texts);
+
+        void RenderEditor(DrawingContext context) =>
+            view.Render(context, size, new CaretManager(), new SelectionManager(),
+                false, false, Brushes.Black, Brushes.Blue, Brushes.Black,
+                Brushes.Black, Brushes.White, Brushes.White,
+                "Segoe UI", 13, FontWeights.Normal, FontStyles.Normal, suppressCaret: true);
+    }
+
     private sealed class CountingElement : FrameworkElement
     {
         public int RenderCount { get; private set; }
@@ -120,6 +157,8 @@ public class RenderCullingTests
         }
 
         public Point Offset { get; set; }
+
+        public List<string> Texts { get; } = [];
 
         public Rect? CurrentClipBounds { get; private set; }
 
@@ -141,6 +180,7 @@ public class RenderCullingTests
 
         public override void DrawText(FormattedText formattedText, Point origin)
         {
+            Texts.Add(formattedText.Text);
         }
 
         public override void DrawGeometry(Brush? brush, Pen? pen, Geometry geometry)

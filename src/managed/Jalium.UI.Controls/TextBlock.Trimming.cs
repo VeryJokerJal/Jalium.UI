@@ -7,14 +7,17 @@ namespace Jalium.UI.Controls;
 public partial class TextBlock
 {
     private bool TryGetTrimmedLine(in TextLayoutLine line, double contentWidth,
-        out TrimmedLine trimmed)
+        out TrimmedLine trimmed, bool measurePrefixWidth = false)
     {
         trimmed = default;
         var containerWidth = contentWidth;
         contentWidth -= line.StartPadding + line.EndPadding;
-        if (EffectiveTextWrapping() != TextWrapping.NoWrap || TextTrimming == TextTrimming.None ||
-            line.Length == 0 || !double.IsFinite(contentWidth) || contentWidth <= 0 ||
+        if (line.Length == 0 || !double.IsFinite(contentWidth) || contentWidth <= 0 ||
             line.Width <= contentWidth + 0.001)
+            return false;
+
+        var trimming = TextTrimming;
+        if (trimming == TextTrimming.None || EffectiveTextWrapping() != TextWrapping.NoWrap)
             return false;
 
         var fragmented = _usesInlineFontLayout || _hasWordSpacing || _hasLetterSpacing ||
@@ -30,32 +33,28 @@ public partial class TextBlock
         if (last < 0) last = ~last - 1;
 
         var bestLength = 0;
-        var bestWidth = 0.0;
+        FormattedText? measuredText = null;
         var low = first + 1;
         var high = last;
         while (low <= high)
         {
             var middle = low + (high - low) / 2;
             var length = boundaries[middle] - line.StartIndex;
-            var width = MeasureTrimmedPrefix(line.StartIndex, length, lineEnd, fragmented,
-                tabOrigin);
+            var measurement = fragmented ? default : MeasureText(TextWithEllipsis(line.StartIndex, length));
+            var width = fragmented
+                ? MeasureTrimmedPrefix(line.StartIndex, length, lineEnd, true, tabOrigin)
+                : measurement.Width;
             if (width <= contentWidth)
             {
                 bestLength = length;
-                var run = GetRunAtTrimBoundary(line.StartIndex, length, lineEnd);
-                bestWidth = MeasureInlineRange(line.StartIndex, length,
-                    includeTrailingWhitespace: true, forceFragmented: fragmented,
-                    tabOrigin: tabOrigin) +
-                    (_hasLetterSpacing
-                        ? LetterSpacingBeforeEllipsis(line.StartIndex, length, run,
-                            MeasureEllipsis(run).WidthIncludingTrailingWhitespace) : 0);
+                measuredText = measurement.FormattedText;
                 low = middle + 1;
             }
             else
                 high = middle - 1;
         }
 
-        if (TextTrimming == TextTrimming.WordEllipsis && bestLength > 0)
+        if (trimming == TextTrimming.WordEllipsis && bestLength > 0)
         {
             var wordEnd = line.StartIndex + bestLength;
             while (wordEnd > line.StartIndex &&
@@ -64,23 +63,32 @@ public partial class TextBlock
                 wordEnd = GraphemeClusters.PreviousBoundary(_visualText, wordEnd);
             while (wordEnd > line.StartIndex &&
                    IsBreakableWhitespace(_visualText[wordEnd - 1])) wordEnd--;
-            bestLength = wordEnd - line.StartIndex;
-            var run = GetRunAtTrimBoundary(line.StartIndex, bestLength, lineEnd);
-            bestWidth = MeasureInlineRange(line.StartIndex, bestLength,
-                includeTrailingWhitespace: true, forceFragmented: fragmented,
-                tabOrigin: tabOrigin) +
-                (_hasLetterSpacing
-                    ? LetterSpacingBeforeEllipsis(line.StartIndex, bestLength, run,
-                        MeasureEllipsis(run).WidthIncludingTrailingWhitespace) : 0);
+            var wordLength = wordEnd - line.StartIndex;
+            if (bestLength != wordLength)
+            {
+                bestLength = wordLength;
+                measuredText = null;
+            }
         }
 
         var ellipsisRun = GetRunAtTrimBoundary(line.StartIndex, bestLength, lineEnd);
-        string? paintedPrefix = null;
+        // Plain labels paint the prefix and ellipsis as one run. Only hit testing
+        // needs the separately shaped prefix advance in that case.
+        var needsPrefixWidth = fragmented || measurePrefixWidth;
+        var bestWidth = bestLength > 0 && needsPrefixWidth
+            ? MeasureInlineRange(line.StartIndex, bestLength,
+                includeTrailingWhitespace: true, forceFragmented: fragmented,
+                tabOrigin: tabOrigin) +
+                (_hasLetterSpacing
+                    ? LetterSpacingBeforeEllipsis(line.StartIndex, bestLength, ellipsisRun,
+                        MeasureEllipsis(ellipsisRun).WidthIncludingTrailingWhitespace) : 0)
+            : 0;
+
         var partialSourceStart = -1;
         var partialSourceLength = 0;
         var partialPieceCount = 0;
         var partialStartOffset = 0.0;
-        if (TextTrimming == TextTrimming.CharacterEllipsis && line.StartIndex + bestLength < lineEnd)
+        if (trimming == TextTrimming.CharacterEllipsis && line.StartIndex + bestLength < lineEnd)
         {
             var nextStart = line.StartIndex + bestLength;
             var nextEnd = Math.Min(lineEnd, GraphemeClusters.NextBoundary(_visualText, nextStart));
@@ -114,10 +122,12 @@ public partial class TextBlock
                         if (!fragmented)
                         {
                             var candidatePaint = PaintSlice(line.StartIndex, bestLength) + subPaint;
-                            if (MeasureTextWidth(candidatePaint + "…") <= contentWidth)
+                            var measurement = MeasureText(candidatePaint + "…");
+                            if (measurement.Width <= contentWidth)
                             {
-                                paintedPrefix = candidatePaint;
-                                bestWidth = MeasureTextWidth(candidatePaint, includeTrailingWhitespace: true);
+                                measuredText = measurement.FormattedText;
+                                if (needsPrefixWidth)
+                                    bestWidth = MeasureTextWidth(candidatePaint, includeTrailingWhitespace: true);
                                 ellipsisRun = subRun;
                             }
                             else break;
@@ -142,7 +152,6 @@ public partial class TextBlock
                             {
                                 bestWidth = prefixBeforePartial + partialWidth + spacingBeforeEllipsis;
                                 ellipsisRun = subRun;
-                                paintedPrefix = PaintSlice(line.StartIndex, bestLength) + subPaint;
                                 partialSourceStart = nextStart;
                                 partialSourceLength = nextEnd - nextStart;
                                 partialPieceCount = pieceCount;
@@ -155,7 +164,7 @@ public partial class TextBlock
             }
         }
         trimmed = new TrimmedLine(bestLength, bestWidth, ellipsisRun, fragmented,
-            paintedPrefix, partialSourceStart, partialSourceLength, partialPieceCount, partialStartOffset);
+            measuredText, partialSourceStart, partialSourceLength, partialPieceCount, partialStartOffset);
         return true;
     }
 
@@ -174,7 +183,7 @@ public partial class TextBlock
         bool fragmented, double tabOrigin)
     {
         if (!fragmented)
-            return MeasureTextWidth(PaintSlice(start, length) + "…");
+            return MeasureTextWidth(TextWithEllipsis(start, length));
         var run = GetRunAtTrimBoundary(start, length, lineEnd);
         var ellipsisWidth = MeasureEllipsis(run).WidthIncludingTrailingWhitespace;
         return MeasureInlineRange(start, length,
@@ -182,6 +191,15 @@ public partial class TextBlock
             tabOrigin: tabOrigin) +
             LetterSpacingBeforeEllipsis(start, length, run, ellipsisWidth) +
             ellipsisWidth;
+    }
+
+    private string TextWithEllipsis(int start, int length)
+    {
+        if (length <= 0) return "…";
+        var offsets = _paintOffsets;
+        var paintStart = offsets is null ? start : offsets[start];
+        var paintEnd = offsets is null ? start + length : offsets[start + length];
+        return string.Concat(_paintText.AsSpan(paintStart, paintEnd - paintStart), "…");
     }
 
     private Run? GetRunAtTrimBoundary(int start, int prefixLength, int end)
@@ -263,8 +281,7 @@ public partial class TextBlock
                 run?.FontStyle.ToOpenTypeStyle() ?? FontStyle.ToOpenTypeStyle());
             var ascent = metrics.Ascent > 0 ? metrics.Ascent : size * 0.8;
             formatted.Foreground = run?.Foreground ?? Foreground;
-            formatted.MaxTextWidth = double.MaxValue;
-            formatted.MaxTextHeight = Math.Max(line.Height, size * 2);
+            formatted.SetLayoutConstraints(double.MaxValue, Math.Max(line.Height, size * 2));
             formatted.ApplyTextOptionsFrom(this);
             DrawDocumentGlyphs(context, formatted, UsesCssLineMetrics
                 ? TextPaintOrigin(formatted, line, originX + trimmed.PrefixWidth, lineY)
@@ -272,11 +289,10 @@ public partial class TextBlock
             return;
         }
 
-        var text = (trimmed.PaintedPrefix ?? PaintSlice(line.StartIndex, trimmed.PrefixLength)) + "…";
-        var formattedLine = MeasureText(text).FormattedText!;
+        var formattedLine = trimmed.MeasuredText ??
+            MeasureText(TextWithEllipsis(line.StartIndex, trimmed.PrefixLength)).FormattedText!;
         formattedLine.Foreground = Foreground;
-        formattedLine.MaxTextWidth = double.MaxValue;
-        formattedLine.MaxTextHeight = TextPaintHeight(line);
+        formattedLine.SetLayoutConstraints(double.MaxValue, TextPaintHeight(line));
         formattedLine.ApplyTextOptionsFrom(this);
         DrawDocumentGlyphs(context, formattedLine, TextPaintOrigin(formattedLine, line, originX, lineY), line.StartIndex, trimmed.PrefixLength);
     }
@@ -286,7 +302,7 @@ public partial class TextBlock
         double PrefixWidth,
         Run? EllipsisRun,
         bool Fragmented,
-        string? PaintedPrefix = null,
+        FormattedText? MeasuredText = null,
         int PartialSourceStart = -1,
         int PartialSourceLength = 0,
         int PartialPieceCount = 0,

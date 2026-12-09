@@ -176,9 +176,7 @@ internal sealed class ResourceReclaimer : IDisposable
         var evictCache = _options.EvictDrawingCache;
         var invokeReclaimable = _options.InvokeReclaimableResources;
 
-        // Walk-and-compact: process live entries, drop dead ones in place.
-        // Iterating from the back lets us swap-remove without disturbing
-        // the indices we have not yet visited.
+        // Compact the list in place while preserving the order of live entries.
         var write = 0;
         for (int read = 0; read < _tracked.Count; read++)
         {
@@ -192,7 +190,10 @@ internal sealed class ResourceReclaimer : IDisposable
             // The visual.LastRenderedTickMs == 0 case ("never rendered") cannot
             // occur here because OnVisualRendered only adds visuals that have
             // just rendered; their tick is non-zero by construction.
-            if (visual.LastRenderedTickMs <= threshold && IsProvenOffScreen(visual))
+            if (visual.LastRenderedTickMs <= threshold &&
+                ((evictCache && visual.HasRetainedDrawingResources) ||
+                 (invokeReclaimable && visual is Image or IReclaimableResource)) &&
+                IsProvenOffScreen(visual))
             {
                 // Idle — release reclaimable resources. Wrapped so a misbehaving
                 // implementation cannot take down the render-loop callback.
@@ -267,6 +268,11 @@ internal sealed class ResourceReclaimer : IDisposable
     /// </remarks>
     private static bool IsProvenOffScreen(Visual visual)
     {
+        // Visibility already proves the case for a hidden or collapsed visual
+        // without walking its ancestors to find the native surface.
+        if (visual is UIElement { IsVisible: false })
+            return true;
+
         // Not reachable from any presentation surface: nothing can be displaying it, so no witness
         // is needed. This is the common case the reclaimer was written for — a view that has been
         // navigated away from and detached.
@@ -276,12 +282,6 @@ internal sealed class ResourceReclaimer : IDisposable
             ? Window.GetMacOSPhysicalWindow(visual)
             : Window.GetWindow(visual);
         if (host is null)
-            return true;
-
-        // Collapsed or Hidden, here or at any ancestor. Also immediate: the element cannot be on
-        // screen no matter what the last frame did, and waiting for a whole-window frame to say so
-        // would strand the resources of every hidden tab until one happened to occur.
-        if (visual is UIElement { IsVisible: false })
             return true;
 
         // Attached and visible, so only a whole-window frame can settle it — see the remarks above.

@@ -1,4 +1,5 @@
 using System.Reflection;
+using Jalium.UI.Controls;
 using Jalium.UI.Controls.Primitives;
 using Jalium.UI.Input;
 
@@ -40,6 +41,31 @@ public sealed class ScrollBarParityTests : IDisposable
         bar.Arrange(new Rect(0, 0, 16, 200));
         Assert.NotNull(bar.Track);
         Assert.IsType<Thumb>(bar.Track.Thumb);
+    }
+
+    [Fact]
+    public void ValueChangeMovesTheThumbWithoutResettingItsCrossAxisMinimum()
+    {
+        var bar = new ScrollBar
+        {
+            Orientation = Orientation.Vertical,
+            Maximum = 100,
+            ViewportSize = 40,
+        };
+        var slot = new Rect(0, 0, 16, 220);
+        bar.Measure(slot.Size);
+        bar.Arrange(slot);
+        var track = Assert.IsType<Track>(bar.Track);
+        var thumb = Assert.IsType<Thumb>(track.Thumb);
+        double originalTop = thumb.VisualBounds.Top;
+        thumb.MinWidth = 7;
+
+        bar.Value = 50;
+
+        Assert.Equal(50, track.Value);
+        Assert.Equal(7, thumb.MinWidth);
+        bar.Arrange(slot);
+        Assert.True(thumb.VisualBounds.Top > originalTop);
     }
 
     [Fact]

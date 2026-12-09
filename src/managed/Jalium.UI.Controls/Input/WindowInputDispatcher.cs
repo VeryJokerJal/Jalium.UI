@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Jalium.UI.Input;
 using Jalium.UI.Input.StylusPlugIns;
 using Jalium.UI.Media;
@@ -24,7 +25,9 @@ internal sealed partial class WindowInputDispatcher
     // Content replacement severs VisualParent before Window gets its callback, so
     // walking the old leaf at teardown time can no longer reach the Window-side
     // ancestors whose IsMouseOver state also has to be cleared.
-    private readonly List<UIElement> _mouseOverChain = [];
+    private List<UIElement> _mouseOverChain = [];
+    private List<UIElement>? _spareMouseOverChain;
+    private HashSet<UIElement>? _spareMouseLeaveElements;
     // Disabled elements keep IsMouseOver false, but still need paired physical
     // enter/leave notifications (for example ToolTipService.ShowOnDisabled).
     private readonly HashSet<UIElement> _mouseEnteredElements = [];
@@ -649,7 +652,11 @@ internal sealed partial class WindowInputDispatcher
             return;
         if (packetLifetime?.Invoke() == false) return;
 
-        var hitElement = RedirectInputBlocked(_host.HitTestElement(position, "mouse-wheel"));
+        // Once a precise gesture owns its route, the hover hit can use the
+        // arranged tree while thumb positions are pending.
+        bool canDeferSlotLayout = hasPreciseScrollingDeltas &&
+            _wheelGestureRouting.UsesEstablishedRoute(phase, momentumPhase);
+        var hitElement = RedirectInputBlocked(_host.HitTestWheelElement(position, canDeferSlotLayout));
         if (packetLifetime?.Invoke() == false) return;
         Mouse.UpdateState(position, hitElement, buttons);
         var target = Mouse.GetMouseTarget(hitElement) ?? _host.Self;
@@ -1058,10 +1065,11 @@ internal sealed partial class WindowInputDispatcher
         return () =>
         {
             Exception? notificationFailure = null;
+            void RecordFailure(Exception error) => notificationFailure ??= error;
             void Notify(Action notification)
             {
                 try { notification(); }
-                catch (Exception error) { notificationFailure ??= error; }
+                catch (Exception error) { RecordFailure(error); }
             }
             // Finish the old scroll before capture/pressed/property callbacks
             // can start another gesture on this route. Nested input also ends
@@ -1070,8 +1078,8 @@ internal sealed partial class WindowInputDispatcher
                 Notify(() => MouseWheelGestureRouting.RaiseCancellation(wheelTarget, () => generation == _mouseInputGeneration));
             if (capture != null && generation == _mouseInputGeneration &&
                 ReferenceEquals(capture, UIElement.MouseCapturedElement)) Notify(() => capture.ReleaseMouseCapture());
-            ClearDetachedPressedChain(mousePressed, _mousePressedChain, _keyboardPressedChain, Notify);
-            ClearDetachedPressedChain(keyboardPressed, _keyboardPressedChain, _mousePressedChain, Notify);
+            ClearDetachedPressedChain(mousePressed, _mousePressedChain, _keyboardPressedChain, RecordFailure);
+            ClearDetachedPressedChain(keyboardPressed, _keyboardPressedChain, _mousePressedChain, RecordFailure);
             if (hovered != null && !ReferenceEquals(hovered, _hoveredTitleBarButton)) Notify(() => hovered.SetIsMouseOver(false));
             if (pressed != null && !ReferenceEquals(pressed, _pressedTitleBarButton) &&
                 !_mousePressedChain.Contains(pressed) && !_keyboardPressedChain.Contains(pressed)) Notify(() => pressed.SetIsPressed(false));
@@ -1155,7 +1163,7 @@ internal sealed partial class WindowInputDispatcher
             try { action(); }
             catch (Exception error) when (preserveKeyboardPressedState) { notificationFailure ??= error; }
         }
-        Notify(() => _wheelGestureRouting.ClearWithin(root));
+        Notify(() => _wheelGestureRouting.OnSubtreeDetached(root, _host.Self));
         if (isCurrent?.Invoke() == false)
         {
             if (notificationFailure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(notificationFailure).Throw();
@@ -1453,6 +1461,7 @@ internal sealed partial class WindowInputDispatcher
             IsWithinSubtree(UIElement.MouseCapturedElement, root) ||
             IsWithinSubtree(UIElement.StylusCapturedElement, root) ||
             root.AreAnyTouchesCapturedWithin ||
+            _wheelGestureRouting.HasTargetInSubtree(root) ||
             ChainIntersectsSubtree(_mousePressedChain, root) ||
             ChainIntersectsSubtree(_keyboardPressedChain, root))
             return true;
@@ -1541,36 +1550,45 @@ internal sealed partial class WindowInputDispatcher
             && MatchesMouseOverChain(newMouseOverElement))
             return;
 
-        UIElement[] previousChain = _mouseOverChain.ToArray();
-        UIElement[] nextChain = newMouseOverElement == null
-            ? []
-            : CaptureAncestorChain(newMouseOverElement);
+        var previousChain = _mouseOverChain;
+        var nextChain = _spareMouseOverChain ?? new List<UIElement>();
+        _spareMouseOverChain = null;
+        CaptureAncestorChain(newMouseOverElement, nextChain);
         long generation = unchecked(++_mouseOverGeneration);
 
         // Publish ownership before property/routed callbacks. A handler may replace
         // the template or start another hover transition; the outer operation must
         // finish clearing its old snapshot without overwriting that newer state.
         _lastMouseOverElement = newMouseOverElement;
-        _mouseOverChain.Clear();
-        _mouseOverChain.AddRange(nextChain);
-        UIElement.SetMouseDirectlyOverElement(newMouseOverElement);
-        RaiseDetachedMouseLeaveChain(previousChain);
-
-        for (int i = nextChain.Length - 1; i >= 0; i--)
+        _mouseOverChain = nextChain;
+        try
         {
-            if (generation != _mouseOverGeneration)
-                return;
+            UIElement.SetMouseDirectlyOverElement(newMouseOverElement);
+            RaiseDetachedMouseLeaveChain(CollectionsMarshal.AsSpan(previousChain));
 
-            UIElement element = nextChain[i];
-            if (!element.IsMouseOver)
-                element.SetIsMouseOver(true);
-            if (generation != _mouseOverGeneration)
-                return;
-            if (!_mouseEnteredElements.Add(element))
-                continue;
+            for (int i = nextChain.Count - 1; i >= 0; i--)
+            {
+                if (generation != _mouseOverGeneration)
+                    return;
 
-            MouseEventArgs args = new(UIElement.MouseEnterEvent) { Source = element };
-            element.RaiseEvent(args);
+                UIElement element = nextChain[i];
+                if (!element.IsMouseOver)
+                    element.SetIsMouseOver(true);
+                if (generation != _mouseOverGeneration)
+                    return;
+                if (!_mouseEnteredElements.Add(element))
+                    continue;
+
+                MouseEventArgs args = new(UIElement.MouseEnterEvent) { Source = element };
+                element.RaiseEvent(args);
+            }
+        }
+        finally
+        {
+            // The detached chain stays private until the callbacks finish. A nested
+            // transition can only publish or recycle its own detached chain.
+            previousChain.Clear();
+            _spareMouseOverChain ??= previousChain;
         }
     }
 
@@ -1694,10 +1712,7 @@ internal sealed partial class WindowInputDispatcher
         // new chain must stay pressed when the old snapshot finishes unwinding.
         UIElement[] previous = DetachPressedChain(chain);
         Exception? failure = null;
-        ClearDetachedPressedChain(previous, chain, notify: action =>
-        {
-            try { action(); } catch (Exception error) { failure ??= error; }
-        });
+        ClearDetachedPressedChain(previous, chain, recordFailure: error => failure ??= error);
         if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }
 
@@ -1711,7 +1726,7 @@ internal sealed partial class WindowInputDispatcher
     private void ClearDetachedPressedChain(
         UIElement[] previous,
         List<UIElement> currentChain,
-        List<UIElement>? additionalChain = null, Action<Action>? notify = null)
+        List<UIElement>? additionalChain = null, Action<Exception>? recordFailure = null)
     {
         foreach (UIElement element in previous)
         {
@@ -1719,8 +1734,8 @@ internal sealed partial class WindowInputDispatcher
                 KeyboardPressState.CurrentChain?.Contains(element) != true &&
                 (!OperatingSystem.IsMacOS() || Window.GetMacOSPhysicalWindow(element)?.OwnsPressedState(element) != true))
             {
-                if (notify is null) element.SetIsPressed(false);
-                else notify(() => element.SetIsPressed(false));
+                try { element.SetIsPressed(false); }
+                catch (Exception error) when (recordFailure is not null) { recordFailure(error); }
             }
         }
     }
@@ -2050,19 +2065,31 @@ internal sealed partial class WindowInputDispatcher
         return result;
     }
 
-    private void RaiseDetachedMouseLeaveChain(UIElement[] oldChain)
+    private void RaiseDetachedMouseLeaveChain(ReadOnlySpan<UIElement> oldChain)
     {
-        HashSet<UIElement> raised = [];
-        foreach (UIElement element in oldChain)
-        {
-            if (!raised.Add(element) || _mouseOverChain.Contains(element) || !_mouseEnteredElements.Contains(element))
-                continue;
+        if (oldChain.IsEmpty)
+            return;
 
-            element.SetIsMouseOver(false);
-            if (_mouseOverChain.Contains(element) || !_mouseEnteredElements.Remove(element))
-                continue;
-            MouseEventArgs args = new(UIElement.MouseLeaveEvent) { Source = element };
-            element.RaiseEvent(args);
+        var raised = _spareMouseLeaveElements ?? new HashSet<UIElement>();
+        _spareMouseLeaveElements = null;
+        try
+        {
+            foreach (UIElement element in oldChain)
+            {
+                if (!raised.Add(element) || _mouseOverChain.Contains(element) || !_mouseEnteredElements.Contains(element))
+                    continue;
+
+                element.SetIsMouseOver(false);
+                if (_mouseOverChain.Contains(element) || !_mouseEnteredElements.Remove(element))
+                    continue;
+                MouseEventArgs args = new(UIElement.MouseLeaveEvent) { Source = element };
+                element.RaiseEvent(args);
+            }
+        }
+        finally
+        {
+            raised.Clear();
+            _spareMouseLeaveElements ??= raised;
         }
     }
 

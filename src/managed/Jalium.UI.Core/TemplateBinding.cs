@@ -164,7 +164,7 @@ internal sealed class TemplateBindingExpression : BindingExpressionBase
             return;
         }
 
-        Target.SetLayerValue(TargetProperty, effectiveValue, DependencyObject.LayerValueSource.ParentTemplate);
+        Target.SetTemplateBindingValue(TargetProperty, effectiveValue);
         TransferCssRadius();
         TransferCssBorder();
     }

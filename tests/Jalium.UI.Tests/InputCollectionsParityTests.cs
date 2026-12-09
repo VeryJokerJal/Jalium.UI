@@ -97,11 +97,13 @@ public sealed class InputCollectionsParityTests
         collection.AddRange(new ArrayList { first, second });
 
         Assert.Equal(new InputGesture[] { prefix, first, second }, collection);
+        Assert.Equal(new InputGesture[] { prefix, first, second }, collection.GetDispatchSnapshot().ToArray());
 
         var acceptedBeforeFailure = new KeyGesture(Key.D, ModifierKeys.Control);
         Assert.Throws<NotSupportedException>(() =>
             collection.AddRange(new ArrayList { acceptedBeforeFailure, new object(), second }));
         Assert.Equal(new InputGesture[] { prefix, first, second, acceptedBeforeFailure }, collection);
+        Assert.Equal(new InputGesture[] { prefix, first, second, acceptedBeforeFailure }, collection.GetDispatchSnapshot().ToArray());
 
         var exception = Assert.Throws<ArgumentNullException>(() => collection.AddRange(null!));
         Assert.Equal("collection", exception.ParamName);
@@ -139,6 +141,32 @@ public sealed class InputCollectionsParityTests
 
         Assert.Single(collection);
         Assert.Same(original, collection[0]);
+    }
+
+    [Fact]
+    public void InputGestureDispatchSnapshotKeepsTheCurrentIterationStableAndReflectsMutations()
+    {
+        var first = new KeyGesture(Key.A, ModifierKeys.Control);
+        var second = new KeyGesture(Key.B, ModifierKeys.Control);
+        var third = new KeyGesture(Key.C, ModifierKeys.Control);
+        var collection = new InputGestureCollection { first };
+        var list = (IList)collection;
+        var firstSnapshot = collection.GetDispatchSnapshot();
+
+        list[0] = second;
+        Assert.Same(first, firstSnapshot[0]);
+        Assert.Equal(new InputGesture[] { second }, collection.GetDispatchSnapshot().ToArray());
+
+        list.Insert(0, first);
+        Assert.Equal(new InputGesture[] { first, second }, collection.GetDispatchSnapshot().ToArray());
+        list.Add(third);
+        Assert.Equal(new InputGesture[] { first, second, third }, collection.GetDispatchSnapshot().ToArray());
+        list.Remove(second);
+        Assert.Equal(new InputGesture[] { first, third }, collection.GetDispatchSnapshot().ToArray());
+        collection.RemoveAt(0);
+        Assert.Equal(new InputGesture[] { third }, collection.GetDispatchSnapshot().ToArray());
+        collection.Clear();
+        Assert.True(collection.GetDispatchSnapshot().IsEmpty);
     }
 
     private static InputBinding CreateBinding(RoutedUICommand command, Key key)

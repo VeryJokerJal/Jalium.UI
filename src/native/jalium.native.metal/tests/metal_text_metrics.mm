@@ -33,6 +33,20 @@ void TestLine(JaliumContext* context, const char16_t* family, float size, const 
     JaliumTextMetrics metrics{};
     Check(jalium_text_format_measure_text(format.get(), Managed(text.c_str()), text.size(), 100000, 1000, &metrics) == JALIUM_OK,
         "Native text measurement failed");
+    // A sufficiently wide wrapping frame also fits this text on one line.
+    JaliumTextMetrics frameMetrics{};
+    jalium_text_format_set_word_wrapping(format.get(), JALIUM_WORD_WRAP);
+    Check(jalium_text_format_measure_text(format.get(), Managed(text.c_str()), text.size(), 100000, 1000, &frameMetrics) == JALIUM_OK,
+        "Wrapping frame measurement failed");
+    Check(metrics.lineCount == frameMetrics.lineCount &&
+        std::abs(metrics.width - frameMetrics.width) < .001 &&
+        std::abs(metrics.widthIncludingTrailingWhitespace - frameMetrics.widthIncludingTrailingWhitespace) < .001,
+        "Single line width differs from the wrapping frame");
+    Check(metrics.height == frameMetrics.height && metrics.lineHeight == frameMetrics.lineHeight &&
+        metrics.ascent == frameMetrics.ascent && metrics.descent == frameMetrics.descent &&
+        metrics.lineGap == frameMetrics.lineGap && metrics.baseline == frameMetrics.baseline,
+        "Single line vertical metrics differ from the wrapping frame");
+    jalium_text_format_set_word_wrapping(format.get(), JALIUM_WORD_WRAP_NONE);
     JaliumTextHitTestResult caret{};
     Check(jalium_text_format_hit_test_text_position(format.get(), Managed(text.c_str()), text.size(), 100000, 1000,
         text.size(), 0, &caret) == JALIUM_OK, "Native end caret failed");
@@ -63,14 +77,17 @@ void TestRows(JaliumContext* context)
 {
     Format format(jalium_text_format_create(context, Managed(u"Menlo"), 15, 400, 0), jalium_text_format_destroy);
     Check(format != nullptr, "Multiline format failed");
-    for (const std::u16string text : {u"ab\ncd", u"ab\r\ncd", u"ab\n", u"\n", u"\r\n", u"ab\n\n"}) {
-        JaliumTextMetrics metrics{};
-        Check(jalium_text_format_measure_text(format.get(), Managed(text.c_str()), text.size(), 100000, 1000, &metrics) == JALIUM_OK,
-            "Multiline measurement failed");
-        uint32_t expected = text == u"ab\n\n" ? 3 : 2;
-        Check(metrics.lineCount == expected, "Explicit/terminal newline row count was wrong");
-        Check(metrics.height > 0 && metrics.height <= metrics.lineHeight * expected + .01f,
-            "Row height disagrees with line count");
+    for (const auto wrapping : {JALIUM_WORD_WRAP, JALIUM_WORD_WRAP_NONE}) {
+        jalium_text_format_set_word_wrapping(format.get(), wrapping);
+        for (const std::u16string text : {u"ab\ncd", u"ab\r\ncd", u"ab\n", u"\n", u"\r\n", u"ab\n\n"}) {
+            JaliumTextMetrics metrics{};
+            Check(jalium_text_format_measure_text(format.get(), Managed(text.c_str()), text.size(), 100000, 1000, &metrics) == JALIUM_OK,
+                "Multiline measurement failed");
+            uint32_t expected = text == u"ab\n\n" ? 3 : 2;
+            Check(metrics.lineCount == expected, "Explicit/terminal newline row count was wrong");
+            Check(metrics.height > 0 && metrics.height <= metrics.lineHeight * expected + .01f,
+                "Row height disagrees with line count");
+        }
     }
 }
 void TestScopedTabCarets(JaliumContext* context)

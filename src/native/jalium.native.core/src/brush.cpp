@@ -679,9 +679,9 @@ JALIUM_API JaliumResult jalium_text_format_measure_text(
         return reinterpret_cast<jalium::TextFormat*>(format)->MeasureText(
             text, textLength, maxWidth, maxHeight, metrics);
 #else
-        auto wstr = jalium::ManagedToWString(text, textLength);
+        const jalium::ManagedWideText nativeText(text, textLength);
         return reinterpret_cast<jalium::TextFormat*>(format)->MeasureText(
-            wstr.c_str(), static_cast<uint32_t>(wstr.size()),
+            nativeText.data(), nativeText.size(),
             maxWidth, maxHeight, metrics);
 #endif
     } catch (const std::bad_alloc&) {

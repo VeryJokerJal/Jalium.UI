@@ -10,6 +10,55 @@ namespace Jalium.UI.Tests;
 [Collection("macOS Window globals")]
 public sealed class MacOSDevToolsResourcesTests
 {
+    [Fact]
+    public void ResourcesScrollReusesAnUnchangedRealizationWindow()
+    {
+        Jalium.UI.Markup.ThemeLoader.Initialize();
+        _ = Application.Current ?? new Application();
+        var target = new Button { Content = "Target" };
+        for (int i = 0; i < 2000; i++)
+            target.Resources[$"Qa.Resource{i:D4}"] = i;
+        var host = new Window { Content = target };
+        Layout(host);
+        var window = new DevToolsWindow(host);
+        try
+        {
+            typeof(Window).GetMethod("SetMacOSVisibilityForDisplay", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(window, new object[] { Visibility.Visible });
+            window.RevealInInspector(target);
+            var workspace = Assert.IsType<DevToolsWorkspace>(window.Content);
+            workspace.SelectedPage = DevToolsPage.Resources;
+            Layout(window);
+
+            var view = Assert.IsType<DevToolsResourcesView>(workspace.ResourcesContent);
+            var list = Assert.IsType<ListBox>(view.FindName("PART_ResourceList"));
+            var viewer = Descendants<ScrollViewer>(list).Single();
+            var panel = Descendants<VirtualizingStackPanel>(viewer).Single();
+            var row = Assert.IsType<ListBoxItem>(list.ItemContainerGenerator.ContainerFromIndex(5));
+            double top = row.VisualBounds.Top;
+
+            Assert.True(panel.IsMeasureValid);
+            viewer.ScrollToVerticalOffset(4);
+            Assert.True(panel.IsMeasureValid);
+            window.UpdateLayout();
+            Assert.Same(row, list.ItemContainerGenerator.ContainerFromIndex(5));
+            Assert.Equal(top - viewer.VerticalOffset, row.VisualBounds.Top, precision: 6);
+
+            viewer.ScrollToVerticalOffset(panel.ViewportHeight * 8);
+            Assert.False(panel.IsMeasureValid);
+            window.UpdateLayout();
+            Assert.True(panel.IsMeasureValid);
+            Assert.Null(list.ItemContainerGenerator.ContainerFromIndex(5));
+            Assert.Contains(Descendants<ListBoxItem>(panel), item =>
+                item.VisualBounds.Bottom > 0 && item.VisualBounds.Top < panel.ViewportHeight);
+        }
+        finally
+        {
+            Keyboard.ClearFocus();
+            window.CloseDevTools();
+            host.Close();
+        }
+    }
+
     [Theory]
     [InlineData(480)]
     [InlineData(1040)]

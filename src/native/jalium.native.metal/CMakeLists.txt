@@ -2,6 +2,7 @@ project(jalium.native.metal)
 
 set(HEADERS
     include/metal_backend.h
+    src/metal_present_gate.h
     src/metal_text_paragraph.h
     src/metal_word_navigation.h
 )
@@ -308,11 +309,13 @@ if(JALIUM_METAL_BUILD_TESTS AND APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     target_compile_options(jalium.native.metal.regression PRIVATE -fobjc-arc)
     target_link_libraries(jalium.native.metal.regression PRIVATE
         jalium.native.metal jalium.native.core jalium.native.platform jalium.native.media.apple
-        "-framework AppKit" "-framework CoreFoundation" "-framework CoreGraphics" "-framework ImageIO")
+        "-framework AppKit" "-framework CoreFoundation" "-framework CoreGraphics" "-framework ImageIO" "-framework Metal" "-framework QuartzCore")
     add_test(NAME jalium.native.metal.regression COMMAND jalium.native.metal.regression)
     set_tests_properties(jalium.native.metal.regression PROPERTIES TIMEOUT 30)
     add_test(NAME jalium.native.metal.retained-viewport COMMAND jalium.native.metal.regression --retained-viewport)
     set_tests_properties(jalium.native.metal.retained-viewport PROPERTIES TIMEOUT 60)
+    add_test(NAME jalium.native.metal.vello-sub-scenes COMMAND jalium.native.metal.regression --vello-sub-scenes)
+    set_tests_properties(jalium.native.metal.vello-sub-scenes PROPERTIES TIMEOUT 30)
     add_executable(jalium.native.metal.bitmap-upload tests/metal_bitmap_upload.mm)
     target_compile_options(jalium.native.metal.bitmap-upload PRIVATE -fobjc-arc)
     target_link_libraries(jalium.native.metal.bitmap-upload PRIVATE

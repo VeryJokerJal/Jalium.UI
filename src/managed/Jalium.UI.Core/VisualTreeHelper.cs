@@ -277,7 +277,7 @@ public static class VisualTreeHelper
         else if (!Styling.CssTransform3D.SuppressesChildrenOf(reference))
         {
             // Walk the visual tree from top to bottom (reverse child order)
-            var positionedChildren = Styling.CssPositionedLayout.PaintChildren(reference);
+            using var positionedChildren = Styling.CssPositionedLayout.PaintChildren(reference);
             for (int i = (positionedChildren?.Count ?? reference.InternalVisualChildrenCount) - 1; i >= 0; i--)
             {
                 var promoted = positionedChildren is not null && positionedChildren[i].Promoted;
@@ -303,7 +303,7 @@ public static class VisualTreeHelper
                         continue;
                     }
 
-                    if (!Styling.CssTransform3D.TryMapParentPointToChildLocal(uiChild, parentPoint, out childPoint))
+                    if (!Styling.CssTransform3D.TryMapParentPointToChildLocal(uiChild, parentPoint, out childPoint, childIsFlat: true))
                         continue;
                 }
 
@@ -443,7 +443,7 @@ public static class VisualTreeHelper
         else if (!Styling.CssTransform3D.SuppressesChildrenOf(visual))
         {
             // Test children (reverse order for z-order)
-            var positionedChildren = Styling.CssPositionedLayout.PaintChildren(visual);
+            using var positionedChildren = Styling.CssPositionedLayout.PaintChildren(visual);
             for (int i = (positionedChildren?.Count ?? visual.InternalVisualChildrenCount) - 1; i >= 0; i--)
             {
                 var promoted = positionedChildren is not null && positionedChildren[i].Promoted;
@@ -470,7 +470,7 @@ public static class VisualTreeHelper
                         continue;
                     }
 
-                    if (!Styling.CssTransform3D.TryMapParentPointToChildLocal(uiChild, parentPoint, out childPoint))
+                    if (!Styling.CssTransform3D.TryMapParentPointToChildLocal(uiChild, parentPoint, out childPoint, childIsFlat: true))
                         continue;
                 }
 

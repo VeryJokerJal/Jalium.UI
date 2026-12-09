@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.ExceptionServices;
 using Jalium.UI.Controls;
@@ -118,6 +119,9 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     }
 
     private readonly LayoutManager _layoutManager = new();
+    private Queue<WeakReference<ScrollViewer>>? _scrollDragCommits;
+    private long _lastRenderFrameStart;
+    private Queue<WeakReference<VirtualizingStackPanel>>? _scrollCacheRefills;
     private readonly WindowInputDispatcher _inputDispatcher;
     private double _dpiScale = 1.0;
     private nint _refreshRateMonitor;
@@ -140,6 +144,8 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     private const int RenderFlag_Rendering       = 1 << 1; // Inside RenderFrame execution
     private const int RenderFlag_Requested       = 1 << 2; // InvalidateWindow called during rendering
     private const int RenderFlag_DirtyBetween    = 1 << 3; // InvalidateWindow blocked between frames
+    private const int RenderFlag_ElementRequested = 1 << 4; // Element damage registered by the UI thread during rendering
+    private const int RenderRequestsDuringFrame = RenderFlag_Requested | RenderFlag_ElementRequested;
 
     // The refresh-rate render cap was removed: rendering now rides the self-driven
     // CompositionTarget frame loop (InvalidateWindow -> RequestFrame), which is
@@ -480,12 +486,13 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     // settles, the final dirty-history replay still converges the remaining
     // buffers. Live resize keeps the immediate path because exposed resize bands
     // must become coherent without waiting for a quiet period.
-    // Live swap-chain back-buffer count, refreshed from the GPU stats query in
-    // CompleteEndDrawOrHandleFailure. Defaults to kDefaultSwapBufferCount (2) so the
-    // first arm is correct before any stats arrive; a JALIUM_SWAPCHAIN_BUFFERS=3
-    // override is picked up after the first present so the flush still covers every
-    // buffer.
-    private int _lastSwapBufferCount = 2;
+    private long _backBufferConvergenceDeadline;
+    private long _lastScrollOffsetChange;
+
+    // Zero until the first successful D3D12 present on the current swap chain.
+    // Its buffer count stays fixed for the lifetime of that chain.
+    private const int DefaultSwapBufferCount = 2;
+    private int _lastSwapBufferCount;
     // ── Full-frame witness, for the idle-resource reclaimer ──────────────
     // Wall-clock tick at which the most recent SUCCESSFULLY PRESENTED whole-window frame BEGAN
     // rendering (full or promoted; a partial frame never counts).
@@ -786,6 +793,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         Interlocked.Exchange(ref _presentHandshakeTracker, null)?.Clear();
         Volatile.Write(ref _presentHandshakeRejectedTarget, null);
         Volatile.Write(ref _presentHandshakeInvalidatedTarget, null);
+        Volatile.Write(ref _lastSwapBufferCount, 0);
     }
 
     private void RaiseFramePresented(FramePresentedEventArgs args)
@@ -863,7 +871,9 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     // PreciseLocalRects (optional) lets callers mark only a sub-rectangle of the
     // element dirty — caret blink, focus ring, progress-bar fill — instead of
     // the whole control. Post-layout bounds are computed at render time.
-    private sealed class DirtyElementEntry
+    // Both dictionaries retain their backing arrays across frames. Storing the
+    // damage as a value avoids allocating an object on every registration.
+    private struct DirtyElementEntry
     {
         public Rect PreLayoutBounds;
         public List<Rect>? PreciseLocalRects;
@@ -892,6 +902,8 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     // 容器恒为空。
     private Dictionary<UIElement, DirtyElementEntry> _frameDirtyElements = new();
     private List<Rect> _frameDirtyFreeRects = new();
+    // Used by one RenderFrame at a time. Back-buffer history keeps its own snapshots.
+    private DirtyRegionAggregator? _frameDirtyRegions;
     // 每次 full-invalidation 请求自增；帧在 swap 时快照，DiscardFrameDirty 仅当序列
     // 未变才清 _fullInvalidation——帧中到达的 RequestFullInvalidation 不会被成功
     // present 的提交顺手吞掉。受 _dirtyLock 保护。
@@ -3449,15 +3461,9 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             // Note: Do NOT call SetVisualBounds here - ArrangeCore already handles margin
         }
 
-        // Arrange adorner and overlay layers over the full window area. AdornerLayer is
-        // forced to re-arrange every Window arrange pass because its adorners track
-        // descendants whose positions can change (e.g. scrolling, animations) without
-        // altering the AdornerLayer's own final rect. Without this invalidation, the
-        // framework's "same rect, already valid → skip" short-circuit would leave focus
-        // rings stranded at their old locations.
-        AdornerLayer!.InvalidateArrange();
-        AdornerLayer.Arrange(new Rect(0, 0, finalSize.Width, finalSize.Height));
-        OverlayLayer.Arrange(new Rect(0, 0, finalSize.Width, finalSize.Height));
+        var layerBounds = new Rect(0, 0, finalSize.Width, finalSize.Height);
+        AdornerLayer!.ArrangeForHost(layerBounds);
+        OverlayLayer.Arrange(layerBounds);
 
         // Keep DWM non-client hover tracking region aligned with current title bar/button geometry.
         UpdateCustomTitleBarFrameMargins();
@@ -4279,9 +4285,15 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         if (_frameStartingSubscribed == subscribed) return;
         _frameStartingSubscribed = subscribed;
         if (subscribed)
+        {
             CompositionTarget.FrameStarting += OnFrameStarting;
+            CompositionTarget.FrameReady += OnFrameReady;
+        }
         else
+        {
             CompositionTarget.FrameStarting -= OnFrameStarting;
+            CompositionTarget.FrameReady -= OnFrameReady;
+        }
     }
 
     // Tracks whether the native surface has been driven to a hidden state
@@ -4290,7 +4302,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     // Native windows are created hidden. Keeping this true until ShowWindow
     // prevents the global frame clock and asynchronous present owners from
     // racing the synchronous hidden first-frame render.
-    private bool _nativeWindowHidden = true;
+    private volatile bool _nativeWindowHidden = true;
 
     /// <summary>
     /// Synchronises this window's renderability state with
@@ -4321,7 +4333,11 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
         _registeredAsRenderable = shouldBe;
         if (shouldBe)
+        {
             CompositionTarget.NotifyRenderableWindowAdded();
+            if (HasRenderFlag(RenderFlag_DirtyBetween))
+                CompositionTarget.RequestFrame();
+        }
         else
             CompositionTarget.NotifyRenderableWindowRemoved();
     }
@@ -4499,7 +4515,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         StopEmptyStorageCompaction();
 
         CancelDeferredRender();
-        ClearRenderFlag(RenderFlag_Scheduled | RenderFlag_Requested | RenderFlag_DirtyBetween);
+        ClearRenderFlag(RenderFlag_Scheduled | RenderRequestsDuringFrame | RenderFlag_DirtyBetween);
 
         _hitMemoElement = null;
         _hitMemoLayoutGeneration = -1;
@@ -4547,6 +4563,8 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         // Detach from owner
         _owner?.RemoveOwnedWindow(this);
         _owner = null;
+
+        DisableEffectPipelineNotifications(Handle != nint.Zero ? Handle : nativeHandle);
 
         // Stop the render thread FIRST — it owns _drawingContext + RenderTarget and
         // must be joined before either is cleared/disposed below (else use-after-free
@@ -4986,6 +5004,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
         // Store reference for message handling
         _windows[Handle] = this;
+        EnableEffectPipelineNotifications();
 
         if (AllowsTransparency && !supportsDirectComposition)
         {
@@ -8541,6 +8560,9 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
         if (window != null)
         {
+            if (window.HandleEffectPipelineReadyMessage(msg, wParam))
+                return nint.Zero;
+
             if (window._appBarRegistration?.HandleMessage(msg, wParam, lParam) == true)
                 return nint.Zero;
 
@@ -9390,6 +9412,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                     break;
 
                 case WM_SETTINGCHANGE:
+                    SystemParameters.InvalidateWheelScrollLinesForInput();
                     Jalium.UI.Styling.CssMediaQuery.RefreshPointingDevices();
                     window.OnSystemSettingsChanged(EventArgs.Empty);
                     SystemParameters.NotifyStaticPropertyChanged(null);
@@ -10469,53 +10492,45 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             // vsync-aligned Present stalls for the whole DWM buffer-retire
             // interval; without the split that stall reads as EndDraw CPU work.
             long presentBlockNs = 0;
-            // Every window in the process publishes into the same static snapshot slots.
-            // With DevTools open that meant its own window (which repaints far more often
-            // than the app being inspected) overwrote the Perf tab's numbers a few times
-            // per second, so the tab was mostly measuring itself. DevTools now pins
-            // StatsOwner to the inspected window; frames from any other window still run
-            // the queries they need for their own bookkeeping but must not publish.
-            bool publishDiagnostics = Jalium.UI.Diagnostics.RenderDiagnostics.ShouldPublishFor(this);
-            // GPU resource snapshot (glyph atlas, path cache, textures) for
-            // the Perf tab. Best-effort — a backend that hasn't implemented
-            // the query just leaves LatestGpuSnapshot unchanged.
-            if (renderTarget.TryQueryGpuStats(out var gpuStats))
+            if (Jalium.UI.Diagnostics.HoverTrace.Enabled)
+                Jalium.UI.Diagnostics.RenderDiagnostics.ApiStatsEnabled = true;
+            bool publishDiagnostics = Jalium.UI.Diagnostics.RenderDiagnostics.ApiStatsEnabled &&
+                Jalium.UI.Diagnostics.RenderDiagnostics.ShouldPublishFor(this);
+            bool cacheSwapBufferCount = Volatile.Read(ref _lastSwapBufferCount) == 0 &&
+                RequiresBackBufferConvergence(renderTarget.Backend, renderTarget.SupportsPartialPresentation);
+            // Metal's resource snapshot walks its GPU heaps and textures. Sample
+            // only for diagnostics, with a one-time D3D12 read to size the idle flush.
+            GpuResourceStats gpuStats = default;
+            bool hasGpuStats = (publishDiagnostics || cacheSwapBufferCount) &&
+                renderTarget.TryQueryGpuStats(out gpuStats);
+            if (cacheSwapBufferCount && ReferenceEquals(RenderTarget, renderTarget))
+                Volatile.Write(ref _lastSwapBufferCount, Math.Max(DefaultSwapBufferCount, gpuStats.SwapBufferCount));
+
+            if (publishDiagnostics && hasGpuStats)
             {
-                if (publishDiagnostics)
-                {
-                    Jalium.UI.Diagnostics.RenderDiagnostics.PublishGpuSnapshot(
-                        gpuStats.GlyphSlotsUsed, gpuStats.GlyphSlotsTotal, gpuStats.GlyphBytes,
-                        gpuStats.PathEntries, gpuStats.PathBytes,
-                        gpuStats.TextureCount, gpuStats.TextureBytes,
-                        gpuStats.VelloDispatchCount,
-                        gpuStats.SoftwareRasterNs,
-                        gpuStats.SoftwarePixelsVisited,
-                        gpuStats.SoftwarePixelsBlended,
-                        gpuStats.SoftwareAaSamples,
-                        gpuStats.SoftwareClipRejectedPixels,
-                        gpuStats.SoftwareParallelNs,
-                        gpuStats.SoftwareCacheBytes,
-                        gpuStats.SoftwareEffectCacheHits,
-                        gpuStats.SoftwareEffectCacheMisses,
-                        gpuStats.SoftwareWorkerCount,
-                        gpuStats.SoftwareWorkerUtilizationPermille,
-                        gpuStats.SoftwareEffectCacheEntries,
-                        gpuStats.SoftwareGradientCacheEntries);
-                    // Frame-pacing: roll up the managed BeginDraw attempt counters
-                    // (incremented inside RenderTarget.TryBeginDraw) with the
-                    // native backend's fence-wait + GPU work timings so DevTools
-                    // shows one cohesive "Frame pacing" block per frame.
-                    Jalium.UI.Diagnostics.RenderDiagnostics.PublishFramePacing(
-                        gpuStats.FrameGpuWaitNs,
-                        gpuStats.SwapBufferCount,
-                        gpuStats.LastFramePresentToReadyNs,
-                        gpuStats.FrameWaitableWaitNs);
-                }
-                // Cache the live back-buffer count so the FLIP_SEQUENTIAL follow-up
-                // flush (HandlePresentedFrameFlush) covers every buffer even under a
-                // JALIUM_SWAPCHAIN_BUFFERS override (default kDefaultSwapBufferCount=2).
-                if (gpuStats.SwapBufferCount > 0) _lastSwapBufferCount = gpuStats.SwapBufferCount;
-                // Same two blocking waits, used to split the BeginDraw API row.
+                Jalium.UI.Diagnostics.RenderDiagnostics.PublishGpuSnapshot(
+                    gpuStats.GlyphSlotsUsed, gpuStats.GlyphSlotsTotal, gpuStats.GlyphBytes,
+                    gpuStats.PathEntries, gpuStats.PathBytes,
+                    gpuStats.TextureCount, gpuStats.TextureBytes,
+                    gpuStats.VelloDispatchCount,
+                    gpuStats.SoftwareRasterNs,
+                    gpuStats.SoftwarePixelsVisited,
+                    gpuStats.SoftwarePixelsBlended,
+                    gpuStats.SoftwareAaSamples,
+                    gpuStats.SoftwareClipRejectedPixels,
+                    gpuStats.SoftwareParallelNs,
+                    gpuStats.SoftwareCacheBytes,
+                    gpuStats.SoftwareEffectCacheHits,
+                    gpuStats.SoftwareEffectCacheMisses,
+                    gpuStats.SoftwareWorkerCount,
+                    gpuStats.SoftwareWorkerUtilizationPermille,
+                    gpuStats.SoftwareEffectCacheEntries,
+                    gpuStats.SoftwareGradientCacheEntries);
+                Jalium.UI.Diagnostics.RenderDiagnostics.PublishFramePacing(
+                    gpuStats.FrameGpuWaitNs,
+                    gpuStats.SwapBufferCount,
+                    gpuStats.LastFramePresentToReadyNs,
+                    gpuStats.FrameWaitableWaitNs);
                 beginBlockingWaitNs = gpuStats.FrameWaitableWaitNs + gpuStats.FrameGpuWaitNs;
                 presentBlockNs = gpuStats.PresentBlockNs;
             }
@@ -10523,14 +10538,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             // same ApiStatsEnabled flag the path/bitmap/retained queries use.
             // Backends without timestamp support return NOT_SUPPORTED here and
             // DevTools renders a "—" placeholder.
-            // Diagnostic: a hover trace turns the stats path on so the GPU timing is
-            // collected exactly like the DevTools Perf tab (proven safe). REMOVE with
-            // the rest of the HoverTrace scaffolding after the investigation.
-            if (Jalium.UI.Diagnostics.HoverTrace.Enabled)
-                Jalium.UI.Diagnostics.RenderDiagnostics.ApiStatsEnabled = true;
-            if (Jalium.UI.Diagnostics.RenderDiagnostics.ApiStatsEnabled &&
-                publishDiagnostics &&
-                renderTarget.TryQueryGpuTiming(out var gpuTiming))
+            if (publishDiagnostics && renderTarget.TryQueryGpuTiming(out var gpuTiming))
             {
                 Jalium.UI.Diagnostics.RenderDiagnostics.PublishGpuTiming(
                     gpuTiming.TimingValid,
@@ -10556,7 +10564,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             // Native path-rasterization cache hit/miss counters (D3D12 Impeller).
             // Cumulative atomics in native — diff against the previous frame's
             // values to get per-frame deltas.
-            if (Jalium.UI.Diagnostics.RenderDiagnostics.ApiStatsEnabled && publishDiagnostics)
+            if (publishDiagnostics)
             {
                 PublishPathCacheStatsFromNative();
                 PublishTextCacheStatsFromNative();
@@ -10743,6 +10751,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     private Point _hitMemoPoint;
     private UIElement? _hitMemoElement;
     private long _hitMemoLayoutGeneration = -1;
+    private long _hitMemoScreenOffsetEpoch;
     private long _hitMemoHitTestEpoch = -1;
     private readonly List<UIElement> _mousePressedChain = [];
     private readonly List<UIElement> _keyboardPressedChain = [];
@@ -10804,6 +10813,12 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         ClearRenderFlag(RenderFlag_Scheduled);
         if (_isClosing || Handle == nint.Zero) return;
         CancelDeferredRender();
+        if (_nativeWindowHidden)
+        {
+            // A scheduled callback can outlive the window's visible state.
+            SetRenderFlag(RenderFlag_DirtyBetween);
+            return;
+        }
         _debugHud.OnProcessRender();
         Jalium.UI.Diagnostics.HoverTrace.Bump(Jalium.UI.Diagnostics.HoverTrace.PR);
 
@@ -11680,13 +11695,15 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             // Per-frame draw-API counters are accumulated per THREAD, so this worker owns
             // the ones it just produced: publish (or drop, when another window is the
             // DevTools target) here — the UI thread's EndDraw never sees this frame.
-            if (Jalium.UI.Diagnostics.RenderDiagnostics.ApiStatsEnabled)
+            bool apiStatsEnabled = Jalium.UI.Diagnostics.RenderDiagnostics.ApiStatsEnabled;
+            if (apiStatsEnabled || (ended && _rtPipelineTrace is not null))
             {
                 bool publishWorkerDiagnostics =
-                    ended && Jalium.UI.Diagnostics.RenderDiagnostics.ShouldPublishFor(this);
+                    apiStatsEnabled && ended && Jalium.UI.Diagnostics.RenderDiagnostics.ShouldPublishFor(this);
                 long beginBlockingWaitNs = 0;
                 long presentBlockNs = 0;
-                if (ended && rt.TryQueryGpuStats(out var gpuStats))
+                if (ended && (publishWorkerDiagnostics || _rtPipelineTrace is not null) &&
+                    rt.TryQueryGpuStats(out var gpuStats))
                 {
                     beginBlockingWaitNs = gpuStats.FrameWaitableWaitNs +
                         gpuStats.FrameGpuWaitNs;
@@ -11719,8 +11736,9 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                             gpuStats.FrameWaitableWaitNs);
                     }
                 }
-                Jalium.UI.Diagnostics.RenderDiagnostics.PublishAndResetApiStats(
-                    publishWorkerDiagnostics, beginBlockingWaitNs, presentBlockNs);
+                if (apiStatsEnabled)
+                    Jalium.UI.Diagnostics.RenderDiagnostics.PublishAndResetApiStats(
+                        publishWorkerDiagnostics, beginBlockingWaitNs, presentBlockNs);
                 if (publishWorkerDiagnostics)
                 {
                     // Worker-owned presents bypass inline EndDraw. Publish the
@@ -12528,15 +12546,17 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             if (_resizeInProgress) return;
             if (WindowState == WindowState.Minimized) return;
             SetRenderFlag(RenderFlag_Rendering);
-            ClearRenderFlag(RenderFlag_Requested);
+            ClearRenderFlag(RenderRequestsDuringFrame);
             frameLifecycleGeneration = _renderLifecycleGeneration;
         }
-        _rtUiFrameStartTimestamp = _rtPhaseCaptureEnabled ? Stopwatch.GetTimestamp() : 0;
+        _lastRenderFrameStart = Stopwatch.GetTimestamp();
+        _rtUiFrameStartTimestamp = _rtPhaseCaptureEnabled ? _lastRenderFrameStart : 0;
 
         // RC4-a 帧事务状态：swapped=true 表示本帧已把活动脏集捕获为帧独占集且尚未
         // 收尾（Discard/RetainOrDrop 会把它翻回 false）；finally 兜底对仍未收尾的
         // 捕获集 MergeBack——单一出口审计，任何 return/throw 都不可能弄丢失效。
         bool frameDirtySwapped = false;
+        bool deferredConvergenceFlush = false;
         long frameFullSeq = 0;
         RenderTarget? frameRenderTarget = null;
         // This token records ownership acquired by THIS UI-thread RenderFrame.
@@ -12634,6 +12654,17 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             // replacement can never lose it.
             AcknowledgeCommittedRenderThreadResize();
 
+            // The thumb already follows the pointer. Apply its content offset
+            // before layout so both are painted in this frame.
+            bool scrollDragFrame = false;
+            if (_scrollDragCommits is { Count: > 0 } scrollDragCommits)
+            {
+                scrollDragFrame = true;
+                ApplyScrollDragCommits(scrollDragCommits);
+                if (!IsRenderLifecycleCurrent(frameLifecycleGeneration, frameRenderTarget))
+                    return;
+            }
+
             // Settle layout and the native logical viewport as one latest-size-wins
             // transaction. A native resize/DComp call can re-enter WM_SIZE after
             // UpdateLayout has finished, which leaves a newly-invalid tree paired
@@ -12694,6 +12725,11 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
             // ── Compute dirty region from accumulated dirty elements ──
             // Check dirty AFTER UpdateLayout so layout-triggered invalidations are included.
+            // A settled highlight only changes the window-wide dimming when its
+            // geometry moves, including when the inspected element is detached.
+            if (DevToolsOverlay?.NeedsFullHighlightRedraw == true)
+                RequestFullInvalidation();
+
             bool fullInvalidation;
             bool isFlushFrame = false;
             bool explicitFullInvalidation = false;
@@ -12771,6 +12807,31 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                     }
                     // render-thread 路径不 swap：PublishFrameToRenderThread 是全帧捕获，
                     // 自己在发布成功后清活动集（语义保持现状）。
+                }
+            }
+
+            // Recycled controls can invalidate themselves throughout layout. The
+            // snapshot already owns that damage once all layout work is settled.
+            // Requests during drawing can still set the flag for the next frame.
+            if (frameDirtySwapped && HasRenderFlag(RenderFlag_ElementRequested) &&
+                !_layoutManager.HasPendingLayout &&
+                _scrollCacheRefills is not { Count: > 0 } &&
+                !Jalium.UI.Styling.CssEvaluationScheduler.HasPending(Dispatcher))
+            {
+                ClearRenderFlag(RenderFlag_ElementRequested);
+            }
+
+            // Frame-clock and native paint callbacks can run before the idle
+            // timer. Apply the deadline to every convergence-only frame.
+            if (isFlushFrame && !_isSizing)
+            {
+                long remaining = _backBufferConvergenceDeadline - Stopwatch.GetTimestamp();
+                if (remaining > 0)
+                {
+                    int delay = (int)Math.Ceiling(remaining * 1000.0 / Stopwatch.Frequency);
+                    ScheduleDeferredRender(delay);
+                    deferredConvergenceFlush = true;
+                    return;
                 }
             }
 
@@ -12917,7 +12978,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                     // follow-up flush so the alternate FLIP buffer(s) converge before the
                     // idle-skip stops further frames. (isFlushFrame is always false on the
                     // full path — flush frames force a partial present.)
-                    HandlePresentedFrameFlush(isFlushFrame);
+                    HandlePresentedFrameFlush(isFlushFrame, scrollDragFrame);
                     _debugHud.UpdateOverlay(_debugHudOverlay);
                 }
                 catch (RenderPipelineException ex)
@@ -12953,6 +13014,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             {
                 // ── Retained mode partial render ──
                 Rect[]? rawSnapshot = null;
+                int rawRectCount = 0;
                 double rawArea = 0;
                 if (!isFlushFrame)
                 {
@@ -12960,7 +13022,9 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                     // store the raw snapshot (what actually changed this frame) in
                     // the ring buffer; history folding is applied to the working
                     // aggregator only, so we don't compound history indefinitely.
-                    rawSnapshot = aggregator.Rects.ToArray();
+                    rawRectCount = aggregator.Count;
+                    if (requiresBackBufferConvergence)
+                        rawSnapshot = aggregator.Rects.ToArray();
                     // RC2：promote 判定面积在 fold 之前取（本帧真实变更量）。旧代码在
                     // fold 之后测量——首帧 full 把 ring 种成 [W,W] 后，任何脏帧 fold
                     // 进全窗矩形 → 面积恒 >50% → promote → 再 seed 全 ring：吸收态
@@ -13006,13 +13070,9 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                 // NOTE: a flush frame arrives with an already-built, already-inflated
                 // aggregator from BuildFlushAggregator and must NOT touch the history ring.
 
-                // ── 50 % area check, measured against the TRUE covered pixel area
-                //    of THIS FRAME's raw dirty set (pre-fold, see rawArea above), not
-                //    the bounding box. A caret at (10,10) + a progress bar at (600,400)
-                //    used to balloon the bounding box to the whole window; with
-                //    union-area it measures only the two small regions. Promotion
-                //    fires only when this frame's changes alone would touch > half
-                //    the pixels of a full frame.
+                // Use the true covered area before folding in back-buffer history.
+                // A single rectangle needs one clip and one present region, so a
+                // large scrollport can leave the surrounding window untouched.
                 double windowArea = ActualWidth * ActualHeight;
                 // flush 帧不判 promote，其面积仅进 HUD（保持旧读数口径）；legacy 门
                 // 恢复 fold 后判定。
@@ -13022,7 +13082,8 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                 // A flush frame must never promote to full: it is a targeted re-present
                 // of already-known history regions and must not call
                 // SeedDirtyHistoryFullWindow (which would reseed the ring mid-drain).
-                bool promoteToFull = !isFlushFrame && windowArea > 0 && judgedArea > windowArea * 0.5;
+                double promotionThreshold = !LegacyPromoteBehavior && rawRectCount == 1 ? 0.90 : 0.5;
+                bool promoteToFull = !isFlushFrame && windowArea > 0 && judgedArea > windowArea * promotionThreshold;
                 // 口径见 SetDirtyRegionStats 注释：rect 数 = fold 后、面积比 = 判定口径。
                 _debugHud.SetDirtyRegionStats(
                     aggregator.Count,
@@ -13032,7 +13093,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                 {
                     if (DebugRender)
                         System.Diagnostics.Debug.WriteLine(
-                            $"[RenderFrame] PROMOTE raw={judgedArea:F0}px² win={windowArea:F0}px² ratio={judgedArea / windowArea:P0} rawRects={rawSnapshot!.Length}");
+                            $"[RenderFrame] PROMOTE raw={judgedArea:F0}px² win={windowArea:F0}px² ratio={judgedArea / windowArea:P0} rawRects={rawRectCount}");
                     if (requiresBackBufferConvergence && LegacyPromoteBehavior)
                     {
                         // 逃生门：旧管线 promote 前整 ring 重播为全窗（并重置写指针）——
@@ -13070,7 +13131,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                         if (frameDirtySwapped) { DiscardFrameDirty(frameFullSeq); frameDirtySwapped = false; }
                         // Promoted full present refreshes only the current buffer; arm the
                         // follow-up flush (isFlushFrame is always false — flush never promotes).
-                        HandlePresentedFrameFlush(isFlushFrame);
+                        HandlePresentedFrameFlush(isFlushFrame, scrollDragFrame);
                     }
                     catch (RenderPipelineException ex)
                     {
@@ -13119,7 +13180,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                         _drawingContext.Offset = Point.Zero;
                         _drawingContext.PushDirtyRegionClip(clipRegion);
 
-                        ClearBackground(frameRenderTarget, clipRegion);
+                        ClearBackgroundInDirtyRegion(frameRenderTarget, _drawingContext, clipRegion);
                         RenderTreeOrCapture(_drawingContext);
                         if (AbortRenderFrameIfLifecycleChanged(frameLifecycleGeneration, frameRenderTarget))
                         {
@@ -13149,7 +13210,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                         // Real partial present painted only the current FLIP buffer → arm
                         // the follow-up flush. On a flush frame this instead drains one and
                         // chains the next (never re-arms → terminates).
-                        HandlePresentedFrameFlush(isFlushFrame);
+                        HandlePresentedFrameFlush(isFlushFrame, scrollDragFrame);
                     }
                     catch (RenderPipelineException ex)
                     {
@@ -13224,22 +13285,21 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             // A pending resize must survive every intentional early return
             // (target replacement, empty frame, render-thread publish). Hand its
             // reentrant WM_SIZE request to the frame clock after releasing
-            // RenderFlag_Rendering, otherwise _hasPendingResize is stranded until
-            // unrelated input. Limit this finally-path hand-off to resize work:
-            // GPU-busy frame retries already own a back-off timer and must not be
-            // bypassed by an immediate frame-clock request.
-            if (_hasPendingResize && HasRenderFlag(RenderFlag_Requested))
+            // RenderFlag_Rendering. Also hand off damage that arrived while
+            // deferring a convergence-only frame. GPU-busy retries keep their
+            // existing back-off timer.
+            if ((_hasPendingResize || deferredConvergenceFlush) && HasRenderFlag(RenderRequestsDuringFrame))
             {
-                ClearRenderFlag(RenderFlag_Requested);
+                ClearRenderFlag(RenderRequestsDuringFrame);
                 InvalidateWindow();
             }
         }
 
         // Normal fall-through: preserve the general render-request hand-off for
         // layout, animation and input invalidations that arrived during the frame.
-        if (HasRenderFlag(RenderFlag_Requested))
+        if (HasRenderFlag(RenderRequestsDuringFrame))
         {
-            ClearRenderFlag(RenderFlag_Requested);
+            ClearRenderFlag(RenderRequestsDuringFrame);
             InvalidateWindow();
         }
     }
@@ -13258,7 +13318,8 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     private DirtyRegionAggregator ComputeDirtyRegions(
         Dictionary<UIElement, DirtyElementEntry> elements, List<Rect> freeRects)
     {
-        var agg = new DirtyRegionAggregator(capacity: 32);
+        var agg = _frameDirtyRegions ??= new DirtyRegionAggregator();
+        agg.Clear();
         var windowBounds = new Rect(0, 0, ActualWidth, ActualHeight);
 
         foreach (var (element, entry) in elements)
@@ -13274,7 +13335,8 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                 // are still submitted below so vacated pixels get repainted.
                 foreach (var local in preciseLocal)
                 {
-                    var screenRect = Rect.Intersect(element.MapLocalRectToScreen(local), windowBounds);
+                    var bounds = element.ClipVirtualizedRowDamage(element.MapLocalRectToScreen(local), this);
+                    var screenRect = Rect.Intersect(bounds, windowBounds);
                     if (!screenRect.IsEmpty) agg.Add(screenRect);
                 }
                 // 内容级失效不动 bounds——LastDirtyBounds 缓存保持上次全框（恒为
@@ -13285,13 +13347,13 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                 // Post-layout bounds: where the element IS now — transform- AND effect-aware
                 // (RC4-c) so the dirty region follows an animating RenderTransform and covers
                 // DropShadow/OuterGlow ink outside RenderSize instead of the static layout box.
-                var newBounds = element.GetDirtyRenderBounds();
+                var newBounds = element.ClipVirtualizedRowDamage(element.GetDirtyRenderBounds(), this);
                 var postLayoutBounds = Rect.Intersect(newBounds, windowBounds);
                 if (!postLayoutBounds.IsEmpty) agg.Add(postLayoutBounds);
-                // RC4-c：回写未 clip 的新 AABB 作"上次被计入 present 的位置"。present
+                // RC4-c：保存本次绘制位置及其视口约束。present
                 // 失败时 merge-back 保留条目侧 PrevPaintedBounds 快照，重试帧仍会提交
                 // 旧位置——链条闭合，缓存的一帧偏差自愈。
-                element.LastDirtyBounds = newBounds;
+                element.RecordPaintedBounds(newBounds);
             }
 
             // Pre-layout bounds: where the element WAS before UpdateLayout.
@@ -13377,7 +13439,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         foreach (var (element, entry) in _frameDirtyElements)
         {
             if (entry.PreciseLocalRects == null)
-                element.LastDirtyBounds = element.GetDirtyRenderBounds();
+                element.RecordPaintedBounds(element.ClipVirtualizedRowDamage(element.GetDirtyRenderBounds(), this));
         }
     }
 
@@ -13462,23 +13524,23 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     /// 丢了会留残影；PreciseLocalRects 任一侧为 null（全元素脏）则 null，否则合并；
     /// RetryCount 取 max。必须在 <see cref="_dirtyLock"/> 内调用。
     /// </summary>
-    private void MergeFrameEntryIntoActiveLocked(UIElement element, DirtyElementEntry captured)
+    private void MergeFrameEntryIntoActiveLocked(UIElement element, in DirtyElementEntry captured)
     {
-        if (_dirtyElements.TryGetValue(element, out var live))
+        ref var live = ref CollectionsMarshal.GetValueRefOrAddDefault(_dirtyElements, element, out bool exists);
+        if (!exists)
         {
-            live.PreLayoutBounds = captured.PreLayoutBounds;
-            live.PrevPaintedBounds = captured.PrevPaintedBounds;
-            if (live.PreciseLocalRects == null || captured.PreciseLocalRects == null)
-                live.PreciseLocalRects = null;
-            else
-                live.PreciseLocalRects.AddRange(captured.PreciseLocalRects);
-            if (captured.RetryCount > live.RetryCount)
-                live.RetryCount = captured.RetryCount;
+            live = captured;
+            return;
         }
+
+        live.PreLayoutBounds = captured.PreLayoutBounds;
+        live.PrevPaintedBounds = captured.PrevPaintedBounds;
+        if (live.PreciseLocalRects == null || captured.PreciseLocalRects == null)
+            live.PreciseLocalRects = null;
         else
-        {
-            _dirtyElements[element] = captured;
-        }
+            live.PreciseLocalRects.AddRange(captured.PreciseLocalRects);
+        if (captured.RetryCount > live.RetryCount)
+            live.RetryCount = captured.RetryCount;
     }
 
     // RC4-a：空 bounds 保留重试的上限。保留只发生在 layout-invalid（LayoutManager
@@ -13500,8 +13562,9 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         {
             if (_frameDirtyElements.Count > 0)
             {
-                foreach (var (element, entry) in _frameDirtyElements)
+                foreach (var element in _frameDirtyElements.Keys)
                 {
+                    ref var entry = ref CollectionsMarshal.GetValueRefOrNullRef(_frameDirtyElements, element);
                     bool keep = (!element.IsMeasureValid || !element.IsArrangeValid)
                         && ReferenceEquals(element.GetWindowHostOrNull(), this)
                         && ++entry.RetryCount <= DirtyRetryLimit;
@@ -13543,7 +13606,8 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     /// </summary>
     private DirtyRegionAggregator? BuildFlushAggregator(Rect windowBounds)
     {
-        DirtyRegionAggregator? agg = null;
+        var agg = _frameDirtyRegions ??= new DirtyRegionAggregator();
+        agg.Clear();
         for (int h = 0; h < DirtyHistoryCount; h++)
         {
             var history = _dirtyHistory[h];
@@ -13552,11 +13616,10 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             {
                 var clipped = Rect.Intersect(r, windowBounds);
                 if (clipped.IsEmpty) continue;
-                agg ??= new DirtyRegionAggregator(capacity: 32);
                 agg.Add(clipped);
             }
         }
-        if (agg == null) return null;
+        if (agg.IsEmpty) return null;
         // Same DPI-aware margin as the normal partial path so the flush covers the
         // same anti-aliased fringe the original present did.
         double margin = Math.Max(2.0, 2.0 * Math.Max(1.0, _dpiScale));
@@ -13578,21 +13641,34 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         bool supportsPartialPresentation)
         => supportsPartialPresentation && backend == RenderBackend.D3D12;
 
-    internal static int ComputeBackBufferConvergenceDelayMs(bool isSizing)
+    internal static int ComputeBackBufferConvergenceDelayMs(int frameIntervalMs, bool isSizing, bool scrollFrame = false)
     {
         if (isSizing)
         {
             return 1;
         }
 
-        // Two nominal frames is long enough for the next real interaction frame
-        // to cancel/replace this timer, yet short enough that an isolated update
-        // converges before it can be perceived. Clamp unusual refresh reports so
-        // the quiet grace stays bounded on both very-high-Hz and low-Hz displays.
-        return Math.Clamp(CompositionTarget.FrameIntervalMs * 2, 8, 50);
+        // Wheel and pointer updates can arrive at a lower rate than a high
+        // refresh display. Leave time for the next update before spending a
+        // present on unchanged scroll content.
+        return Math.Clamp(frameIntervalMs * (scrollFrame ? 3 : 2), scrollFrame ? 32 : 8, 50);
     }
 
-    private void HandlePresentedFrameFlush(bool isFlushFrame)
+    internal void NoteScrollOffsetChanged()
+    {
+        // A physical scroll can register viewport damage without invalidating
+        // the window. Request the frame even if the scrollbar has no work.
+        if (!HasRenderFlag(RenderFlag_Rendering | RenderFlag_Scheduled | RenderFlag_DirtyBetween))
+            InvalidateWindow();
+
+        if (RenderTarget is { } target && RequiresBackBufferConvergence(target.Backend, target.SupportsPartialPresentation))
+        {
+            _lastScrollOffsetChange = Stopwatch.GetTimestamp();
+            TryScheduleScrollFrame();
+        }
+    }
+
+    private void HandlePresentedFrameFlush(bool isFlushFrame, bool scrollDragFrame)
     {
         var renderTarget = RenderTarget;
         if (renderTarget == null ||
@@ -13632,17 +13708,25 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         // so DirtyHistoryCount(=2) covers the deepest reachable config. Assert it so
         // raising the native buffer cap without growing the ring fails loudly in Debug
         // instead of silently re-introducing the stale-buffer bug on the deepest buffer.
+        int swapBufferCount = Math.Max(DefaultSwapBufferCount, Volatile.Read(ref _lastSwapBufferCount));
         System.Diagnostics.Debug.Assert(
-            DirtyHistoryCount >= _lastSwapBufferCount - 1,
+            DirtyHistoryCount >= swapBufferCount - 1,
             $"Dirty-history ring too shallow (DirtyHistoryCount={DirtyHistoryCount}) for " +
-            $"swapBufferCount={_lastSwapBufferCount}: the deepest FLIP buffer would stay stale.");
+            $"swapBufferCount={swapBufferCount}: the deepest FLIP buffer would stay stale.");
         // Arm one flush per OTHER back buffer, but NEVER more than the dirty-history ring can
         // rebuild (BuildFlushAggregator unions exactly DirtyHistoryCount frames). In the
         // reachable config (native clamps N to [2, FrameCount=3]) N-1 ∈ {1,2} == DirtyHistoryCount,
         // so this clamp is a no-op today; it future-proofs a native FrameCount bump (the assert
         // above only fires in Debug) against re-introducing the stale-deepest-buffer bug in Release.
-        _partialPresentsToFlush = Math.Clamp(_lastSwapBufferCount - 1, 1, DirtyHistoryCount);
-        int delayMs = ComputeBackBufferConvergenceDelayMs(_isSizing);
+        _partialPresentsToFlush = Math.Clamp(swapBufferCount - 1, 1, DirtyHistoryCount);
+        long now = Stopwatch.GetTimestamp();
+        int frameIntervalMs = CompositionTarget.FrameIntervalMs;
+        int scrollDelayMs = ComputeBackBufferConvergenceDelayMs(frameIntervalMs, _isSizing, scrollFrame: true);
+        bool scrollFrame = scrollDragFrame || (_lastScrollOffsetChange != 0 &&
+            Stopwatch.GetElapsedTime(_lastScrollOffsetChange, now).TotalMilliseconds <= scrollDelayMs);
+        int delayMs = scrollFrame ? scrollDelayMs : ComputeBackBufferConvergenceDelayMs(frameIntervalMs, _isSizing);
+        _backBufferConvergenceDeadline = _isSizing ? 0 : now +
+            (Stopwatch.Frequency * delayMs + 999) / 1000;
         ScheduleDeferredRender(delayMs);
     }
 
@@ -13721,7 +13805,20 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
     private void ClearBackground(RenderTarget renderTarget)
     {
-        ClearBackground(renderTarget, clipRegion: null);
+        if (Background is SolidColorBrush solid)
+        {
+            var color = solid.Color;
+            var alpha = color.A / 255f;
+            // Metal premultiplies the straight RGBA values supplied to Clear.
+            var rgbScale = renderTarget.Backend == RenderBackend.Metal ? 1f : alpha;
+            renderTarget.Clear(color.R / 255f * rgbScale, color.G / 255f * rgbScale,
+                color.B / 255f * rgbScale, alpha);
+        }
+        else
+        {
+            float alpha = SystemBackdrop != WindowBackdropType.None || AllowsTransparency ? 0f : 1f;
+            renderTarget.Clear(0f, 0f, 0f, alpha);
+        }
     }
 
     /// <summary>
@@ -13736,104 +13833,45 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             RenderContext.GetOrCreateCurrent(RenderBackend.Auto);
     }
 
-    /// <summary>
-    /// Clears the window background.  When <paramref name="clipRegion"/> is non-null
-    /// a clip-aware fill is used instead of <c>D2D1::Clear</c>, which ignores D2D clips
-    /// and would destroy transparent punch-through areas (e.g. WebView composition holes)
-    /// outside the dirty region.
-    /// </summary>
-    private void ClearBackground(RenderTarget renderTarget, Rect? clipRegion)
+    private void ClearBackgroundInDirtyRegion(RenderTarget renderTarget, RenderTargetDrawingContext drawingContext, Rect rect)
     {
-        if (clipRegion == null)
+        // Metal clears only the registered damage on a partial frame. Its
+        // replace pass can retire old color samples before replaying the scene.
+        if (renderTarget.Backend == RenderBackend.Metal)
         {
-            // Full render — D2D Clear is safe because the entire surface is redrawn.
-            if (Background is SolidColorBrush solidFull)
-            {
-                var c = solidFull.Color;
-                // Composition swap chain 用 DXGI_ALPHA_MODE_PREMULTIPLIED：app 必须提供已预乘
-                // alpha 的 RGB（即 RGB *= A）。否则 Colors.Transparent = (R=255, G=255, B=255, A=0)
-                // 这种 WPF 历史习惯的"透明白"会被 DWM 渲染为不透明白色（A=0 被弱化、RGB=255 直接显示）。
-                // 在这里预乘后：(255, 255, 255, 0) → (0, 0, 0, 0)，PREMULTIPLIED 合法值，真透明。
-                // 半透明色如 (255, 0, 0, 128) → (128, 0, 0, 128)，与 swap chain 期望一致。
-                var a = c.A / 255f;
-                // Metal converts straight RGBA to premultiplied pixels itself.
-                // Multiplying here as well would darken translucent backgrounds.
-                var rgbScale = renderTarget.Backend == RenderBackend.Metal ? 1f : a;
-                renderTarget.Clear(c.R / 255f * rgbScale, c.G / 255f * rgbScale, c.B / 255f * rgbScale, a);
-            }
-            else if (SystemBackdrop != WindowBackdropType.None || AllowsTransparency)
-            {
-                renderTarget.Clear(0.0f, 0.0f, 0.0f, 0.0f);
-            }
-            else
-            {
-                renderTarget.Clear(0.0f, 0.0f, 0.0f, 1.0f);
-            }
+            ClearBackground(renderTarget);
             return;
         }
 
-        // Partial render — use clip-aware operations to avoid destroying content
-        // outside the dirty region (D2D Clear ignores all clips).
-        var r = clipRegion.Value;
-        if (Background is SolidColorBrush solidPartial)
+        // Clear can ignore the current clip. Fill only the damage bounds so pixels
+        // outside it, including transparent native child surfaces, survive.
+        if (Background is SolidColorBrush solid)
         {
-            // For opaque backgrounds, FillRectangle is clip-aware and equivalent
-            // to Clear within the clip region.  For semi-transparent backgrounds
-            // PunchTransparentRect (D2D1_PRIMITIVE_BLEND_COPY) is needed to
-            // overwrite rather than blend.
-            if (solidPartial.Color.A == 255)
+            var color = solid.Color;
+            if (color.A == 255)
             {
-                // 不透明色不需要预乘（A=1 时 RGB*A = RGB）
-                var context = ResolveRenderTargetContext(renderTarget);
-                using var brush = context.CreateSolidBrush(
-                    solidPartial.Color.R / 255f,
-                    solidPartial.Color.G / 255f,
-                    solidPartial.Color.B / 255f,
-                    solidPartial.Color.A / 255f);
-                renderTarget.FillRectangle(
-                    (float)r.X, (float)r.Y,
-                    (float)r.Width, (float)r.Height,
-                    brush);
+                drawingContext.FillOpaqueBackground(rect, color);
+                return;
             }
-            else
-            {
-                renderTarget.PunchTransparentRect(
-                    (float)r.X, (float)r.Y,
-                    (float)r.Width, (float)r.Height);
-                if (solidPartial.Color.A > 0)
-                {
-                    // 半透明色：RGB 必须预乘 alpha 才符合 PREMULTIPLIED swap chain 期望——
-                    // 否则 Colors.Transparent = (255,255,255,0) 这种 WPF 历史"透明白"被 DWM
-                    // 渲染成不透明白色。同 ClearBackground 全屏路径，跟着预乘。
-                    var a = solidPartial.Color.A / 255f;
-                    var rgbScale = renderTarget.Backend == RenderBackend.Metal ? 1f : a;
-                    var context = ResolveRenderTargetContext(renderTarget);
-                    using var brush = context.CreateSolidBrush(
-                        solidPartial.Color.R / 255f * rgbScale,
-                        solidPartial.Color.G / 255f * rgbScale,
-                        solidPartial.Color.B / 255f * rgbScale,
-                        a);
-                    renderTarget.FillRectangle(
-                        (float)r.X, (float)r.Y,
-                        (float)r.Width, (float)r.Height,
-                        brush);
-                }
-            }
+
+            // Replace the old alpha before drawing a translucent background.
+            renderTarget.PunchTransparentRect((float)rect.X, (float)rect.Y, (float)rect.Width, (float)rect.Height);
+            if (color.A == 0) return;
+
+            var alpha = color.A / 255f;
+            var rgbScale = renderTarget.Backend == RenderBackend.Metal ? 1f : alpha;
+            var context = ResolveRenderTargetContext(renderTarget);
+            using var brush = context.CreateSolidBrush(color.R / 255f * rgbScale,
+                color.G / 255f * rgbScale, color.B / 255f * rgbScale, alpha);
+            renderTarget.FillRectangle((float)rect.X, (float)rect.Y, (float)rect.Width, (float)rect.Height, brush);
         }
         else if (SystemBackdrop != WindowBackdropType.None || AllowsTransparency)
         {
-            renderTarget.PunchTransparentRect(
-                (float)r.X, (float)r.Y,
-                (float)r.Width, (float)r.Height);
+            renderTarget.PunchTransparentRect((float)rect.X, (float)rect.Y, (float)rect.Width, (float)rect.Height);
         }
         else
         {
-            var context = ResolveRenderTargetContext(renderTarget);
-            using var brush = context.CreateSolidBrush(0.0f, 0.0f, 0.0f, 1.0f);
-            renderTarget.FillRectangle(
-                (float)r.X, (float)r.Y,
-                (float)r.Width, (float)r.Height,
-                brush);
+            drawingContext.FillOpaqueBackground(rect, Colors.Black);
         }
     }
 
@@ -13901,6 +13939,69 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         UpdateCustomTitleBarFrameMargins();
     }
 
+    internal void QueueScrollDragCommit(WeakReference<ScrollViewer> viewer)
+    {
+        var requests = _scrollDragCommits ??= new();
+        if (requests.Contains(viewer))
+            return;
+
+        requests.Enqueue(viewer);
+        InvalidateWindow();
+        TryScheduleScrollFrame();
+    }
+
+    private void TryScheduleScrollFrame()
+    {
+        // A scroll update can use the dispatcher once a display interval has
+        // elapsed. The next frame-clock tick handles updates arriving sooner.
+        if (_dispatcher is not { } dispatcher || !CheckAccess() || _isClosing || _isSizing || Handle == nint.Zero ||
+            _nativeWindowHidden || WindowState == WindowState.Minimized ||
+            _rtActive || RenderTarget is not { IsValid: true } ||
+            CompositionTarget.IsRenderingSuspended ||
+            HasRenderFlag(RenderFlag_Rendering | RenderFlag_Scheduled) ||
+            !HasRenderFlag(RenderFlag_DirtyBetween) ||
+            Stopwatch.GetElapsedTime(_lastRenderFrameStart).Ticks < CompositionTarget.FrameIntervalTicks ||
+            ShouldWaitForSwapCreditBeforeSchedulingFrame() ||
+            !TrySetRenderFlag(RenderFlag_Scheduled))
+            return;
+
+        ClearRenderFlag(RenderFlag_DirtyBetween);
+        if (dispatcher.BeginInvokeCritical(ProcessRender).Status == DispatcherOperationStatus.Aborted)
+        {
+            ClearRenderFlag(RenderFlag_Scheduled);
+            SetRenderFlag(RenderFlag_DirtyBetween);
+        }
+    }
+
+    private void ApplyScrollDragCommits(Queue<WeakReference<ScrollViewer>> requests)
+    {
+        // Leave any input queued by a callback for the following frame.
+        for (int count = requests.Count; count > 0; count--)
+        {
+            if (requests.Dequeue().TryGetTarget(out var viewer))
+                viewer.CommitScrollDragBeforeRender(this);
+        }
+    }
+
+    internal void QueueScrollCacheRefill(WeakReference<VirtualizingStackPanel> panel)
+    {
+        var requests = _scrollCacheRefills ??= new();
+        if (!requests.Contains(panel))
+            requests.Enqueue(panel);
+    }
+
+    private void ApplyScrollCacheRefills()
+    {
+        if (_scrollCacheRefills is not { } requests)
+            return;
+
+        for (int count = requests.Count; count > 0; count--)
+        {
+            if (requests.Dequeue().TryGetTarget(out var panel))
+                panel.RefillScrollCacheBeforeRender(this);
+        }
+    }
+
     private void UpdateLayoutForRender()
     {
         bool elideDirtyRects;
@@ -13912,6 +14013,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         _elideUiThreadDirtyRectsDuringFullLayout = elideDirtyRects;
         try
         {
+            ApplyScrollCacheRefills();
             UpdateLayout();
             if (RestoreLinuxFocusedElementVisibilityAfterLayout()) UpdateLayout();
         }
@@ -13961,8 +14063,19 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         // event-driven refresh behavior and still benefit from global validation.
         if (_platformWindow != null)
         {
+            bool isMacOS = OperatingSystem.IsMacOS();
+            if (isMacOS)
+            {
+                // AppKit sends MonitorsChanged when a window crosses screens.
+                // The process-wide display link follows the native key window.
+                if (!force || (HasMacOSNativeKeyWindow && !_macOSNativeIsKey))
+                    return;
+            }
+
             _ = CompositionTarget.UpdateRefreshRate(
                 _platformWindow.GetMonitorRefreshRate());
+            if (isMacOS)
+                CompositionTarget.NotifyMacOSFrameTimerDisplayChanged();
             return;
         }
 
@@ -14009,11 +14122,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     }
 
     /// <summary>
-    /// Called by CompositionTarget.FrameStarting at the start of each frame,
-    /// BEFORE animation handlers run. If any InvalidateWindow calls were blocked
-    /// between frames (hover changes, mouse tracking, property updates), this
-    /// ensures a render is scheduled for the current frame so those dirty elements
-    /// get painted along with the animation updates.
+    /// Retires pending input and checks render-target recovery before animations advance.
     /// </summary>
     private void OnFrameStarting()
     {
@@ -14028,8 +14137,8 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         // any dirty work just has to be replayed when the window is restored
         // (RequestFullInvalidation runs on resize anyway). Holding the dirty
         // flag avoids dropping invalidations that arrived during minimize.
-        if (WindowState == WindowState.Minimized) return;
-        if (_rtPhaseCaptureEnabled && _rtActive && (_nativeWindowHidden || base.Visibility != Visibility.Visible)) return;
+        if (_nativeWindowHidden || WindowState == WindowState.Minimized) return;
+        if (_rtPhaseCaptureEnabled && _rtActive && base.Visibility != Visibility.Visible) return;
 
         // A window whose render-target creation failed otherwise depends on the
         // DispatcherTimer retry chain, which bottoms out in the thread pool and
@@ -14058,8 +14167,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                     Debug.WriteLine("[OnFrameStarting] render target recovered by frame-clock retry");
                     RequestFullInvalidation();
                     InvalidateMeasure();
-                    // Sets RenderFlag_DirtyBetween, which the check below turns
-                    // into a scheduled render this same frame.
+                    // FrameReady draws the recovered target with the current animation state.
                     InvalidateWindow();
                 }
             }
@@ -14075,7 +14183,13 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                 Jalium.UI.Media.CompositionTarget.RequestFrame();
             }
         }
+    }
 
+    private void OnFrameReady()
+    {
+        // Animation callbacks can invalidate, hide, or close the window.
+        if (_isClosing || Handle == nint.Zero || _nativeWindowHidden || WindowState == WindowState.Minimized) return;
+        if (_rtPhaseCaptureEnabled && _rtActive && base.Visibility != Visibility.Visible) return;
         if (HasRenderFlag(RenderFlag_DirtyBetween))
         {
             // Once the D3D12 waitable owns pacing, keep a dirty frame banked
@@ -14088,9 +14202,9 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             }
 
             ClearRenderFlag(RenderFlag_DirtyBetween);
-            if (TrySetRenderFlag(RenderFlag_Scheduled))
+            if (TrySetRenderFlag(RenderFlag_Scheduled) && _dispatcher is { } dispatcher)
             {
-                _dispatcher?.BeginInvokeCritical(ProcessRender);
+                CompositionTarget.ScheduleRenderForFrame(dispatcher, ProcessRender);
             }
         }
     }
@@ -14151,7 +14265,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
         // Self-driven render loop (rewrite): bank the dirty for the next frame and ask
         // the central CompositionTarget loop to run. That loop ticks at the display
-        // refresh rate whether or not the mouse moves; OnFrameStarting turns
+        // refresh rate whether or not the mouse moves; OnFrameReady turns
         // RenderFlag_DirtyBetween into a RenderFrame on each tick, and the loop parks
         // (~0 CPU) once everything is clean and no animation remains.
         //
@@ -14163,6 +14277,9 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         // cap is now implicit: RenderFrame runs at most once per self-clocked tick, so
         // a 125 Hz hover burst still coalesces to one render per refresh interval.
         SetRenderFlag(RenderFlag_DirtyBetween);
+        // Keep damage while hidden without driving the shared clock. A visible
+        // window on the same dispatcher may still be producing its own frames.
+        if (_nativeWindowHidden) return;
         Jalium.UI.Media.CompositionTarget.RequestFrame();
         if (_rtPhaseCaptureEnabled && _rtActive && CheckAccess() && !_nativeWindowHidden && base.Visibility == Visibility.Visible && WindowState != WindowState.Minimized &&
             !CompositionTarget.IsRenderingSuspended && _rtCaptureScheduler is { } scheduler &&
@@ -14184,6 +14301,17 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         ProcessRender();
     }
 
+    void IWindowHost.RequestElementRender()
+    {
+        if (HasRenderFlag(RenderFlag_Rendering) && CheckAccess())
+        {
+            SetRenderFlag(RenderFlag_ElementRequested);
+            return;
+        }
+
+        InvalidateWindow();
+    }
+
     /// <summary>
     /// Adds a dirty element for partial rendering via native dirty rects.
     /// The element's full screen bounds are used.
@@ -14196,34 +14324,52 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         // dirty lock for those redundant entries only serializes the UI thread with
         // animation/timer invalidations. Background callers must still be recorded so
         // changes that arrive during layout survive into the next frame.
-        if (CheckAccess() && _elideUiThreadDirtyRectsDuringFullLayout) return;
+        bool onDispatcher = CheckAccess();
+        if (onDispatcher && _elideUiThreadDirtyRectsDuringFullLayout) return;
 
+        // Viewport geometry is dispatcher-owned. Resolve it outside the
+        // shared lock before capturing the dirty entry.
+        var viewportClip = onDispatcher ? element.GetVirtualizedRowDamageClip(this) : null;
         // Thread-safe: background threads (System.Threading.Timer callbacks from
         // ProgressBar, Storyboard, caret timers) call InvalidateVisual → AddDirtyElement.
         lock (_dirtyLock)
+            RegisterDirtyElementLocked(element, viewportClip: viewportClip);
+    }
+
+    void IWindowHost.AddLayoutDisplacement(UIElement element, Rect oldBounds, Rect newBounds)
+    {
+        // Layout already computed the effect-aware new bounds. Record the old
+        // position and the dirty element in one visit to the same lock.
+        lock (_dirtyLock)
         {
-            // Only capture pre-layout bounds on first registration per frame.
-            // This preserves the true "old" position before UpdateLayout moves things.
-            if (_dirtyElements.TryGetValue(element, out var entry))
-            {
-                // Already registered. A caller now wants full-element dirty, which
-                // supersedes any precise sub-rect list we had.
-                entry.PreciseLocalRects = null;
-                return;
-            }
-            _dirtyElements[element] = new DirtyElementEntry
-            {
-                // Transform- AND effect-aware (RC4-c): capture where the element's ink
-                // actually rasterizes — incl. any RenderTransform in effect plus the
-                // Effect (DropShadow/Glow) padding overflow — so a moved/scaled/rotated
-                // element leaves no stale pixels or shadow tails. No-transform,
-                // no-effect chains fall back to GetScreenBounds (identical).
-                PreLayoutBounds = element.GetDirtyRenderBounds(),
-                PreciseLocalRects = null,
-                // RC4-c：上一次真实被 present 覆盖的 AABB（不连续跳变擦除通道）。
-                PrevPaintedBounds = element.LastDirtyBounds,
-            };
+            if (!oldBounds.IsEmpty && oldBounds.Width > 0 && oldBounds.Height > 0)
+                RegisterFreeDirtyRectLocked(oldBounds);
+            RegisterDirtyElementLocked(element, newBounds);
         }
+    }
+
+    private void RegisterDirtyElementLocked(UIElement element, Rect? bounds = null, Rect? viewportClip = null)
+    {
+        // Capture bounds only on the first registration. A full-element dirty
+        // request supersedes any precise rectangles supplied earlier in this frame.
+        ref var entry = ref CollectionsMarshal.GetValueRefOrNullRef(_dirtyElements, element);
+        if (!Unsafe.IsNullRef(ref entry))
+        {
+            entry.PreciseLocalRects = null;
+            return;
+        }
+
+        _dirtyElements[element] = new DirtyElementEntry
+        {
+            PreLayoutBounds = bounds ?? CaptureDirtyBounds(element, viewportClip),
+            PrevPaintedBounds = element.GetPreviousPaintedBounds(),
+        };
+    }
+
+    private static Rect CaptureDirtyBounds(UIElement element, Rect? viewportClip)
+    {
+        var bounds = element.GetDirtyRenderBounds();
+        return viewportClip is { } clip ? Rect.Intersect(bounds, clip) : bounds;
     }
 
     /// <summary>
@@ -14234,14 +14380,17 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     /// </summary>
     public void AddDirtyElement(UIElement element, Rect localDirtyRect)
     {
-        if (localDirtyRect.IsEmpty || localDirtyRect.Width <= 0 || localDirtyRect.Height <= 0)
+        if (localDirtyRect.IsEmpty || localDirtyRect.Width <= 0 || localDirtyRect.Height <= 0 ||
+            (_nativeWindowHidden && Handle != nint.Zero))
         {
             AddDirtyElement(element);
             return;
         }
 
-        if (CheckAccess() && _elideUiThreadDirtyRectsDuringFullLayout) return;
+        bool onDispatcher = CheckAccess();
+        if (onDispatcher && _elideUiThreadDirtyRectsDuringFullLayout) return;
 
+        var viewportClip = onDispatcher ? element.GetVirtualizedRowDamageClip(this) : null;
         lock (_dirtyLock)
         {
             if (!_dirtyElements.TryGetValue(element, out var entry))
@@ -14249,9 +14398,9 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                 entry = new DirtyElementEntry
                 {
                     // Transform- and effect-aware (see AddDirtyElement(element) overload).
-                    PreLayoutBounds = element.GetDirtyRenderBounds(),
+                    PreLayoutBounds = CaptureDirtyBounds(element, viewportClip),
                     PreciseLocalRects = new List<Rect>(2),
-                    PrevPaintedBounds = element.LastDirtyBounds,
+                    PrevPaintedBounds = element.GetPreviousPaintedBounds(),
                 };
                 _dirtyElements[element] = entry;
             }
@@ -14273,7 +14422,17 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     {
         if (screenRect.IsEmpty || screenRect.Width <= 0 || screenRect.Height <= 0) return;
         if (CheckAccess() && _elideUiThreadDirtyRectsDuringFullLayout) return;
-        lock (_dirtyLock) { _dirtyFreeRects.Add(screenRect); }
+        lock (_dirtyLock) { RegisterFreeDirtyRectLocked(screenRect); }
+    }
+
+    private void RegisterFreeDirtyRectLocked(Rect screenRect)
+    {
+        // A hidden surface can accumulate animation damage for many frame
+        // intervals. Repaint it once rather than storing every old rectangle.
+        if (_nativeWindowHidden && Handle != nint.Zero)
+            MarkFullInvalidationLocked();
+        else
+            _dirtyFreeRects.Add(screenRect);
     }
 
     /// <summary>
@@ -15808,8 +15967,15 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         // otherwise hit-test against stale geometry (the bug that forced the
         // previous TryHitTestCachedSubtree fast path to be disabled).
         EnsureLayoutValidForInput();
+        return HitTestArrangedTree(windowPosition);
+    }
 
+    private UIElement? HitTestArrangedTree(Point windowPosition)
+    {
         long generation = _layoutManager.Generation;
+        // Physical scroll translation can move content without a queued layout
+        // pass, so the layout generation alone does not validate the hit.
+        long screenOffsetEpoch = UIElement.ScreenOffsetEpoch;
         // Popup/modal roots can be attached to OverlayLayer between two input messages without
         // changing the owner's normal content-layout generation.  Never reuse an underlying-tree
         // hit while an overlay is active; the overlay must receive first hit-test priority.
@@ -15818,6 +15984,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                                        ActiveInPlaceDialogs.Count != 0;
         if (!overlayRequiresFreshHit &&
             generation == _hitMemoLayoutGeneration &&
+            screenOffsetEpoch == _hitMemoScreenOffsetEpoch &&
             UIElement.HitTestEpoch == _hitMemoHitTestEpoch &&
             _hitMemoPoint == windowPosition &&
             (_hitMemoElement == null || IsElementAttachedToThisWindow(_hitMemoElement)))
@@ -15828,6 +15995,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         var hitElement = HitTest(windowPosition)?.VisualHit as UIElement;
 
         _hitMemoLayoutGeneration = generation;
+        _hitMemoScreenOffsetEpoch = screenOffsetEpoch;
         _hitMemoHitTestEpoch = UIElement.HitTestEpoch;
         _hitMemoPoint = windowPosition;
         _hitMemoElement = hitElement;
@@ -16796,6 +16964,11 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     double IInputDispatcherHost.DpiScale => _dpiScale;
 
     UIElement? IInputDispatcherHost.HitTestElement(Point windowPosition, string tag) => HitTestElement(windowPosition, tag);
+
+    UIElement? IInputDispatcherHost.HitTestWheelElement(Point windowPosition, bool canDeferSlotLayout) =>
+        canDeferSlotLayout && !_isFirstLayout && !_layoutManager.HasPendingLayoutOutsideScrolling
+            ? HitTestArrangedTree(windowPosition)
+            : HitTestElement(windowPosition, "mouse-wheel");
     HitTestResult? IInputDispatcherHost.HitIgnoringOverlay(Point windowPosition) => HitIgnoringOverlay(windowPosition);
 
     OverlayLayer IInputDispatcherHost.OverlayLayer => OverlayLayer;

@@ -411,8 +411,7 @@ internal sealed class DrawingRecorder : DrawingContextAdapter,
     public override void DrawText(FormattedText formattedText, Point origin)
     {
         if (Jalium.UI.Styling.CssFontFaces.IsBlocked(formattedText.FontFamily)) return;
-        var snapshot = _snapshotInputs ? DrawInputSnapshotter.SnapshotText(formattedText) : formattedText;
-        var canonical = DrawingObjectPool.CanonicalizeFormattedText(snapshot);
+        var canonical = DrawingObjectPool.CanonicalizeFormattedText(formattedText, _snapshotInputs);
         _commands.Add(DrawCommand.Text(canonical, origin));
 
         // Text layout bounds aren't known until DirectWrite lays out the
@@ -443,11 +442,15 @@ internal sealed class DrawingRecorder : DrawingContextAdapter,
         canonicalBrush = canonicalBrush?.CssGradientLayout is not null
             ? SnapBrush(canonicalBrush, geometry.Bounds)
             : SnapBrush(canonicalBrush);
-        var paintBounds = GradientPaintCoordinates.StrokeBounds(pen?.Brush, geometry.Bounds, pen?.Thickness ?? 0);
-        if (geometry is LineGeometry && GradientPaintCoordinates.IsCssImage(pen?.Brush))
+        Rect? paintBounds = null;
+        if (_snapshotInputs && pen is { Brush: GradientBrush { CssImageLayout: not null } gradient })
         {
-            paintBounds = geometry.Bounds;
-            paintBounds.Inflate((pen?.Thickness ?? 0) / 2, (pen?.Thickness ?? 0) / 2);
+            var bounds = geometry.Bounds;
+            if (geometry is LineGeometry)
+                bounds.Inflate(pen.Thickness / 2, pen.Thickness / 2);
+            else
+                bounds = GradientPaintCoordinates.StrokeBounds(gradient, bounds, pen.Thickness);
+            paintBounds = bounds;
         }
         var canonicalPen = SnapPen(DrawingObjectPool.CanonicalizePen(pen), paintBounds);
         var capturedGeometry = SnapGeometry(geometry);
@@ -534,17 +537,47 @@ internal sealed class DrawingRecorder : DrawingContextAdapter,
 
     public override void PushClip(Geometry clipGeometry)
     {
+        if (_snapshotInputs && clipGeometry is RectangleGeometry
+            {
+                IsFrozen: false,
+                Transform: null,
+                BoundsClipEdges: ClipEdges.All,
+                HasPerCornerRadii: false,
+                RadiusX: 0,
+                RadiusY: 0
+            } rectangle)
+        {
+            PushRectangleClip(rectangle.Rect);
+            return;
+        }
+
         var capturedGeometry = SnapGeometry(clipGeometry);
         _commands.Add(DrawCommand.PushClipCmd(capturedGeometry));
-        if (!_wholeFrame) _bounds.PushClip(capturedGeometry);
+        TrackClip(capturedGeometry, default);
+    }
+
+    internal override void PushRectangleClip(Rect bounds)
+    {
+        _commands.Add(DrawCommand.PushRectangleClipCmd(bounds));
+        TrackClip(null, bounds);
+    }
+
+    private void TrackClip(Geometry? geometry, Rect rectangle)
+    {
+        if (!_wholeFrame)
+        {
+            _bounds.PushClip(geometry?.Bounds ?? rectangle);
+            return;
+        }
+
         PushFrameClipState();
-        if (_wholeFrame && _frameTransformDepth == 0 &&
-            capturedGeometry is not RectangleGeometry { BoundsClipEdges: not ClipEdges.All })
+        if (_frameTransformDepth == 0 &&
+            geometry is not RectangleGeometry { BoundsClipEdges: not ClipEdges.All })
         {
             // Clips and child offsets use the same absolute managed coordinates.
             // A partial-edge layout clip cannot be represented by its finite
             // geometry bounds; retain the ancestor clip in that case.
-            var bounds = capturedGeometry.Bounds;
+            var bounds = geometry?.Bounds ?? rectangle;
             var clip = bounds.IsEmpty ? Rect.Empty : new Rect(
                 bounds.X + _recordedOffset.X, bounds.Y + _recordedOffset.Y,
                 bounds.Width, bounds.Height);

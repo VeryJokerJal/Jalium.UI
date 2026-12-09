@@ -240,7 +240,11 @@ public class VisualStateGroup : DependencyObject
 
     internal VisualState? GetState(string stateName)
     {
-        return _states.FirstOrDefault(state => state.Name == stateName);
+        foreach (var state in _states)
+            if (state.Name == stateName)
+                return state;
+
+        return null;
     }
 
     internal void RaiseCurrentStateChanging(
@@ -647,9 +651,9 @@ public class VisualStateManager : DependencyObject
         out VisualStateGroup? group,
         out VisualState? state)
     {
-        foreach (var item in groups)
+        for (int i = 0; i < groups.Count; i++)
         {
-            if (item is not VisualStateGroup candidateGroup)
+            if (groups[i] is not VisualStateGroup candidateGroup)
                 continue;
 
             var candidateState = candidateGroup.GetState(stateName);

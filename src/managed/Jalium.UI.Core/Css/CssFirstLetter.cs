@@ -23,6 +23,7 @@ internal static class CssFirstLetter
     private static int s_revision;
     internal static int Revision => Volatile.Read(ref s_revision);
     internal static void ContentChanged() { if (s_active) Interlocked.Increment(ref s_revision); }
+    internal static bool IsActive => s_active;
     internal static bool HasTargetOrAncestor(DependencyObject target)
     {
         if (!s_active) return false;

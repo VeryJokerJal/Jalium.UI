@@ -23,6 +23,17 @@ internal sealed class ItemHeightIndex
     // double keeps these sums exact across the full 10,000,000-row range.
     private double[] _blockSums = [];
     private double[] _blockPrefixes = [0d];
+    private int _blockPrefixesValidThrough;
+    private long _offsetVersion;
+
+    // A cursor belongs to one traversal of this index. A reentrant layout
+    // callback can still change measured heights between two lookups.
+    internal struct OffsetCursor
+    {
+        internal int Index;
+        internal double Offset;
+        internal long Version;
+    }
 
     // Per-block count of still-unmeasured items. Lets an estimate change be applied to the
     // unmeasured items incrementally across blocks (O(blocks)) instead of rebuilding the whole
@@ -34,6 +45,7 @@ internal sealed class ItemHeightIndex
     private int _measuredCount;
     private double _measuredTotal;
     private double _totalHeight;
+    private bool _estimateNeedsRecheck;
 
     public ItemHeightIndex(double estimatedHeight = 28d)
     {
@@ -48,14 +60,17 @@ internal sealed class ItemHeightIndex
 
     public void Reset(int count, double estimatedHeight)
     {
+        _offsetVersion++;
         _estimatedHeight = CoerceHeight(estimatedHeight);
         _count = Math.Max(0, count);
+        _estimateNeedsRecheck = false;
 
         if (_count == 0)
         {
             _measuredHeights = [];
             _blockSums = [];
             _blockPrefixes = [0d];
+            _blockPrefixesValidThrough = 0;
             _blockUnmeasured = [];
             _measuredCount = 0;
             _measuredTotal = 0;
@@ -203,7 +218,7 @@ internal sealed class ItemHeightIndex
         RebuildBlockSums();
     }
 
-    public void SetMeasuredHeight(int index, double height)
+    public void SetMeasuredHeight(int index, double height, bool updateEstimate = true)
     {
         if (index < 0 || index >= _count)
         {
@@ -212,6 +227,11 @@ internal sealed class ItemHeightIndex
 
         var newHeight = CoerceHeight(height);
         var oldMeasured = _measuredHeights[index];
+        if (newHeight == oldMeasured && (!_estimateNeedsRecheck || !updateEstimate))
+        {
+            return;
+        }
+
         var wasUnmeasured = oldMeasured <= 0;
         var oldResolved = wasUnmeasured ? _estimatedHeight : oldMeasured;
 
@@ -242,8 +262,10 @@ internal sealed class ItemHeightIndex
             _blockUnmeasured[block]--;
         }
 
-        var candidate = _measuredCount > 0 ? (float)(_measuredTotal / _measuredCount) : _estimatedHeight;
-        candidate = CoerceHeight(candidate);
+        var candidate = updateEstimate && _measuredCount > 0
+            ? CoerceHeight((float)(_measuredTotal / _measuredCount))
+            : _estimatedHeight;
+        _estimateNeedsRecheck = !updateEstimate;
 
         // When the running average drifts materially from the estimate, retarget it so unknown
         // items converge quickly — but apply the change to the still-unmeasured items
@@ -255,6 +277,7 @@ internal sealed class ItemHeightIndex
         // total are recomputed once (O(blocks)).
         if (_measuredCount >= 8 && Math.Abs(candidate - _estimatedHeight) > 0.5f)
         {
+            _offsetVersion++;
             double itemDelta = newHeight - oldResolved;
             if (itemDelta != 0d)
             {
@@ -263,25 +286,20 @@ internal sealed class ItemHeightIndex
 
             double estimateDelta = candidate - _estimatedHeight;
             _estimatedHeight = candidate;
+            double total = 0d;
             for (int b = 0; b < _blockSums.Length; b++)
             {
+                _blockPrefixes[b] = total;
                 var unmeasured = _blockUnmeasured[b];
                 if (unmeasured > 0)
                 {
                     _blockSums[b] += estimateDelta * unmeasured;
                 }
-            }
-
-            double running = 0d;
-            double total = 0d;
-            for (int b = 0; b < _blockSums.Length; b++)
-            {
-                _blockPrefixes[b] = running;
-                running += _blockSums[b];
                 total += _blockSums[b];
             }
 
-            _blockPrefixes[_blockSums.Length] = running;
+            _blockPrefixes[_blockSums.Length] = total;
+            _blockPrefixesValidThrough = _blockSums.Length;
             _totalHeight = total;
             return;
         }
@@ -294,11 +312,10 @@ internal sealed class ItemHeightIndex
         }
 
         _blockSums[block] += delta;
-        for (int i = block + 1; i < _blockPrefixes.Length; i++)
-        {
-            _blockPrefixes[i] += delta;
-        }
-
+        _offsetVersion++;
+        // Several rows may be measured in this block before a lookup needs
+        // the next prefix. Invalidate the suffix once and rebuild it on demand.
+        _blockPrefixesValidThrough = Math.Min(_blockPrefixesValidThrough, block);
         _totalHeight += delta;
     }
 
@@ -326,7 +343,8 @@ internal sealed class ItemHeightIndex
         }
 
         var block = index / BlockSize;
-        var offset = _blockPrefixes[Math.Clamp(block, 0, _blockPrefixes.Length - 1)];
+        UpdateBlockPrefixesThrough(block);
+        var offset = _blockPrefixes[block];
         var blockStart = block * BlockSize;
         for (int i = blockStart; i < index; i++)
         {
@@ -335,6 +353,46 @@ internal sealed class ItemHeightIndex
         }
 
         return offset;
+    }
+
+    public double GetOffsetForIndex(int index, ref OffsetCursor cursor)
+    {
+        if (index <= 0 || index >= _count)
+            return GetOffsetForIndex(index);
+
+        // Layout requests consecutive row offsets. Continue the previous
+        // prefix within this block, keeping the same order of additions.
+        int blockStart = index / BlockSize * BlockSize;
+        double offset;
+        if (cursor.Version == _offsetVersion && cursor.Index > blockStart && cursor.Index <= index)
+        {
+            offset = cursor.Offset;
+            for (int i = cursor.Index; i < index; i++)
+            {
+                var measured = _measuredHeights[i];
+                offset += measured > 0 ? measured : _estimatedHeight;
+            }
+        }
+        else
+        {
+            offset = GetOffsetForIndex(index);
+        }
+
+        cursor.Index = index;
+        cursor.Offset = offset;
+        cursor.Version = _offsetVersion;
+        return offset;
+    }
+
+    // Measuring the current item leaves the prefix before it intact within
+    // the block, unless the estimate for unmeasured items changed.
+    public double GetOffsetAfterMeasuredItem(int index, double offset, double previousEstimate)
+    {
+        var next = index + 1;
+        if (next >= _count || next % BlockSize == 0 || previousEstimate != _estimatedHeight)
+            return GetOffsetForIndex(next);
+
+        return offset + GetHeightAt(index);
     }
 
     public int GetIndexAtOffset(double offset)
@@ -354,30 +412,7 @@ internal sealed class ItemHeightIndex
             return _count - 1;
         }
 
-        int lo = 0;
-        int hi = _blockSums.Length - 1;
-        int block = 0;
-
-        while (lo <= hi)
-        {
-            var mid = (lo + hi) / 2;
-            var blockStart = _blockPrefixes[mid];
-            var blockEnd = _blockPrefixes[mid + 1];
-            if (offset < blockStart)
-            {
-                hi = mid - 1;
-            }
-            else if (offset >= blockEnd)
-            {
-                lo = mid + 1;
-            }
-            else
-            {
-                block = mid;
-                break;
-            }
-        }
-
+        int block = GetBlockAtOffset(offset);
         var remaining = offset - _blockPrefixes[block];
         var start = block * BlockSize;
         var end = Math.Min(start + BlockSize, _count);
@@ -396,6 +431,56 @@ internal sealed class ItemHeightIndex
         return Math.Min(_count - 1, end);
     }
 
+    private void UpdateBlockPrefixesThrough(int block)
+    {
+        for (int i = _blockPrefixesValidThrough; i < block; i++)
+        {
+            _blockPrefixes[i + 1] = _blockPrefixes[i] + _blockSums[i];
+        }
+
+        _blockPrefixesValidThrough = Math.Max(_blockPrefixesValidThrough, block);
+    }
+
+    private int GetBlockAtOffset(double offset)
+    {
+        int block = _blockPrefixesValidThrough;
+        double prefix = _blockPrefixes[block];
+        if (block < _blockSums.Length && offset >= prefix)
+        {
+            // A nearby scroll only needs the blocks through its new viewport.
+            do
+            {
+                prefix += _blockSums[block];
+                _blockPrefixes[++block] = prefix;
+            }
+            while (block < _blockSums.Length && offset >= prefix);
+
+            _blockPrefixesValidThrough = block;
+            return block - 1;
+        }
+
+        int low = 0;
+        int high = block - 1;
+        while (low <= high)
+        {
+            int mid = (low + high) / 2;
+            if (offset < _blockPrefixes[mid])
+            {
+                high = mid - 1;
+            }
+            else if (offset >= _blockPrefixes[mid + 1])
+            {
+                low = mid + 1;
+            }
+            else
+            {
+                return mid;
+            }
+        }
+
+        return Math.Min(low, _blockSums.Length - 1);
+    }
+
     private static float CoerceHeight(double value)
     {
         if (double.IsNaN(value) || double.IsInfinity(value))
@@ -408,10 +493,15 @@ internal sealed class ItemHeightIndex
 
     private void RebuildBlockSums()
     {
+        _offsetVersion++;
+        // Removing or moving measured rows can change the running average.
+        // Preserve the next measurement's estimate check even if its height repeats.
+        _estimateNeedsRecheck = true;
         if (_count == 0)
         {
             _blockSums = [];
             _blockPrefixes = [0d];
+            _blockPrefixesValidThrough = 0;
             _blockUnmeasured = [];
             _measuredCount = 0;
             _measuredTotal = 0;
@@ -458,10 +548,7 @@ internal sealed class ItemHeightIndex
             _totalHeight += resolved;
         }
 
-        for (int i = 0; i < _blockSums.Length; i++)
-        {
-            _blockPrefixes[i + 1] = _blockPrefixes[i] + _blockSums[i];
-        }
+        _blockPrefixesValidThrough = 0;
     }
 
     private void InitializeUnmeasuredBlockSums()
@@ -488,6 +575,7 @@ internal sealed class ItemHeightIndex
         }
 
         _blockPrefixes[blockCount] = running;
+        _blockPrefixesValidThrough = blockCount;
         _totalHeight = running;
     }
 }

@@ -191,7 +191,7 @@ internal static class CssBackgroundTextClip
         public override void PushClip(Geometry geometry)
         {
             _offsetStack.Push(null);
-            _bounds.PushClip(new RectangleGeometry(Place(geometry.Bounds)));
+            _bounds.PushClip(Place(geometry.Bounds));
         }
         public override void PushTransform(Transform transform)
         {

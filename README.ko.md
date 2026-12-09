@@ -4,13 +4,13 @@
 
 # Jalium.UI
 
-**.NET 10용 GPU 가속 크로스 플랫폼 UI 프레임워크**
+**.NET 10 및 .NET 11용 GPU 가속 크로스 플랫폼 UI 프레임워크**
 
 **C#**, **Razor를 지원하는 JALXAML**, **CSS 스타일 및 레이아웃**으로 **Windows**, **macOS**, **Linux**, **Android** 네이티브 렌더링을 제공하며 **iOS/iPadOS**·**tvOS** 개발 호스트와 **visionOS** 네이티브 빌드 경로도 포함합니다.
 
 [![NuGet](https://img.shields.io/nuget/v/Jalium.UI?style=flat-square&logo=nuget&label=NuGet&color=004880)](https://www.nuget.org/packages/Jalium.UI)
 [![Release](https://img.shields.io/github/v/release/VeryJokerJal/Jalium.UI?style=flat-square&logo=github&label=Release)](https://github.com/VeryJokerJal/Jalium.UI/releases/latest)
-[![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4?style=flat-square&logo=dotnet)](https://dotnet.microsoft.com/)
+[![.NET 10 및 11](https://img.shields.io/badge/.NET-10%20%2F%2011-512BD4?style=flat-square&logo=dotnet)](https://dotnet.microsoft.com/)
 [![Linux CI](https://img.shields.io/github/actions/workflow/status/VeryJokerJal/Jalium.UI/linux.yml?branch=master&style=flat-square&logo=linux&label=Linux)](https://github.com/VeryJokerJal/Jalium.UI/actions/workflows/linux.yml)
 [![Apple CI](https://img.shields.io/github/actions/workflow/status/VeryJokerJal/Jalium.UI/apple.yml?branch=master&style=flat-square&logo=apple&label=Apple)](https://github.com/VeryJokerJal/Jalium.UI/actions/workflows/apple.yml)
 [![License](https://img.shields.io/github/license/VeryJokerJal/Jalium.UI?style=flat-square&label=License)](https://github.com/VeryJokerJal/Jalium.UI/blob/master/LICENSE)
@@ -66,7 +66,7 @@
 ## 플랫폼과 프로젝트 상태
 
 > [!IMPORTANT]
-> 현재 소스 버전은 **26.11.0**이며 [`Directory.Build.props`](https://github.com/VeryJokerJal/Jalium.UI/blob/master/Directory.Build.props)에 정의되어 있습니다. 개발이 진행 중이므로 모든 `Jalium.UI.*` 패키지 버전을 맞춰 주세요. 소스 구현, 패키지 구조, 검증 범위는 다음과 같이 구분됩니다.
+> 현재 소스 버전은 **26.11.2**이며 [`Directory.Build.props`](https://github.com/VeryJokerJal/Jalium.UI/blob/master/Directory.Build.props)에 정의되어 있습니다. 개발이 진행 중이므로 모든 `Jalium.UI.*` 패키지 버전을 맞춰 주세요. 소스 구현, 패키지 구조, 검증 범위는 다음과 같이 구분됩니다.
 
 | 플랫폼 | 앱 진입점 | 네이티브 호스트와 렌더링 | 범위 |
 | --- | --- | --- | --- |
@@ -256,13 +256,13 @@ GPU 백엔드(D3D12/Vulkan/Metal)와 경로 렌더링 엔진(`RenderingEngine.Im
 앱 대상 플랫폼의 진입 패키지를 선택합니다.
 
 ```bash
-dotnet add package Jalium.UI.Desktop --version 26.11.0   # Windows
-dotnet add package Jalium.UI.Linux --version 26.11.0     # Linux
-dotnet add package Jalium.UI.MacOS --version 26.11.0     # macOS
-dotnet add package Jalium.UI.Android --version 26.11.0   # Android
+dotnet add package Jalium.UI.Desktop --version 26.11.2   # Windows
+dotnet add package Jalium.UI.Linux --version 26.11.2     # Linux
+dotnet add package Jalium.UI.MacOS --version 26.11.2     # macOS
+dotnet add package Jalium.UI.Android --version 26.11.2   # Android
 ```
 
-대상에 맞는 명령 하나만 실행하고 플랫폼 표에 맞춰 타깃 프레임워크와 필요한 .NET workload를 설정하세요. 공유 라이브러리는 `Jalium.UI`를 참조하고 최종 앱이 네이티브 플랫폼 진입점을 제공합니다. iOS/tvOS 개발은 소스 프로젝트와 정적 네이티브 페이로드를 사용합니다.
+대상 플랫폼에 맞는 패키지를 사용하세요. .NET 10 앱은 플랫폼 표의 타깃 프레임워크를 사용합니다. .NET 11 앱은 `net11.0-windows`, `net11.0`, `net11.0-macos`, `net11.0-android`를 사용하고 필요에 따라 해당 .NET workload를 설치할 수 있습니다. 공유 라이브러리는 `Jalium.UI`를 참조하고 최종 앱이 네이티브 플랫폼 진입점을 제공합니다. iOS/tvOS 개발은 소스 프로젝트와 정적 네이티브 페이로드를 사용합니다.
 
 ---
 
@@ -281,7 +281,7 @@ Windows에서 빈 디렉터리를 만들고 `HelloJalium.csproj`를 추가합니
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Jalium.UI.Desktop" Version="26.11.0" />
+    <PackageReference Include="Jalium.UI.Desktop" Version="26.11.2" />
   </ItemGroup>
 </Project>
 ```
@@ -404,7 +404,7 @@ CSS는 구현된 선택자, 캐스케이드/레이어, 사용자 속성, 미디�
 
 | 범위 | 요구 사항 |
 | --- | --- |
-| **관리형** | [`global.json`](https://github.com/VeryJokerJal/Jalium.UI/blob/master/global.json)에 맞는 .NET 10 SDK. 최소 `10.0.300`, `latestFeature` 롤포워드, 미리 보기 허용 |
+| **관리형** | [`global.json`](https://github.com/VeryJokerJal/Jalium.UI/blob/master/global.json)의 `major` 롤포워드로 .NET SDK `10.0.300` 또는 호환되는 상위 버전 선택 |
 | **네이티브** | CMake **3.28+**, C++20 도구 체인. Apple 소스는 Objective-C++도 사용 |
 | **Windows 네이티브 솔루션** | Visual Studio C++ 워크로드, Windows SDK, **v145** 도구 집합, 전체 솔루션에 필요한 Vulkan SDK |
 | **Linux** | Ninja, GCC/Clang, Vulkan 헤더/로더, X11/Wayland 개발 라이브러리, Fontconfig. [종속성 목록](https://github.com/VeryJokerJal/Jalium.UI/blob/master/docs/linux.md#build-validate-and-package) 참조 |

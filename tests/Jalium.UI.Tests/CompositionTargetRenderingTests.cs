@@ -17,6 +17,7 @@ public class CompositionTargetRenderingTests
             Assert.True(CompositionTarget.UpdateRefreshRate(144));
             Assert.Equal(144, CompositionTarget.RefreshRate);
             Assert.Equal(6, CompositionTarget.FrameIntervalMs);
+            Assert.Equal(69_445, CompositionTarget.FrameIntervalTicks);
 
             // EnumDisplaySettings can report 0 or 1 for "default hardware
             // rate", especially while hybrid graphics changes display
@@ -25,6 +26,7 @@ public class CompositionTargetRenderingTests
             Assert.False(CompositionTarget.UpdateRefreshRate(1));
             Assert.Equal(144, CompositionTarget.RefreshRate);
             Assert.Equal(6, CompositionTarget.FrameIntervalMs);
+            Assert.Equal(69_445, CompositionTarget.FrameIntervalTicks);
 
             Assert.False(CompositionTarget.UpdateRefreshRate(0));
             Assert.Equal(144, CompositionTarget.RefreshRate);

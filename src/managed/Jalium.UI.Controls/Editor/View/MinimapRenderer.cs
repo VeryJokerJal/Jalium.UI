@@ -1,4 +1,5 @@
 using Jalium.UI;
+using Jalium.UI.Interop;
 using Jalium.UI.Media;
 
 namespace Jalium.UI.Controls.Editor;
@@ -14,6 +15,10 @@ internal sealed class MinimapRenderer
     private const double MinimapCharWidth = 1.2;
     private const double MinViewportHeight = 4;
     private static readonly BackdropBlurEffect s_trackBackdropBlurEffect = new(10f);
+    private readonly List<Rect> _lineStrips = [];
+    private TextDocument? _stripDocument;
+    private int _stripDocumentVersion;
+    private Size _stripSize;
 
     /// <summary>
     /// Gets the width of the minimap.
@@ -45,25 +50,48 @@ internal sealed class MinimapRenderer
         if (minimapRect.IsEmpty || minimapRect.Width <= 0 || minimapRect.Height <= 0 || document.LineCount <= 0)
             return;
 
-        // Track backdrop blur + background
-        if (s_trackBackdropBlurEffect.HasEffect)
+        // A solid track hides the backdrop during direct drawing.
+        bool hasOpaqueTrack = background is SolidColorBrush
+            { Color.A: byte.MaxValue, Opacity: >= 1, CssImageLayout: null }
+            && dc is RenderTargetDrawingContext { CanSkipBackdropUnderOpaqueFill: true };
+        if (!hasOpaqueTrack && s_trackBackdropBlurEffect.HasEffect)
             dc.DrawBackdropEffect(minimapRect, s_trackBackdropBlurEffect, new CornerRadius(0));
 
         dc.DrawRectangle(background, null, minimapRect);
 
-        // Render each line as a thin strip
-        double totalLines = document.LineCount;
-        double lineScale = minimapRect.Height / totalLines;
-        if (lineScale < 0.5) lineScale = 0.5; // minimum line size
+        UpdateLineStrips(document, minimapRect.Size);
+        foreach (var strip in _lineStrips)
+        {
+            dc.DrawRectangle(foreground, null,
+                new Rect(minimapRect.X + strip.X, minimapRect.Y + strip.Y, strip.Width, strip.Height));
+        }
 
-        int step = totalLines > minimapRect.Height / MinimapLineHeight
-            ? (int)Math.Ceiling(totalLines / (minimapRect.Height / MinimapLineHeight))
+        // The viewport indicator moves independently of the document preview.
+        var viewportRect = GetViewportRect(document, view, minimapRect);
+        if (!viewportRect.IsEmpty)
+        {
+            dc.DrawRectangle(viewportBrush, null, viewportRect);
+        }
+    }
+
+    private void UpdateLineStrips(TextDocument document, Size size)
+    {
+        if (ReferenceEquals(_stripDocument, document) && _stripDocumentVersion == document.Version && _stripSize == size)
+            return;
+
+        _stripDocument = null;
+        _lineStrips.Clear();
+        double totalLines = document.LineCount;
+        double lineScale = Math.Max(0.5, size.Height / totalLines);
+
+        int step = totalLines > size.Height / MinimapLineHeight
+            ? (int)Math.Ceiling(totalLines / (size.Height / MinimapLineHeight))
             : 1;
 
         for (int lineNum = 1; lineNum <= document.LineCount; lineNum += step)
         {
-            double y = minimapRect.Y + (lineNum - 1) * lineScale;
-            if (y > minimapRect.Bottom) break;
+            double y = (lineNum - 1) * lineScale;
+            if (y > size.Height) break;
 
             var lineText = document.GetLineText(lineNum);
             if (lineText.Length == 0) continue;
@@ -73,20 +101,14 @@ internal sealed class MinimapRenderer
             while (indent < lineText.Length && char.IsWhiteSpace(lineText[indent]))
                 indent++;
 
-            double x = minimapRect.X + indent * MinimapCharWidth;
-            double w = Math.Min((lineText.Length - indent) * MinimapCharWidth, minimapRect.Width - indent * MinimapCharWidth);
-            w = Math.Max(w, 2);
-
-            dc.DrawRectangle(foreground, null,
-                new Rect(x, y, w, Math.Max(MinimapLineHeight, lineScale)));
+            double x = indent * MinimapCharWidth;
+            double width = Math.Max(2, Math.Min((lineText.Length - indent) * MinimapCharWidth, size.Width - x));
+            _lineStrips.Add(new Rect(x, y, width, Math.Max(MinimapLineHeight, lineScale)));
         }
 
-        // Viewport indicator
-        var viewportRect = GetViewportRect(document, view, minimapRect);
-        if (!viewportRect.IsEmpty)
-        {
-            dc.DrawRectangle(viewportBrush, null, viewportRect);
-        }
+        _stripDocument = document;
+        _stripDocumentVersion = document.Version;
+        _stripSize = size;
     }
 
     public Rect GetMinimapRect(double editorWidth, double editorHeight, double rightInset = 0)

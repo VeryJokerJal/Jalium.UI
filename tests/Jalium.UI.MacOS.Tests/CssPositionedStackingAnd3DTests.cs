@@ -309,6 +309,67 @@ public sealed class CssPositionedStackingAnd3DTests : IDisposable
     }
 
     [Fact]
+    public void EqualZIndexFollowsSourceOrderAcrossDeepBranches()
+    {
+        var root = new Grid { Width = 80, Height = 60, Background = Brushes.White };
+        Css.SetStyle(root, "position:relative; z-index:0");
+        var first = CreateBranch(Brushes.Red);
+        var second = CreateBranch(Brushes.Blue);
+        root.Children.Add(first.Branch);
+        root.Children.Add(second.Branch);
+        Layout(root, 80, 60);
+
+        Assert.Equal(Colors.Blue, Pixel(Render(root), 30, 30));
+        Assert.Same(second.Box, root.HitTest(new Point(30, 30))?.VisualHit);
+
+        root.Children.Remove(second.Branch);
+        root.Children.Insert(0, second.Branch);
+        Layout(root, 80, 60);
+
+        Assert.Equal(Colors.Red, Pixel(Render(root), 30, 30));
+        Assert.Same(first.Box, root.HitTest(new Point(30, 30))?.VisualHit);
+
+        static (Grid Branch, Border Box) CreateBranch(Brush fill)
+        {
+            var branch = new Grid();
+            var host = branch;
+            for (int depth = 0; depth < 20; depth++)
+            {
+                var next = new Grid();
+                host.Children.Add(next);
+                host = next;
+            }
+            var box = new Border { Background = fill };
+            Css.SetStyle(box, "position:absolute; left:10px; top:10px; width:40px; height:40px; z-index:2");
+            host.Children.Add(box);
+            return (branch, box);
+        }
+    }
+
+    [Fact]
+    public void BackfaceCullingFollowsOnlyThePreserve3DAncestors()
+    {
+        var root = new Grid();
+        var backface = new Grid();
+        var parent = new Grid();
+        var child = new Border();
+        root.Children.Add(backface);
+        backface.Children.Add(parent);
+        parent.Children.Add(child);
+        Css.SetStyle(backface, "transform:rotateY(180deg); transform-style:preserve-3d; backface-visibility:hidden");
+        Css.SetStyle(parent, "transform-style:preserve-3d");
+        Layout(root, 160, 120);
+
+        Assert.Equal(CssBackfaceVisibility.Visible, CssTransform3D.GetBackfaceVisibility(child));
+        Assert.True(CssTransform3D.IsBackfaceCulled(child));
+
+        Css.SetStyle(parent, "transform-style:flat");
+        Layout(root, 160, 120);
+
+        Assert.False(CssTransform3D.IsBackfaceCulled(child));
+    }
+
+    [Fact]
     public void Css3DTransformsPreserve3DBackfaceVisibilityAndInverseProjectedHitTestingWork()
     {
         // 1. Backface-visibility: hidden vs visible on 180deg Y rotation

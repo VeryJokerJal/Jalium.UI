@@ -128,16 +128,28 @@ internal sealed partial class CssTableLayout
     }
     internal static IEnumerable<CssTableAnonymousBox> EnumerateFlowTables(FrameworkElement root)
     {
-        void VisitTable(CssTableLayout table, Queue<CssTableAnonymousBox> queue)
+        s_flowTables.TryGetValue(root, out var direct);
+        CssDisplayLayout.TryTableFor(root, out var rootTable);
+        if (direct is not { Count: > 0 } && (rootTable is null || rootTable._anonymous.Count == 0))
+            return [];
+
+        return EnumerateNestedFlowTables(direct, rootTable);
+    }
+
+    private static IEnumerable<CssTableAnonymousBox> EnumerateNestedFlowTables(
+        List<CssTableAnonymousBox>? direct, CssTableLayout? rootTable)
+    {
+        static void VisitTable(CssTableLayout table, Queue<CssTableAnonymousBox> queue)
         {
             foreach (var cell in table._anonymous)
                 if (s_flowTables.TryGetValue(cell, out var nested))
                     foreach (var box in nested) queue.Enqueue(box);
         }
+
         var pending = new Queue<CssTableAnonymousBox>();
-        if (s_flowTables.TryGetValue(root, out var direct))
+        if (direct is not null)
             foreach (var box in direct) pending.Enqueue(box);
-        if (CssDisplayLayout.TryTableFor(root, out var rootTable) && rootTable is not null)
+        if (rootTable is not null)
             VisitTable(rootTable, pending);
         while (pending.Count > 0)
         {
@@ -495,9 +507,18 @@ internal sealed partial class CssTableLayout
 
     internal static bool HasMisparentedParts(FrameworkElement parent)
     {
-        if (!parent.IsCssContentHost || parent.CssDisplayMode is CssDisplayMode.Table or CssDisplayMode.TableRow || IsGroup(parent.CssDisplayMode) || parent is CssTableAnonymousBox { CssDisplayMode: CssDisplayMode.Table }) return false;
-        var children = parent is CssTableAnonymousBox anonymous ? anonymous.Items : new CssPanelChildren(parent).Enumerate();
-        return children.OfType<FrameworkElement>().Any(child => IsPart(Role(child)));
+        if (!parent.IsCssContentHost) return false;
+        var mode = parent.CssDisplayMode;
+        if (mode is CssDisplayMode.Table or CssDisplayMode.TableRow || IsGroup(mode)) return false;
+
+        if (parent is CssTableAnonymousBox anonymous)
+            return anonymous.Items.Any(IsTablePart);
+
+        // Painting and hit testing query this on ordinary hosts too. Use the
+        // struct enumerator so those checks do not allocate a LINQ pipeline.
+        return new CssPanelChildren(parent).Any(IsTablePart);
+
+        static bool IsTablePart(UIElement child) => child is FrameworkElement element && IsPart(Role(element));
     }
     internal static IEnumerable<CssLayoutBox> FlowChildren(FrameworkElement parent)
     {

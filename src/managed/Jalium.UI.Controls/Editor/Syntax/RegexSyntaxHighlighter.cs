@@ -9,11 +9,15 @@ public sealed class HighlightingRule
 {
     public Regex Pattern { get; }
     public TokenClassification Classification { get; }
+    internal bool CanReuseNextMatch { get; }
 
     public HighlightingRule(string pattern, TokenClassification classification, RegexOptions options = RegexOptions.None)
     {
-        Pattern = new Regex(pattern, options | RegexOptions.Compiled);
+        // The first match can run while a code editor is scrolling into view.
+        // Keep dynamic compilation opt-in so that frame doesn't pay its JIT cost.
+        Pattern = new Regex(pattern, options);
         Classification = classification;
+        CanReuseNextMatch = RegexSyntaxHighlighter.CanReuseForwardSearch(pattern, options);
     }
 
     public HighlightingRule(Regex pattern, TokenClassification classification)
@@ -31,12 +35,14 @@ public sealed class SpanRule
     public Regex StartPattern { get; }
     public Regex EndPattern { get; }
     public TokenClassification Classification { get; }
+    internal bool CanReuseNextStart { get; }
 
     public SpanRule(string startPattern, string endPattern, TokenClassification classification)
     {
-        StartPattern = new Regex(startPattern, RegexOptions.Compiled);
-        EndPattern = new Regex(endPattern, RegexOptions.Compiled);
+        StartPattern = new Regex(startPattern);
+        EndPattern = new Regex(endPattern);
         Classification = classification;
+        CanReuseNextStart = RegexSyntaxHighlighter.CanReuseForwardSearch(startPattern, RegexOptions.None);
     }
 }
 
@@ -79,15 +85,17 @@ public sealed class RegexSyntaxHighlighter : ISyntaxHighlighter
 
     public object? GetInitialState() => HighlighterState.Default;
 
+    // The start offset affects \G, and right-to-left searches can find matches behind it.
+    internal static bool CanReuseForwardSearch(string pattern, RegexOptions options)
+        => (options & RegexOptions.RightToLeft) == 0 && !pattern.Contains(@"\G", StringComparison.Ordinal);
+
     public (SyntaxToken[] tokens, object? stateAtLineEnd) HighlightLine(
         int lineNumber, string lineText, object? stateAtLineStart)
     {
         var state = stateAtLineStart as HighlighterState ?? HighlighterState.Default;
         var tokens = new List<SyntaxToken>();
-        var covered = new bool[lineText.Length];
-        SpanRule? activeSpanAtEnd = state.ActiveSpan;
-
-        int scanStart = 0;
+        SpanRule? activeSpanAtEnd = null;
+        int lastEnd = 0;
 
         // If we're inside a multi-line span from a previous line, continue it
         if (state.ActiveSpan != null)
@@ -95,108 +103,116 @@ public sealed class RegexSyntaxHighlighter : ISyntaxHighlighter
             var endMatch = state.ActiveSpan.EndPattern.Match(lineText);
             if (endMatch.Success)
             {
-                int spanEnd = endMatch.Index + endMatch.Length;
-                tokens.Add(new SyntaxToken(0, spanEnd, state.ActiveSpan.Classification));
-                MarkCovered(covered, 0, spanEnd);
-                scanStart = spanEnd;
-                activeSpanAtEnd = null;
+                lastEnd = endMatch.Index + endMatch.Length;
+                tokens.Add(new SyntaxToken(0, lastEnd, state.ActiveSpan.Classification));
             }
             else
             {
                 // Entire line is inside the span
-                tokens.Add(new SyntaxToken(0, lineText.Length, state.ActiveSpan.Classification));
-                return (tokens.ToArray(), new HighlighterState { ActiveSpan = state.ActiveSpan });
+                return ([new SyntaxToken(0, lineText.Length, state.ActiveSpan.Classification)], state);
             }
         }
 
-        // Scan for span starts
-        for (int pos = scanStart; pos < lineText.Length; pos++)
-        {
-            if (covered[pos]) continue;
+        int searchCount = _spanRules.Count + _rules.Count;
+        Span<MatchSearch> searches = searchCount <= 64 ? stackalloc MatchSearch[searchCount] : new MatchSearch[searchCount];
+        searches.Clear();
+        var spanSearches = searches[.._spanRules.Count];
+        var ruleSearches = searches[_spanRules.Count..];
 
-            bool matchedSpan = false;
-            foreach (var spanRule in _spanRules)
+        for (int position = lastEnd; position < lineText.Length;)
+        {
+            int tokenEnd = position;
+            TokenClassification classification = TokenClassification.PlainText;
+
+            for (int i = 0; i < _spanRules.Count; i++)
             {
-                var startMatch = spanRule.StartPattern.Match(lineText, pos);
-                if (startMatch.Success && startMatch.Index == pos)
+                var rule = _spanRules[i];
+                int startLength = spanSearches[i].GetLengthAt(rule.StartPattern, lineText, position, rule.CanReuseNextStart);
+                if (startLength < 0)
+                    continue;
+
+                var endMatch = rule.EndPattern.Match(lineText, position + startLength);
+                if (endMatch.Success)
                 {
-                    // Check if span ends on same line
-                    int afterStart = startMatch.Index + startMatch.Length;
-                    var endMatch = spanRule.EndPattern.Match(lineText, afterStart);
-                    if (endMatch.Success)
-                    {
-                        int spanEnd = endMatch.Index + endMatch.Length;
-                        tokens.Add(new SyntaxToken(pos, spanEnd - pos, spanRule.Classification));
-                        MarkCovered(covered, pos, spanEnd);
-                        pos = spanEnd - 1;
-                    }
-                    else
-                    {
-                        // Span continues to next line
-                        tokens.Add(new SyntaxToken(pos, lineText.Length - pos, spanRule.Classification));
-                        MarkCovered(covered, pos, lineText.Length);
-                        activeSpanAtEnd = spanRule;
-                        pos = lineText.Length;
-                    }
-                    matchedSpan = true;
+                    tokenEnd = endMatch.Index + endMatch.Length;
+                    if (tokenEnd == position)
+                        continue;
+                }
+                else
+                {
+                    tokenEnd = lineText.Length;
+                    activeSpanAtEnd = rule;
+                }
+
+                classification = rule.Classification;
+                break;
+            }
+
+            if (tokenEnd == position)
+            {
+                for (int i = 0; i < _rules.Count; i++)
+                {
+                    var rule = _rules[i];
+                    int length = ruleSearches[i].GetLengthAt(rule.Pattern, lineText, position, rule.CanReuseNextMatch);
+                    if (length <= 0)
+                        continue;
+
+                    tokenEnd = position + length;
+                    classification = rule.Classification;
                     break;
                 }
             }
 
-            if (matchedSpan) continue;
-
-            // Try single-line rules at this position
-            foreach (var rule in _rules)
+            if (tokenEnd == position)
             {
-                var match = rule.Pattern.Match(lineText, pos);
-                if (match.Success && match.Index == pos && match.Length > 0)
-                {
-                    if (!IsAnyCovered(covered, match.Index, match.Index + match.Length))
-                    {
-                        tokens.Add(new SyntaxToken(match.Index, match.Length, rule.Classification));
-                        MarkCovered(covered, match.Index, match.Index + match.Length);
-                        pos = match.Index + match.Length - 1;
-                    }
-                    break;
-                }
+                position++;
+                continue;
             }
-        }
 
-        // Fill uncovered ranges with PlainText
-        // Sort tokens by position first
-        tokens.Sort((a, b) => a.StartOffset.CompareTo(b.StartOffset));
-
-        var result = new List<SyntaxToken>();
-        int lastEnd = 0;
-        foreach (var token in tokens)
-        {
-            if (token.StartOffset > lastEnd)
-            {
-                result.Add(new SyntaxToken(lastEnd, token.StartOffset - lastEnd, TokenClassification.PlainText));
-            }
-            result.Add(token);
-            lastEnd = token.StartOffset + token.Length;
+            if (lastEnd < position)
+                tokens.Add(new SyntaxToken(lastEnd, position - lastEnd, TokenClassification.PlainText));
+            tokens.Add(new SyntaxToken(position, tokenEnd - position, classification));
+            position = lastEnd = tokenEnd;
         }
         if (lastEnd < lineText.Length)
+            tokens.Add(new SyntaxToken(lastEnd, lineText.Length - lastEnd, TokenClassification.PlainText));
+
+        return (tokens.ToArray(), activeSpanAtEnd is null ? HighlighterState.Default : new HighlighterState { ActiveSpan = activeSpanAtEnd });
+    }
+
+    private struct MatchSearch
+    {
+        private int _index;
+        private int _length;
+        private bool _hasResult;
+
+        public int GetLengthAt(Regex regex, string text, int position, bool canReuse)
         {
-            result.Add(new SyntaxToken(lastEnd, lineText.Length - lastEnd, TokenClassification.PlainText));
+            if (!canReuse)
+            {
+                var match = regex.Match(text, position);
+                return match.Success && match.Index == position ? match.Length : -1;
+            }
+
+            // A higher-priority rule may consume the start of the cached match.
+            // Search again from the new position so overlapping matches are still eligible.
+            if (!_hasResult || _index < position)
+            {
+                var matches = regex.EnumerateMatches(text.AsSpan(), position);
+                if (matches.MoveNext())
+                {
+                    _index = matches.Current.Index;
+                    _length = matches.Current.Length;
+                }
+                else
+                {
+                    _index = int.MaxValue;
+                }
+                _hasResult = true;
+            }
+
+            return _index == position ? _length : -1;
         }
-
-        var endState = new HighlighterState { ActiveSpan = activeSpanAtEnd };
-        return (result.ToArray(), endState);
-    }
-
-    private static void MarkCovered(bool[] covered, int start, int end)
-    {
-        for (int i = start; i < end && i < covered.Length; i++)
-            covered[i] = true;
-    }
-
-    private static bool IsAnyCovered(bool[] covered, int start, int end)
-    {
-        for (int i = start; i < end && i < covered.Length; i++)
-            if (covered[i]) return true;
-        return false;
     }
 
     /// <summary>

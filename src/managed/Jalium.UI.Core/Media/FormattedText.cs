@@ -52,14 +52,7 @@ public sealed partial class FormattedText
         set
         {
             ValidateMaxTextWidth(value, nameof(value));
-            if (_maxTextWidth.Equals(value))
-            {
-                return;
-            }
-
-            _maxTextWidth = value;
-            _maxTextWidths = null;
-            RecomputeApproximateMetrics();
+            UpdateLayoutConstraints(value, _maxTextHeight);
         }
     }
 
@@ -72,14 +65,33 @@ public sealed partial class FormattedText
         set
         {
             ValidateMaxTextHeight(value, nameof(value));
-            if (_maxTextHeight.Equals(value))
-            {
-                return;
-            }
-
-            _maxTextHeight = value;
-            RecomputeApproximateMetrics();
+            UpdateLayoutConstraints(_maxTextWidth, value);
         }
+    }
+
+    // Paint inputs normally set both limits together. Resolve the fallback
+    // metrics once, using the final layout box.
+    internal void SetLayoutConstraints(double maxWidth, double maxHeight)
+    {
+        ValidateMaxTextWidth(maxWidth, nameof(maxWidth));
+        ValidateMaxTextHeight(maxHeight, nameof(maxHeight));
+        UpdateLayoutConstraints(maxWidth, maxHeight);
+    }
+
+    private void UpdateLayoutConstraints(double maxWidth, double maxHeight)
+    {
+        if (!_maxTextWidth.Equals(maxWidth))
+        {
+            _maxTextWidth = maxWidth;
+            _maxTextWidths = null;
+        }
+        else if (_maxTextHeight.Equals(maxHeight))
+        {
+            return;
+        }
+
+        _maxTextHeight = maxHeight;
+        RecomputeApproximateMetrics();
     }
 
     /// <summary>
@@ -132,6 +144,11 @@ public sealed partial class FormattedText
     /// Initializes a new instance of the <see cref="FormattedText"/> class.
     /// </summary>
     public FormattedText(string text, string fontFamily, double fontSize)
+        : this(text, fontFamily, fontSize, initializeApproximateMetrics: true)
+    {
+    }
+
+    internal FormattedText(string text, string fontFamily, double fontSize, bool initializeApproximateMetrics)
     {
         _culture = CultureInfo.CurrentCulture;
         ArgumentNullException.ThrowIfNull(text);
@@ -141,7 +158,10 @@ public sealed partial class FormattedText
         Text = text;
         FontFamily = fontFamily;
         FontSize = fontSize;
-        InitializeCompatibilityFormatting();
+        if (initializeApproximateMetrics)
+        {
+            InitializeCompatibilityFormatting();
+        }
     }
 
     /// <summary>
