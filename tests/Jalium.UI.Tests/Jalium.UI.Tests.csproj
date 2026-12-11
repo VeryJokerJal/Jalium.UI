@@ -25,6 +25,7 @@
   <ItemGroup>
     <Using Include="Xunit" />
     <Compile Include="../Jalium.UI.MacOS.Tests/MacOSAttachedPropertyBindingTests.cs" Link="AttachedPropertyBindingTests.cs" />
+    <Compile Include="../Jalium.UI.MacOS.Tests/DependencyObjectSubscriptionProbe.cs" Link="DependencyObjectSubscriptionProbe.cs" />
     <Compile Include="../Jalium.UI.MacOS.Tests/DependencySourceBindingLifetimeTests.cs" Link="DependencySourceBindingLifetimeTests.cs" />
   </ItemGroup>
 
@@ -56,6 +57,9 @@
     <EmbeddedResource Include="TestAssets\ApplicationResource.txt" />
     <EmbeddedResource Include="TestAssets\SplashScreen.bmp" />
     <EmbeddedResource Include="TestAssets\Fonts\**\*" />
+    <Content Include="..\Jalium.UI.MacOS.Tests\Assets\FontSizeAdjust\Primary.ttf"
+             Link="Assets\FontSizeAdjust\Primary.ttf"
+             CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

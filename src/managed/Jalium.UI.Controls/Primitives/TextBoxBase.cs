@@ -1039,17 +1039,8 @@ public abstract class TextBoxBase : Control, Styling.ICssCaretAnimationHost, Sty
         get => _selectionStart;
         set
         {
-            var text = GetText();
-            // Snap backward: a selection that starts in the middle of a
-            // surrogate pair should grow to include the whole emoji.
-            var newValue = SnapToCharacterBoundary(text, Math.Clamp(value, 0, text.Length), snapForward: false);
-            if (_selectionStart != newValue)
-            {
-                _caretHasBackwardAffinity = false;
-                _selectionStart = newValue;
-                InvalidateVisual();
-                NotifyImeContextChanged();
-            }
+            if (_selectionStart != value)
+                SelectCore(value, _selectionLength);
         }
     }
 
@@ -1061,20 +1052,8 @@ public abstract class TextBoxBase : Control, Styling.ICssCaretAnimationHost, Sty
         get => _selectionLength;
         set
         {
-            var text = GetText();
-            var maxLength = text.Length - _selectionStart;
-            var raw = Math.Clamp(value, 0, maxLength);
-            // Snap selection end forward: include the trailing half of a
-            // surrogate pair so the selected text never contains a lone half-emoji.
-            var snappedEnd = SnapToCharacterBoundary(text, _selectionStart + raw, snapForward: true);
-            var newValue = snappedEnd - _selectionStart;
-            if (_selectionLength != newValue)
-            {
-                _caretHasBackwardAffinity = false;
-                _selectionLength = newValue;
-                InvalidateVisual();
-                NotifyImeContextChanged();
-            }
+            if (_selectionLength != value)
+                SelectCore(_selectionStart, value);
         }
     }
 
@@ -1097,14 +1076,12 @@ public abstract class TextBoxBase : Control, Styling.ICssCaretAnimationHost, Sty
         {
             value ??= string.Empty;
             var text = GetText();
-            int start = Math.Min(_selectionStart, text.Length);
-            int length = Math.Min(_selectionLength, text.Length - start);
+            var (start, length) = GraphemeClusters.SnapSelectionRange(
+                text, _selectionLength == 0 ? _caretIndex : _selectionStart, _selectionLength);
+            using var change = DeclareChangeBlock();
             PushUndo();
             SetText(text[..start] + value + text[(start + length)..]);
-            _selectionStart = start;
-            _selectionLength = value.Length;
-            _caretIndex = start + value.Length;
-            OnSelectionChanged();
+            SelectCore(start, value.Length);
             EnsureCaretVisible();
         }
     }
@@ -1541,7 +1518,7 @@ public abstract class TextBoxBase : Control, Styling.ICssCaretAnimationHost, Sty
     {
         _caretHasBackwardAffinity = false;
         var text = GetText();
-        _selectionStart = 0;
+        _selectionStart = _selectionAnchor = 0;
         _selectionLength = text.Length;
         _caretIndex = text.Length;
         InvalidateVisual();
@@ -1553,15 +1530,10 @@ public abstract class TextBoxBase : Control, Styling.ICssCaretAnimationHost, Sty
     /// </summary>
     internal void SelectCore(int start, int length)
     {
+        var (selectionStart, selectionLength) = GraphemeClusters.SnapSelectionRange(GetText(), start, length);
         _caretHasBackwardAffinity = false;
-        var text = GetText();
-        // Snap both endpoints so a programmatic Select() that lands inside a
-        // surrogate pair (emoji) widens to include the full code point.
-        var snappedStart = SnapToCharacterBoundary(text, Math.Clamp(start, 0, text.Length), snapForward: false);
-        var rawEnd = Math.Clamp(snappedStart + length, snappedStart, text.Length);
-        var snappedEnd = SnapToCharacterBoundary(text, rawEnd, snapForward: true);
-        _selectionStart = snappedStart;
-        _selectionLength = snappedEnd - snappedStart;
+        _selectionStart = _selectionAnchor = selectionStart;
+        _selectionLength = selectionLength;
         _caretIndex = _selectionStart + _selectionLength;
         InvalidateVisual();
         OnSelectionChanged();
@@ -2217,30 +2189,27 @@ public abstract class TextBoxBase : Control, Styling.ICssCaretAnimationHost, Sty
             return lineStart + Math.Clamp(column, 0, lineText.Length);
         }
 
-        // Fallback: linear search using prefix measurement
-        int columnIndex = 0;
-        double prevWidth = 0;
+        return lineStart + GetMeasuredColumnFromX(lineText, contentX);
+    }
 
-        for (int i = 0; i <= lineText.Length; i++)
+    private protected int GetMeasuredColumnFromX(string lineText, double contentX)
+    {
+        int columnIndex = 0;
+        double distance = double.PositiveInfinity;
+
+        foreach (int boundary in GraphemeClusters.GetBoundaries(lineText))
         {
-            var width = MeasureTextWidth(lineText.Substring(0, i));
-            if (width >= contentX)
+            double advance = MeasureTextWidth(lineText[..boundary]);
+            double next = Math.Abs(advance - contentX);
+            if (next <= distance)
             {
-                if (i > 0 && (contentX - prevWidth) < (width - contentX))
-                {
-                    columnIndex = i - 1;
-                }
-                else
-                {
-                    columnIndex = i;
-                }
-                break;
+                distance = next;
+                columnIndex = boundary;
             }
-            prevWidth = width;
-            columnIndex = i;
+            if (advance >= contentX) break;
         }
 
-        return lineStart + columnIndex;
+        return columnIndex;
     }
 
     #endregion
@@ -2569,6 +2538,8 @@ public abstract class TextBoxBase : Control, Styling.ICssCaretAnimationHost, Sty
     {
         if (!IsEnabled || !_isSelecting) return;
 
+        int previousStart = _selectionStart;
+        int previousLength = _selectionLength;
         _caretHasBackwardAffinity = false;
 
         var position = e.GetPosition(this);
@@ -2596,6 +2567,8 @@ public abstract class TextBoxBase : Control, Styling.ICssCaretAnimationHost, Sty
 
         EnsureCaretVisible();
         InvalidateVisual();
+        if (_selectionStart != previousStart || _selectionLength != previousLength)
+            OnSelectionChanged();
         e.Handled = true;
     }
 
@@ -3128,10 +3101,9 @@ public abstract class TextBoxBase : Control, Styling.ICssCaretAnimationHost, Sty
         var text = GetText();
         if (string.IsNullOrEmpty(text))
         {
-            _selectionStart = 0;
+            _selectionStart = _selectionAnchor = 0;
             _selectionLength = 0;
             _caretIndex = 0;
-            OnSelectionChanged();
             return;
         }
 
@@ -3160,7 +3132,7 @@ public abstract class TextBoxBase : Control, Styling.ICssCaretAnimationHost, Sty
 
         _selectionStart = selectionStart;
         _selectionLength = Math.Max(0, selectionEnd - selectionStart);
-        OnSelectionChanged();
+        _selectionAnchor = _caretIndex == selectionStart ? selectionEnd : selectionStart;
     }
 
     private (int start, int end) GetWordRangeAtIndex(int index)

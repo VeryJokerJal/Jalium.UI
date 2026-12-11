@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Linq;
+using Jalium.UI.Diagnostics;
 using Jalium.UI.Media;
 
 namespace Jalium.UI;
@@ -48,6 +49,7 @@ internal sealed class LayoutManager
     private readonly Comparison<UIElement> _compareDepth;
     private bool _isUpdating;
     private int _layoutIterations;
+    private int _startupTracedPasses;
     private const int MaxLayoutIterations = 250;
     // Iteration count that means "this tree is fighting itself" rather than
     // "a couple of invalidations settled". Well clear of any legitimate pass.
@@ -183,11 +185,24 @@ internal sealed class LayoutManager
         if (_isUpdating)
             return default;
 
+        bool traceStartupPass = _startupTracedPasses < 2 && StartupDiagnostics.IsEnabled;
+        int startupPass = traceStartupPass ? ++_startupTracedPasses : 0;
+        int initialMeasureQueue = traceStartupPass ? _measureQueue.Count : 0;
+        int initialArrangeQueue = traceStartupPass ? _arrangeQueue.Count : 0;
+        using var startupPassScope = traceStartupPass
+            ? StartupDiagnostics.Begin("LayoutManager.StartupPass", blocksUiThread: true)
+            : default;
+
         // Pending CSS evaluation must land before measure so first-frame styling is in
         // place (no flash of unstyled content). One static-bool read when CSS is unused.
-        if (Jalium.UI.Styling.CssEngine.IsActive)
+        using (traceStartupPass
+            ? StartupDiagnostics.Begin("LayoutManager.StartupInitialCssFlush", blocksUiThread: true)
+            : default)
         {
-            Jalium.UI.Styling.CssEvaluationScheduler.FlushIfPending(root.Dispatcher);
+            if (Jalium.UI.Styling.CssEngine.IsActive)
+            {
+                Jalium.UI.Styling.CssEvaluationScheduler.FlushIfPending(root.Dispatcher);
+            }
         }
 
         _isUpdating = true;
@@ -202,20 +217,35 @@ internal sealed class LayoutManager
         long totalStart = Stopwatch.GetTimestamp();
         long measureTicks = 0;
         long arrangeTicks = 0;
+        long loopCssTicks = 0;
+        long queueTicks = 0;
+        int drainedMeasureItems = 0;
+        int drainedArrangeItems = 0;
+        int postCssMeasureQueue = traceStartupPass ? _measureQueue.Count : 0;
+        int postCssArrangeQueue = traceStartupPass ? _arrangeQueue.Count : 0;
+        List<StartupLayoutItem>? startupMeasureItems = traceStartupPass ? new(5) : null;
+        List<StartupLayoutItem>? startupArrangeItems = traceStartupPass ? new(5) : null;
 
         try
         {
             // If queues are empty, do a full tree layout.
             if (_measureQueue.Count == 0 && _arrangeQueue.Count == 0)
             {
+                var previousAvailableSize = traceStartupPass ? root.PreviousAvailableSize : default;
                 long mStart = Stopwatch.GetTimestamp();
                 root.Measure(availableSize);
-                measureTicks += Stopwatch.GetTimestamp() - mStart;
+                long itemMeasureTicks = Stopwatch.GetTimestamp() - mStart;
+                measureTicks += itemMeasureTicks;
+                if (traceStartupPass)
+                    RecordStartupLayoutItem(startupMeasureItems!, root, itemMeasureTicks, previousAvailableSize, availableSize);
                 measuredItems++;
 
                 long aStart = Stopwatch.GetTimestamp();
                 root.Arrange(new Rect(0, 0, availableSize.Width, availableSize.Height));
-                arrangeTicks += Stopwatch.GetTimestamp() - aStart;
+                long itemArrangeTicks = Stopwatch.GetTimestamp() - aStart;
+                arrangeTicks += itemArrangeTicks;
+                if (traceStartupPass)
+                    RecordStartupLayoutItem(startupArrangeItems!, root, itemArrangeTicks, root.PreviousAvailableSize, availableSize);
                 arrangedItems++;
                 _layoutIterations = 1;
                 if (!Jalium.UI.Styling.CssEvaluationScheduler.HasPending(root.Dispatcher))
@@ -231,16 +261,25 @@ internal sealed class LayoutManager
             {
                 _layoutIterations++;
                 ReportRunawayLayoutIfNeeded();
+                long cssStart = traceStartupPass ? Stopwatch.GetTimestamp() : 0;
                 Jalium.UI.Styling.CssEvaluationScheduler.FlushIfPending(root.Dispatcher);
+                if (traceStartupPass)
+                    loopCssTicks += Stopwatch.GetTimestamp() - cssStart;
 
                 // Process measure queue: sort by depth (shallowest first).
                 if (_measureQueue.Count > 0)
                 {
+                    long queueStart = traceStartupPass ? Stopwatch.GetTimestamp() : 0;
                     DrainQueue(_measureQueue, _measureSorted);
 
                     // Pre-compute depths for all elements before sorting
                     PrecomputeDepths(_measureSorted);
                     _measureSorted.Sort(_compareDepth);
+                    if (traceStartupPass)
+                    {
+                        queueTicks += Stopwatch.GetTimestamp() - queueStart;
+                        drainedMeasureItems += _measureSorted.Count;
+                    }
 
                     long mStart = Stopwatch.GetTimestamp();
                     foreach (var element in _measureSorted)
@@ -255,7 +294,11 @@ internal sealed class LayoutManager
                                 ? availableSize
                                 : element.PreviousAvailableSize;
 
+                            var previousAvailableSize = traceStartupPass ? element.PreviousAvailableSize : default;
+                            long itemStart = traceStartupPass ? Stopwatch.GetTimestamp() : 0;
                             element.Measure(measureSize);
+                            if (traceStartupPass)
+                                RecordStartupLayoutItem(startupMeasureItems!, element, Stopwatch.GetTimestamp() - itemStart, previousAvailableSize, measureSize);
                             measuredItems++;
                         }
                     }
@@ -265,11 +308,17 @@ internal sealed class LayoutManager
                 // Process arrange queue: sort by depth (shallowest first).
                 if (_arrangeQueue.Count > 0)
                 {
+                    long queueStart = traceStartupPass ? Stopwatch.GetTimestamp() : 0;
                     DrainQueue(_arrangeQueue, _arrangeSorted);
                     _arrangeWithinSlot?.Clear();
 
                     PrecomputeDepths(_arrangeSorted);
                     _arrangeSorted.Sort(_compareDepth);
+                    if (traceStartupPass)
+                    {
+                        queueTicks += Stopwatch.GetTimestamp() - queueStart;
+                        drainedArrangeItems += _arrangeSorted.Count;
+                    }
 
                     long aStart = Stopwatch.GetTimestamp();
                     foreach (var element in _arrangeSorted)
@@ -284,7 +333,10 @@ internal sealed class LayoutManager
                                 ? new Rect(0, 0, availableSize.Width, availableSize.Height)
                                 : element.PreviousFinalRect;
 
+                            long itemStart = traceStartupPass ? Stopwatch.GetTimestamp() : 0;
                             element.Arrange(rect);
+                            if (traceStartupPass)
+                                RecordStartupLayoutItem(startupArrangeItems!, element, Stopwatch.GetTimestamp() - itemStart, element.PreviousAvailableSize, rect.Size);
                             arrangedItems++;
                         }
                     }
@@ -305,8 +357,38 @@ internal sealed class LayoutManager
             _arrangeSorted.Clear();
             _depthCache.Clear();
             Generation++;
+
+            if (traceStartupPass)
+            {
+                long totalTicks = Stopwatch.GetTimestamp() - totalStart;
+                double millisecondsPerTick = 1000.0 / Stopwatch.Frequency;
+                long otherTicks = Math.Max(0, totalTicks - measureTicks - arrangeTicks - loopCssTicks - queueTicks);
+                StartupDiagnostics.Mark(FormattableString.Invariant(
+                    $"LayoutManager.StartupPassSummary pass={startupPass} totalMs={totalTicks * millisecondsPerTick:F3} measureMs={measureTicks * millisecondsPerTick:F3} arrangeMs={arrangeTicks * millisecondsPerTick:F3} loopCssMs={loopCssTicks * millisecondsPerTick:F3} queueMs={queueTicks * millisecondsPerTick:F3} otherMs={otherTicks * millisecondsPerTick:F3} measured={measuredItems} arranged={arrangedItems} iterations={_layoutIterations} initialMeasureQueue={initialMeasureQueue} initialArrangeQueue={initialArrangeQueue} postCssMeasureQueue={postCssMeasureQueue} postCssArrangeQueue={postCssArrangeQueue} drainedMeasure={drainedMeasureItems} drainedArrange={drainedArrangeItems} pendingMeasure={_measureQueue.Count} pendingArrange={_arrangeQueue.Count} cssActive={Jalium.UI.Styling.CssEngine.IsActive} cssPending={Jalium.UI.Styling.CssEvaluationScheduler.HasPending(root.Dispatcher)} topMeasure=[{FormatStartupLayoutItems(startupMeasureItems!)}] topArrange=[{FormatStartupLayoutItems(startupArrangeItems!)}]"),
+                    blocksUiThread: true);
+            }
         }
     }
+
+    private readonly record struct StartupLayoutItem(
+        UIElement Element, long Ticks, Size PreviousAvailableSize, Size Constraint);
+
+    private static void RecordStartupLayoutItem(List<StartupLayoutItem> items, UIElement element,
+        long ticks, Size previousAvailableSize, Size constraint)
+    {
+        int index = 0;
+        while (index < items.Count && items[index].Ticks >= ticks)
+            index++;
+        if (index >= 5)
+            return;
+        items.Insert(index, new(element, ticks, previousAvailableSize, constraint));
+        if (items.Count > 5)
+            items.RemoveAt(5);
+    }
+
+    private static string FormatStartupLayoutItems(List<StartupLayoutItem> items) =>
+        string.Join(";", items.Select(static item => FormattableString.Invariant(
+            $"{item.Element.GetType().Name}#{(item.Element as FrameworkElement)?.Name}:ms={item.Ticks * 1000.0 / Stopwatch.Frequency:F3},previous={item.PreviousAvailableSize.Width:F2}x{item.PreviousAvailableSize.Height:F2},constraint={item.Constraint.Width:F2}x{item.Constraint.Height:F2}")));
 
     private static void DrainQueue(HashSet<UIElement> source, List<UIElement> destination)
     {

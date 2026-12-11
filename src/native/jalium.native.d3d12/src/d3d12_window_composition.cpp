@@ -2,288 +2,433 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Numerics.h>
 #include <winrt/Windows.System.h>
+#include <winrt/Windows.Graphics.h>
+#include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.UI.Composition.h>
 #include <winrt/Windows.UI.Composition.Desktop.h>
 #include <winrt/Windows.UI.Composition.Core.h>
 #include <windows.ui.composition.interop.h>
+#include <d3d11on12.h>
 #include <roapi.h>
-#include <mutex>
-#include <atomic>
 #include <commctrl.h>
-#include <dwmapi.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <mutex>
+#include <span>
 #pragma comment(lib, "windowsapp.lib")
 #pragma comment(lib, "comctl32.lib")
-#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "d3d11.lib")
+
 namespace jalium {
 namespace composition = winrt::Windows::UI::Composition;
+
 struct D3D12WindowComposition::State : std::enable_shared_from_this<State> {
-    HWND parent = nullptr;
-    HWND host = nullptr;
+    HWND window = nullptr;
     UINT_PTR subscription = 0;
     bool sizing = false;
-    bool resizePresentationEnabled = true;
-    int appliedX = 0, appliedY = 0;
-    UINT appliedWidth = 0, appliedHeight = 0;
-    static UINT UpdateHostMessage() {
-        static const UINT message = RegisterWindowMessageW(L"Jalium.UI.CompositionHost.UpdatePlacement");
-        return message;
-    }
-    static LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
-        if (message == WM_NCHITTEST) return HTTRANSPARENT;
-        if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
-        if (message == WM_ERASEBKGND) return 1;
-        if (message == WM_PAINT) {
-            PAINTSTRUCT paint{};
-            BeginPaint(window, &paint);
-            EndPaint(window, &paint);
-            return 0;
-        }
-        return DefWindowProcW(window, message, wp, lp);
-    }
-    static HWND CreateHost(HWND owner, UINT width, UINT height) {
-        static ATOM hostClass = [] {
-            WNDCLASSEXW descriptor{};
-            descriptor.cbSize = sizeof(descriptor);
-            descriptor.lpfnWndProc = HostProc;
-            descriptor.hInstance = GetModuleHandleW(nullptr);
-            descriptor.lpszClassName = L"Jalium.UI.CompositionResizeHost";
-            return RegisterClassExW(&descriptor);
-        }();
-        if (!hostClass) return nullptr;
-        return CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
-            MAKEINTATOM(hostClass), L"", WS_POPUP, 0, 0, width, height, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
-    }
-    void UpdateHost() {
-        std::lock_guard<std::recursive_mutex> guard(*commitMutex);
-        if (!resizePresentationEnabled || !sizing || (!right && !bottom) ||
-            !IsWindowVisible(parent) || IsIconic(parent) || IsZoomed(parent)) {
-            if (host && IsWindowVisible(host)) ShowWindow(host, SW_HIDE);
-            return;
-        }
-        RECT client{};
-        if (!host || !GetClientRect(parent, &client)) return;
-        POINT origin{};
-        if (!ClientToScreen(parent, &origin)) return;
-        const int x = origin.x + (right ? client.right - static_cast<int>(width) : 0);
-        const int y = origin.y + (bottom ? client.bottom - static_cast<int>(height) : 0);
-        const int left = origin.x - x, top = origin.y - y;
-        DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_DONOTROUND;
-        const bool rounded = SUCCEEDED(DwmGetWindowAttribute(parent, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners))) &&
-            corners != DWMWCP_DONOTROUND && (GetWindowLongPtrW(parent, GWL_STYLE) & WS_THICKFRAME) != 0;
-        const int radius = MulDiv(corners == DWMWCP_ROUNDSMALL ? 4 : 8, GetDpiForWindow(parent), 96);
-        HRGN crop = rounded
-            ? CreateRoundRectRgn(left, top, left + client.right + 1, top + client.bottom + 1, radius * 2, radius * 2)
-            : CreateRectRgn(left, top, left + client.right, top + client.bottom);
-        if (!crop || !SetWindowRgn(host, crop, FALSE)) {
-            if (crop) DeleteObject(crop);
-            ShowWindow(host, SW_HIDE);
-            return;
-        }
-        if (x != appliedX || y != appliedY || width != appliedWidth || height != appliedHeight) {
-            if (!SetWindowPos(host, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS)) {
-                ShowWindow(host, SW_HIDE);
-                return;
-            }
-            appliedX = x; appliedY = y; appliedWidth = width; appliedHeight = height;
-        }
-        if (!IsWindowVisible(host)) ShowWindow(host, SW_SHOWNOACTIVATE);
-    }
-    static LRESULT CALLBACK ParentProc(HWND window, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
-        auto state = reinterpret_cast<State*>(data)->shared_from_this();
-        if (message == UpdateHostMessage()) { state->UpdateHost(); return 0; }
-        if (message == WM_ENTERSIZEMOVE) state->sizing = true;
-        const auto styles = message == WM_STYLECHANGING && wp == GWL_STYLE
-            ? reinterpret_cast<const STYLESTRUCT*>(lp) : nullptr;
-        const bool restoringCaption = styles && (styles->styleOld & WS_CAPTION) == 0 &&
-            (styles->styleNew & WS_CAPTION) != 0;
-        if (message == WM_EXITSIZEMOVE || message == WM_CANCELMODE || message == WM_DESTROY || restoringCaption ||
-            (message == WM_SYSCOMMAND && ((wp & 0xFFF0) == SC_MAXIMIZE || (wp & 0xFFF0) == SC_MINIMIZE || (wp & 0xFFF0) == SC_RESTORE))) {
-            // Retire the resize-only target before the normal surface placement
-            // or a native caption animation changes. The parent's target keeps
-            // displaying the same image throughout this handoff.
-            state->sizing = false;
-            state->UpdateHost();
-        }
-        const LRESULT result = DefSubclassProc(window, message, wp, lp);
-        DWORD_PTR current = 0;
-        if ((message == WM_ENTERSIZEMOVE || message == WM_WINDOWPOSCHANGED) &&
-            GetWindowSubclass(window, ParentProc, id, &current) && current == data)
-            state->UpdateHost();
-        return result;
-    }
+    UINT_PTR resizeEdge = 0;
+    UINT captionHeight = 0;
+    UINT frameWidth = 0, frameHeight = 0;
+    UINT bufferWidth = 0, bufferHeight = 0;
+    UINT flipWidth = 0, flipHeight = 0, matchingFlips = 0, bufferCount = 0;
+    bool showingResizeSurface = false;
+    bool resizeCopyFailed = false;
     composition::Core::CompositorController commits{ nullptr };
     composition::Compositor compositor{ nullptr };
     composition::Desktop::DesktopWindowTarget target{ nullptr };
-    composition::Desktop::DesktopWindowTarget resizeTarget{ nullptr };
-    composition::ContainerVisual resizeRoot{ nullptr };
-    composition::SpriteVisual resizeImage{ nullptr };
     composition::ContainerVisual root{ nullptr };
-    composition::LayerVisual resizeLayer{ nullptr };
+    composition::ContainerVisual body{ nullptr }, caption{ nullptr };
+    composition::InsetClip bodyClip{ nullptr };
+    composition::SpriteVisual captionImage{ nullptr };
     composition::SpriteVisual image{ nullptr };
+    composition::CompositionSurfaceBrush surfaceBrush{ nullptr };
+    composition::CompositionNineGridBrush edgeBrush{ nullptr };
+    composition::ICompositionSurface flipSurface{ nullptr };
+    composition::CompositionGraphicsDevice graphics{ nullptr };
+    composition::CompositionVirtualDrawingSurface resizeSurface{ nullptr };
+    winrt::com_ptr<ID3D11On12Device> on12;
+    winrt::com_ptr<ID3D11DeviceContext> context11;
     std::shared_ptr<std::recursive_mutex> commitMutex = std::make_shared<std::recursive_mutex>();
     winrt::event_token commitNeeded{};
-    bool right = false, bottom = false;
-    UINT width = 0, height = 0;
     DWORD apartmentThread = 0;
     bool uninitializeApartment = false;
+
+    void UpdatePlacement() {
+        const bool right = resizeEdge == WMSZ_LEFT || resizeEdge == WMSZ_TOPLEFT || resizeEdge == WMSZ_BOTTOMLEFT;
+        const bool bottom = resizeEdge == WMSZ_TOP || resizeEdge == WMSZ_TOPLEFT || resizeEdge == WMSZ_TOPRIGHT;
+        const float anchorX = right ? 1.0f : 0.0f;
+        const float anchorY = bottom ? 1.0f : 0.0f;
+        const float pinnedHeight = bottom ? static_cast<float>((std::min)(captionHeight, frameHeight)) : 0.0f;
+        bodyClip.TopInset(pinnedHeight);
+        caption.IsVisible(pinnedHeight > 0.0f);
+        image.AnchorPoint({ anchorX, anchorY });
+        image.RelativeOffsetAdjustment({ anchorX, anchorY, 0.0f });
+        if (!resizeEdge && !showingResizeSurface) {
+            image.Size({ 0.0f, 0.0f });
+            image.Offset({ 0.0f, 0.0f, 0.0f });
+            surfaceBrush.BitmapInterpolationMode(composition::CompositionBitmapInterpolationMode::Linear);
+            surfaceBrush.Stretch(composition::CompositionStretch::None);
+            image.Brush(surfaceBrush);
+            return;
+        }
+
+        const float width = static_cast<float>(frameWidth);
+        const float height = static_cast<float>(frameHeight);
+        const float padding = showingResizeSurface ? 1.0f : 0.0f;
+        const float capacityWidth = static_cast<float>(bufferWidth) + 2.0f * padding;
+        const float capacityHeight = static_cast<float>(bufferHeight) + 2.0f * padding;
+        const float edgeX = right ? 0.0f : width - 1.0f + 2.0f * padding;
+        const float edgeY = bottom
+            ? (pinnedHeight > 0.0f ? padding + (std::min)(pinnedHeight, height - 1.0f) : 0.0f)
+            : height - 1.0f + 2.0f * padding;
+        // Leave just the outermost rendered texel stretchable on each axis.
+        // The fixed insets keep the frame at 1:1, including during a shrink.
+        // Adding the source extent to the relative client size leaves room for
+        // those insets. The root clip hides the unused swap-chain padding.
+        image.Size({ capacityWidth, capacityHeight });
+        const float offsetX = right ? capacityWidth - width - padding : -padding;
+        image.Offset({ offsetX, bottom ? capacityHeight - height - padding : -padding, 0.0f });
+        edgeBrush.SetInsets(edgeX, edgeY, capacityWidth - edgeX - 1.0f, capacityHeight - edgeY - 1.0f);
+        surfaceBrush.BitmapInterpolationMode(composition::CompositionBitmapInterpolationMode::NearestNeighbor);
+        surfaceBrush.Stretch(composition::CompositionStretch::Fill);
+        image.Brush(edgeBrush);
+        if (pinnedHeight > 0.0f) {
+            // The managed caption follows the moving top edge. Its body keeps
+            // the fixed bottom edge, extending only the first content row.
+            caption.Size({ 0.0f, pinnedHeight });
+            captionImage.AnchorPoint({ anchorX, 0.0f });
+            captionImage.RelativeOffsetAdjustment({ anchorX, 0.0f, 0.0f });
+            captionImage.Size({ capacityWidth, capacityHeight });
+            captionImage.Offset({ offsetX, -padding, 0.0f });
+        }
+    }
+
+    bool SetDisplayedFrame(UINT width, UINT height, UINT capacityWidth, UINT capacityHeight, bool surfaceChanged = false) {
+        const bool place = surfaceChanged || ((resizeEdge || showingResizeSurface) &&
+            (frameWidth != width || frameHeight != height || bufferWidth != capacityWidth || bufferHeight != capacityHeight));
+        frameWidth = width;
+        frameHeight = height;
+        bufferWidth = capacityWidth;
+        bufferHeight = capacityHeight;
+        if (place) UpdatePlacement();
+        return place;
+    }
+
+    void SetResizeEdge(UINT_PTR edge) {
+        const UINT height = edge ? static_cast<UINT>(reinterpret_cast<UINT_PTR>(
+            GetPropW(window, L"Jalium.UI.LiveResizeCaptionHeight"))) : 0;
+        if (resizeEdge == edge && captionHeight == height) return;
+        resizeEdge = edge;
+        captionHeight = height;
+        UpdatePlacement();
+        commits.Commit();
+    }
+
+    static UINT_PTR GetResizeEdge(HWND hwnd) {
+        return reinterpret_cast<UINT_PTR>(GetPropW(hwnd, L"Jalium.UI.LiveResizeEdge"));
+    }
+
+    static LRESULT CALLBACK ParentProc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
+        const auto command = wp & 0xFFF0;
+        const bool changingWindowState = message == WM_SYSCOMMAND &&
+            (command == SC_MAXIMIZE || command == SC_MINIMIZE || command == SC_RESTORE);
+        const bool endSizing = message == WM_EXITSIZEMOVE || message == WM_CANCELMODE;
+        const auto position = message == WM_WINDOWPOSCHANGING ? reinterpret_cast<const WINDOWPOS*>(lp) : nullptr;
+        const bool sizeProposed = position && !(position->flags & SWP_NOSIZE);
+        if (message != WM_ENTERSIZEMOVE && message != WM_SIZING && !endSizing && !changingWindowState && !sizeProposed)
+            return DefSubclassProc(hwnd, message, wp, lp);
+
+        auto state = reinterpret_cast<State*>(data)->shared_from_this();
+        try {
+            std::lock_guard guard(*state->commitMutex);
+            if (message == WM_ENTERSIZEMOVE) {
+                state->sizing = true;
+                state->resizeCopyFailed = false;
+                const auto edge = GetResizeEdge(hwnd);
+                if (edge) state->SetResizeEdge(edge);
+            } else if (message == WM_SIZING) {
+                if (state->sizing) state->SetResizeEdge(wp);
+            } else if (endSizing) {
+                // The final-size flip may still be queued when the mouse is
+                // released. Its predecessor must keep the same stationary edge.
+                state->sizing = false;
+            } else if (changingWindowState) {
+                state->sizing = false;
+                state->SetResizeEdge(0);
+            } else if (!state->sizing && state->resizeEdge) {
+                RECT bounds{};
+                if (GetWindowRect(hwnd, &bounds) &&
+                    (position->cx != bounds.right - bounds.left || position->cy != bounds.bottom - bounds.top))
+                    state->SetResizeEdge(0);
+            }
+        } catch (...) {
+            // The window procedure must still dispatch the native message if
+            // the composition device disconnects.
+        }
+        return DefSubclassProc(hwnd, message, wp, lp);
+    }
+
+    void EnsureResizeSurface(ID3D12CommandQueue* queue, winrt::Windows::Graphics::SizeInt32 capacity) {
+        if (!graphics) {
+            winrt::com_ptr<ID3D12Device> device;
+            winrt::check_hresult(queue->GetDevice(__uuidof(ID3D12Device), device.put_void()));
+            winrt::com_ptr<ID3D11Device> device11;
+            winrt::com_ptr<ID3D11DeviceContext> context;
+            IUnknown* queues[] = { queue };
+            winrt::check_hresult(D3D11On12CreateDevice(device.get(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                nullptr, 0, queues, 1, 0, device11.put(), context.put(), nullptr));
+            auto wrapper = device11.as<ID3D11On12Device>();
+            auto interop = compositor.as<ABI::Windows::UI::Composition::ICompositorInterop>();
+            winrt::check_hresult(interop->CreateGraphicsDevice(device11.get(),
+                reinterpret_cast<ABI::Windows::UI::Composition::ICompositionGraphicsDevice**>(winrt::put_abi(graphics))));
+            on12 = std::move(wrapper);
+            context11 = std::move(context);
+        }
+
+        if (!resizeSurface) {
+            using namespace winrt::Windows::Graphics::DirectX;
+            resizeSurface = graphics.CreateVirtualDrawingSurface(capacity, DirectXPixelFormat::R8G8B8A8UIntNormalized,
+                DirectXAlphaMode::Premultiplied);
+        } else if (resizeSurface.SizeInt32() != capacity) {
+            resizeSurface.Resize(capacity);
+        }
+    }
+
     ~State() {
-        if (parent && subscription) RemoveWindowSubclass(parent, ParentProc, subscription);
+        if (window && subscription) RemoveWindowSubclass(window, ParentProc, subscription);
         try {
             if (commits) commits.CommitNeeded(commitNeeded);
             if (target) target.Root(nullptr);
-            if (resizeTarget) resizeTarget.Root(nullptr);
-            if (resizeImage) resizeImage.Brush(nullptr);
-            if (resizeRoot) resizeRoot.Children().RemoveAll();
             if (image) image.Brush(nullptr);
-            if (resizeLayer) resizeLayer.Children().RemoveAll();
+            if (captionImage) captionImage.Brush(nullptr);
             if (root) root.Children().RemoveAll();
             if (target) target.Close();
-            if (resizeTarget) resizeTarget.Close();
             if (compositor) compositor.Close();
         } catch (...) {}
+        edgeBrush = nullptr;
+        surfaceBrush = nullptr;
+        resizeSurface = nullptr;
+        graphics = nullptr;
+        flipSurface = nullptr;
+        context11 = nullptr;
+        on12 = nullptr;
         image = nullptr;
-        resizeImage = nullptr;
-        resizeRoot = nullptr;
-        resizeTarget = nullptr;
-        resizeLayer = nullptr;
+        captionImage = nullptr;
+        bodyClip = nullptr;
+        body = nullptr;
+        caption = nullptr;
         root = nullptr;
         target = nullptr;
         compositor = nullptr;
         commits = nullptr;
-        if (host && IsWindow(host)) DestroyWindow(host);
         if (uninitializeApartment && apartmentThread == GetCurrentThreadId())
             RoUninitialize();
     }
 };
+
 D3D12WindowComposition::D3D12WindowComposition(std::shared_ptr<State> state) : state_(std::move(state)) {}
-D3D12WindowComposition::~D3D12WindowComposition() {
+D3D12WindowComposition::~D3D12WindowComposition() = default;
+
+void D3D12WindowComposition::CopyResizeFrame(ID3D12CommandQueue* queue, ID3D12Resource* buffer,
+    UINT width, UINT height) {
+    auto& state = *state_;
+    try {
+        {
+            std::lock_guard guard(*state.commitMutex);
+            if (!state.resizeEdge && !state.showingResizeSurface) return;
+
+            // DXGI keeps flipping for pacing while the drawing surface is visible.
+            // Once all queued frames fit the final client, switching back cannot
+            // expose a frame from an earlier step of the drag.
+            if (!state.sizing && state.flipWidth == width && state.flipHeight == height &&
+                state.matchingFlips >= state.bufferCount) {
+                RECT client{};
+                if (GetClientRect(state.window, &client) && client.right == static_cast<LONG>(width) &&
+                    client.bottom == static_cast<LONG>(height)) {
+                    state.surfaceBrush.Surface(state.flipSurface);
+                    state.showingResizeSurface = false;
+                    state.resizeEdge = 0;
+                    state.UpdatePlacement();
+                    state.commits.Commit();
+                    state.resizeSurface = nullptr;
+                    return;
+                }
+            }
+            if (state.resizeCopyFailed) return;
+        }
+
+        // Only the renderer accesses these graphics resources. Keep GPU work
+        // outside the compositor lock so the UI can continue processing WM_SIZING.
+        const auto desc = buffer->GetDesc();
+        const winrt::Windows::Graphics::SizeInt32 capacity{ static_cast<int>(desc.Width) + 2,
+            static_cast<int>(desc.Height) + 2 };
+        state.EnsureResizeSurface(queue, capacity);
+        D3D11_RESOURCE_FLAGS flags{};
+        winrt::com_ptr<ID3D11Resource> source;
+        winrt::check_hresult(state.on12->CreateWrappedResource(buffer, &flags,
+            D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_PRESENT,
+            __uuidof(ID3D11Resource), source.put_void()));
+        auto drawing = state.resizeSurface.as<ABI::Windows::UI::Composition::ICompositionDrawingSurfaceInterop>();
+        // Duplicate one texel around the frame. A virtual drawing surface is
+        // tiled, and filtering a stretched edge can otherwise mix in a neighbor.
+        // The perimeter and corners retain the source's premultiplied alpha.
+        struct Span { UINT source, length, destination; };
+        const auto spans = [](UINT length) {
+            return std::array{ Span{0, 1, 0}, Span{0, length, 1}, Span{length - 1, 1, length + 1} };
+        };
+        const auto columns = spans(width);
+        const auto rows = spans(height);
+        std::unique_lock guard(*state.commitMutex, std::defer_lock);
+        const auto draw = [&](std::span<const Span> xs, std::span<const Span> ys) {
+            const RECT update{ static_cast<LONG>(xs.front().destination), static_cast<LONG>(ys.front().destination),
+                static_cast<LONG>(xs.back().destination + xs.back().length),
+                static_cast<LONG>(ys.back().destination + ys.back().length) };
+            POINT offset{};
+            winrt::com_ptr<ID3D11Texture2D> destination;
+            winrt::check_hresult(drawing->BeginDraw(&update, __uuidof(ID3D11Texture2D), destination.put_void(), &offset));
+            ID3D11Resource* wrapped[] = { source.get() };
+            state.on12->AcquireWrappedResources(wrapped, 1);
+            for (const auto& row : ys) {
+                for (const auto& column : xs) {
+                    const D3D11_BOX region{ column.source, row.source, 0,
+                        column.source + column.length, row.source + row.length, 1 };
+                    state.context11->CopySubresourceRegion(destination.get(), 0, offset.x + (column.destination - xs.front().destination),
+                        offset.y + (row.destination - ys.front().destination), 0, source.get(), 0, &region);
+                }
+            }
+            state.on12->ReleaseWrappedResources(wrapped, 1);
+            destination = nullptr;
+            // Flush the final release so a later ResizeBuffers can reclaim the back buffer.
+            if (update.right == static_cast<LONG>(width + 2) && update.bottom == static_cast<LONG>(height + 2))
+                source = nullptr;
+            state.context11->Flush();
+            // Publish all updated regions and their placement in one commit.
+            if (!guard.owns_lock()) guard.lock();
+            winrt::check_hresult(drawing->EndDraw());
+        };
+        if (width + 2 <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION && height + 2 <= D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+            draw(columns, rows);
+        } else {
+            // At the hardware texture limit, the frame and its perimeter still
+            // fit in the virtual surface but need separate BeginDraw textures.
+            for (const auto& row : rows) {
+                for (const auto& column : columns) draw({ &column, 1 }, { &row, 1 });
+            }
+        }
+        const bool switchSurface = !state.showingResizeSurface;
+        if (switchSurface) state.surfaceBrush.Surface(state.resizeSurface);
+        state.showingResizeSurface = true;
+        state.SetDisplayedFrame(width, height, static_cast<UINT>(desc.Width), desc.Height, switchSurface);
+        state.commits.Commit();
+    } catch (...) {
+        const HRESULT hr = winrt::to_hresult();
+        wchar_t error[96]{};
+        swprintf_s(error, L"[Jalium.D3D12] Resize drawing surface failed (0x%08X).\n", static_cast<UINT>(hr));
+        OutputDebugStringW(error);
+        // The flip path remains usable if drawing surface interop is unavailable.
+        // A subsequent gesture can retry a transient failure.
+        std::lock_guard guard(*state.commitMutex);
+        state.resizeCopyFailed = true;
+        try {
+            state.surfaceBrush.Surface(state.flipSurface);
+            state.showingResizeSurface = false;
+            state.UpdatePlacement();
+            state.commits.Commit();
+        } catch (...) {}
+        state.resizeSurface = nullptr;
+    }
 }
-void D3D12WindowComposition::SetResizePresentationEnabled(bool enabled) {
-    if (!state_) return;
-    std::lock_guard<std::recursive_mutex> guard(*state_->commitMutex);
-    if (state_->resizePresentationEnabled == enabled) return;
-    state_->resizePresentationEnabled = enabled;
-    PostMessageW(state_->parent, State::UpdateHostMessage(), 0, 0);
-}
-std::unique_ptr<D3D12WindowComposition> D3D12WindowComposition::Create(HWND window, IDXGISwapChain1* swapChain, UINT width, UINT height) {
+
+std::unique_ptr<D3D12WindowComposition> D3D12WindowComposition::Create(HWND window, IDXGISwapChain1* swapChain,
+                                                                    UINT width, UINT height) {
     try {
         auto state = std::make_shared<State>();
-        std::lock_guard<std::recursive_mutex> guard(*state->commitMutex);
+        state->window = window;
+        std::lock_guard guard(*state->commitMutex);
         HRESULT initialized = RoInitialize(RO_INIT_SINGLETHREADED);
         if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) return nullptr;
         state->apartmentThread = GetCurrentThreadId();
         state->uninitializeApartment = SUCCEEDED(initialized);
-        // The host owns the dispatcher and shuts its queue down with its message
-        // loop. Standalone native callers without one retain the DComp fallback.
+        // The host owns the dispatcher queue. Standalone native callers without
+        // a queue continue to use their DirectComposition target.
         if (!winrt::Windows::System::DispatcherQueue::GetForCurrentThread())
             return nullptr;
-        // Commit anchor changes explicitly so the first size delta does not
-        // depend on a later queue turn to place the already-presented image.
+
         state->commits = composition::Core::CompositorController();
         state->commitNeeded = state->commits.CommitNeeded(
             [gate = state->commitMutex](composition::Core::CompositorController const& controller,
                 winrt::Windows::Foundation::IInspectable const&) {
-                std::lock_guard<std::recursive_mutex> guard(*gate);
+                std::lock_guard guard(*gate);
                 try { controller.Commit(); } catch (...) {}
             });
         state->compositor = state->commits.Compositor();
-        state->parent = window;
-        state->host = State::CreateHost(window, width, height);
-        if (!state->host) return nullptr;
-        DWMNCRENDERINGPOLICY noNativeFrame = DWMNCRP_DISABLED;
-        DwmSetWindowAttribute(state->host, DWMWA_NCRENDERING_POLICY, &noNativeFrame, sizeof(noNativeFrame));
-        BOOL disableTransitions = TRUE;
-        DwmSetWindowAttribute(state->host, DWMWA_TRANSITIONS_FORCEDISABLED, &disableTransitions, sizeof(disableTransitions));
-        static std::atomic<UINT_PTR> nextSubscription{ 1 };
-        state->subscription = nextSubscription.fetch_add(1);
-        if (!SetWindowSubclass(window, State::ParentProc, state->subscription, reinterpret_cast<DWORD_PTR>(state.get()))) return nullptr;
         auto desktop = state->compositor.as<ABI::Windows::UI::Composition::Desktop::ICompositorDesktopInterop>();
         winrt::check_hresult(desktop->CreateDesktopWindowTarget(window, FALSE,
             reinterpret_cast<ABI::Windows::UI::Composition::Desktop::IDesktopWindowTarget**>(winrt::put_abi(state->target))));
-        winrt::check_hresult(desktop->CreateDesktopWindowTarget(state->host, TRUE,
-            reinterpret_cast<ABI::Windows::UI::Composition::Desktop::IDesktopWindowTarget**>(winrt::put_abi(state->resizeTarget))));
         state->root = state->compositor.CreateContainerVisual();
         state->root.RelativeSizeAdjustment({ 1.0f, 1.0f });
+        state->root.Clip(state->compositor.CreateInsetClip());
         state->target.Root(state->root);
+
         composition::ICompositionSurface surface{ nullptr };
         auto interop = state->compositor.as<ABI::Windows::UI::Composition::ICompositorInterop>();
         winrt::check_hresult(interop->CreateCompositionSurfaceForSwapChain(swapChain,
             reinterpret_cast<ABI::Windows::UI::Composition::ICompositionSurface**>(winrt::put_abi(surface))));
-        auto brush = state->compositor.CreateSurfaceBrush(surface);
-        brush.Stretch(composition::CompositionStretch::None);
-        brush.HorizontalAlignmentRatio(0.0f);
-        brush.VerticalAlignmentRatio(0.0f);
+        state->surfaceBrush = state->compositor.CreateSurfaceBrush(surface);
+        state->flipSurface = surface;
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        winrt::check_hresult(swapChain->GetDesc1(&desc));
+        state->bufferCount = desc.BufferCount;
+        state->bufferWidth = desc.Width;
+        state->bufferHeight = desc.Height;
+        state->edgeBrush = state->compositor.CreateNineGridBrush();
+        state->edgeBrush.Source(state->surfaceBrush);
+        state->surfaceBrush.HorizontalAlignmentRatio(0.0f);
+        state->surfaceBrush.VerticalAlignmentRatio(0.0f);
         state->image = state->compositor.CreateSpriteVisual();
-        state->image.Size({ static_cast<float>(width), static_cast<float>(height) });
-        state->image.Brush(brush);
-        state->root.Children().InsertAtBottom(state->image);
-        // This target never resizes within the reserved capacity. Its stationary
-        // edge stays in screen coordinates while USER32 updates only the moving
-        // edge of its window region. Reusing the surface adds no frame copy.
-        state->resizeRoot = state->compositor.CreateContainerVisual();
-        state->resizeImage = state->compositor.CreateSpriteVisual();
-        state->resizeImage.Size({ static_cast<float>(width), static_cast<float>(height) });
-        state->resizeImage.Brush(brush);
-        state->resizeRoot.Children().InsertAtBottom(state->resizeImage);
-        state->resizeTarget.Root(state->resizeRoot);
-        state->width = width; state->height = height;
-        state->appliedWidth = width; state->appliedHeight = height;
-        state->UpdateHost();
+        state->image.RelativeSizeAdjustment({ 1.0f, 1.0f });
+        state->body = state->compositor.CreateContainerVisual();
+        state->body.RelativeSizeAdjustment({ 1.0f, 1.0f });
+        state->bodyClip = state->compositor.CreateInsetClip();
+        state->body.Clip(state->bodyClip);
+        state->body.Children().InsertAtTop(state->image);
+        state->root.Children().InsertAtTop(state->body);
+        state->caption = state->compositor.CreateContainerVisual();
+        state->caption.RelativeSizeAdjustment({ 1.0f, 0.0f });
+        state->caption.Clip(state->compositor.CreateInsetClip());
+        state->captionImage = state->compositor.CreateSpriteVisual();
+        state->captionImage.RelativeSizeAdjustment({ 1.0f, 0.0f });
+        state->captionImage.Brush(state->edgeBrush);
+        state->caption.Children().InsertAtTop(state->captionImage);
+        state->root.Children().InsertAtTop(state->caption);
+
+        state->frameWidth = width;
+        state->frameHeight = height;
+        state->UpdatePlacement();
+        const UINT_PTR edge = State::GetResizeEdge(window);
+        state->sizing = edge >= WMSZ_LEFT && edge <= WMSZ_BOTTOMRIGHT;
+        if (state->sizing) state->SetResizeEdge(edge);
         state->commits.Commit();
+
+        static std::atomic<UINT_PTR> nextSubscription{ 1 };
+        state->subscription = nextSubscription.fetch_add(1);
+        if (!SetWindowSubclass(window, State::ParentProc, state->subscription, reinterpret_cast<DWORD_PTR>(state.get())))
+            return nullptr;
         return std::unique_ptr<D3D12WindowComposition>(new D3D12WindowComposition(std::move(state)));
     } catch (...) { return nullptr; }
 }
-bool D3D12WindowComposition::SetPlacement(bool right, bool bottom, UINT width, UINT height) {
-    if (!state_) return false;
+
+bool D3D12WindowComposition::UpdatePresentedFrame(UINT width, UINT height, UINT capacityWidth, UINT capacityHeight) {
     try {
-        std::lock_guard<std::recursive_mutex> guard(*state_->commitMutex);
-        bool changed = false;
-        const bool flattenResize = right || bottom;
-        if (flattenResize && !state_->resizeLayer) {
-            // Flatten the anchored image and its HWND-relative clipping into
-            // one composition layer while the window is being resized.
-            state_->resizeLayer = state_->compositor.CreateLayerVisual();
-            state_->resizeLayer.RelativeSizeAdjustment({ 1.0f, 1.0f });
-            state_->root.Children().Remove(state_->image);
-            state_->resizeLayer.Children().InsertAtBottom(state_->image);
-            state_->root.Children().InsertAtBottom(state_->resizeLayer);
-            changed = true;
-        } else if (!flattenResize && state_->resizeLayer) {
-            state_->resizeLayer.Children().Remove(state_->image);
-            state_->root.Children().Remove(state_->resizeLayer);
-            state_->root.Children().InsertAtBottom(state_->image);
-            state_->resizeLayer = nullptr;
-            changed = true;
-        }
-        if (state_->width != width || state_->height != height) {
-            state_->image.Size({ static_cast<float>(width), static_cast<float>(height) });
-            state_->resizeImage.Size({ static_cast<float>(width), static_cast<float>(height) });
-            state_->width = width; state_->height = height;
-            changed = true;
-        }
-        if (state_->right != right || state_->bottom != bottom) {
-            state_->image.AnchorPoint({ right ? 1.0f : 0.0f, bottom ? 1.0f : 0.0f });
-            state_->image.RelativeOffsetAdjustment({ right ? 1.0f : 0.0f, bottom ? 1.0f : 0.0f, 0.0f });
-            state_->right = right; state_->bottom = bottom;
-            changed = true;
-        }
-        // Desktop target bounds can change even when the reserved surface and
-        // the chosen anchor remain unchanged.
-        state_->commits.Commit();
-        if (changed) {
-            // Keep the anchor transition out of a later compositor queue turn.
-            // Polling the async status also works on an STA without pumping a
-            // reentrant WM_PAINT into a frame that is still being submitted.
-            auto completion = state_->commits.EnsurePreviousCommitCompletedAsync();
-            const ULONGLONG deadline = GetTickCount64() + 40;
-            while (completion.Status() == winrt::Windows::Foundation::AsyncStatus::Started &&
-                   GetTickCount64() < deadline) {
-                Sleep(1);
-            }
-            if (completion.Status() != winrt::Windows::Foundation::AsyncStatus::Started)
-                completion.GetResults();
-        }
-        if (changed) PostMessageW(state_->parent, State::UpdateHostMessage(), 0, 0);
+        auto& state = *state_;
+        std::lock_guard guard(*state.commitMutex);
+        state.matchingFlips = state.flipWidth == width && state.flipHeight == height
+            ? (std::min)(state.matchingFlips + 1, state.bufferCount) : 1;
+        state.flipWidth = width;
+        state.flipHeight = height;
+        if (!state.showingResizeSurface && state.SetDisplayedFrame(width, height, capacityWidth, capacityHeight))
+            state.commits.Commit();
         return true;
     } catch (...) { return false; }
 }

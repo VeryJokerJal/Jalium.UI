@@ -9,6 +9,8 @@ namespace Jalium.UI.Tests;
 [Collection("Application")]
 public sealed class CssScrollbarGutterTests
 {
+    public CssScrollbarGutterTests() => ScrollBarTemplateTestHelper.Register();
+
     [Fact]
     public void AutoReservesOnlyShownClassicBarsAndReleasesBothGutters()
     {
@@ -22,19 +24,19 @@ public sealed class CssScrollbarGutterTests
         // Vertical overflow admits the right gutter, which then makes this
         // otherwise fitting 94-DIP-wide content overflow horizontally.
         Assert.Equal(new Size(88, 68), new Size(viewer.ViewportWidth, viewer.ViewportHeight));
-        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).Visibility);
-        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.GetVisualChild(2)).Visibility);
+        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).Visibility);
+        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar")).Visibility);
         Assert.Equal(new Vector(88, 0),
-            VisualTreeHelper.GetOffset(Assert.IsType<ScrollBar>(viewer.GetVisualChild(1))));
+            VisualTreeHelper.GetOffset(Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"))));
         Assert.Equal(new Vector(0, 68),
-            VisualTreeHelper.GetOffset(Assert.IsType<ScrollBar>(viewer.GetVisualChild(2))));
+            VisualTreeHelper.GetOffset(Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar"))));
 
         content.Width = 80;
         content.Height = 40;
         CssBorderRadiusTests.Layout(viewer, 100, 80);
         Assert.Equal(new Size(100, 80), new Size(viewer.ViewportWidth, viewer.ViewportHeight));
-        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).Visibility);
-        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.GetVisualChild(2)).Visibility);
+        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).Visibility);
+        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar")).Visibility);
     }
 
     [Fact]
@@ -47,8 +49,8 @@ public sealed class CssScrollbarGutterTests
         CssBorderRadiusTests.Layout(viewer, 100, 80);
 
         Assert.Equal(new Size(88, 68), new Size(viewer.ViewportWidth, viewer.ViewportHeight));
-        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).Visibility);
-        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.GetVisualChild(2)).Visibility);
+        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).Visibility);
+        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar")).Visibility);
     }
 
     [Fact]
@@ -62,7 +64,7 @@ public sealed class CssScrollbarGutterTests
 
         Assert.Equal(new Size(88, 80), new Size(viewer.ViewportWidth, viewer.ViewportHeight));
         Assert.Equal(new Vector(0, 0),
-            VisualTreeHelper.GetOffset(Assert.IsType<ScrollBar>(viewer.GetVisualChild(1))));
+            VisualTreeHelper.GetOffset(Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"))));
 
         viewer.VerticalScrollBarVisibility = ScrollBarVisibility.Hidden;
         CssBorderRadiusTests.Layout(viewer, 100, 80);
@@ -78,6 +80,7 @@ public sealed class CssScrollbarGutterTests
             FixedExtentHeight = 90,
         };
         var viewer = Viewer(content);
+        viewer.CanContentScroll = true;
         viewer.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
         viewer.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
 
@@ -85,8 +88,8 @@ public sealed class CssScrollbarGutterTests
 
         Assert.Equal(new Size(88, 68), content.LastConstraint);
         Assert.Equal(new Size(88, 68), new Size(viewer.ViewportWidth, viewer.ViewportHeight));
-        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).Visibility);
-        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.GetVisualChild(2)).Visibility);
+        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).Visibility);
+        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar")).Visibility);
     }
 
     [Fact]
@@ -117,7 +120,7 @@ public sealed class CssScrollbarGutterTests
         CssBorderRadiusTests.Layout(viewer, 100, 80);
 
         Assert.Equal(new Size(88, 80), new Size(viewer.ViewportWidth, viewer.ViewportHeight));
-        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).Visibility);
+        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).Visibility);
 
         Css.SetStyle(viewer, "scrollbar-gutter:auto");
         CssBorderRadiusTests.Layout(viewer, 100, 80);
@@ -141,8 +144,8 @@ public sealed class CssScrollbarGutterTests
 
         Assert.Equal(new Size(24, 12), viewer.DesiredSize);
         Assert.Equal(new Size(176, 128), new Size(viewer.ViewportWidth, viewer.ViewportHeight));
-        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.GetVisualChild(0)).Visibility);
-        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).Visibility);
+        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).Visibility);
+        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar")).Visibility);
     }
 
     [Fact]
@@ -156,9 +159,9 @@ public sealed class CssScrollbarGutterTests
         CssBorderRadiusTests.Layout(viewer, 200, 140);
 
         Assert.Equal(new Size(176, 128), new Size(viewer.ViewportWidth, viewer.ViewportHeight));
-        Assert.Equal(new Vector(12, 0), VisualTreeHelper.GetOffset((Visual)viewer.Content!));
-        var vertical = Assert.IsType<ScrollBar>(viewer.GetVisualChild(1));
-        var horizontal = Assert.IsType<ScrollBar>(viewer.GetVisualChild(2));
+        Assert.Equal(new Vector(12, 0), OffsetInViewer((Visual)viewer.Content!, viewer));
+        var vertical = Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"));
+        var horizontal = Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar"));
         Assert.Equal(new Vector(188, 0), VisualTreeHelper.GetOffset(vertical));
         Assert.Equal(new Size(12, 128), vertical.RenderSize);
         Assert.Equal(new Vector(12, 128), VisualTreeHelper.GetOffset(horizontal));
@@ -183,8 +186,8 @@ public sealed class CssScrollbarGutterTests
 
         Assert.Equal(180, viewer.ViewportWidth);
         Assert.Equal(new Vector(0, 0),
-            VisualTreeHelper.GetOffset(Assert.IsType<ScrollBar>(viewer.GetVisualChild(1))));
-        Assert.Equal(new Vector(10, 0), VisualTreeHelper.GetOffset((Visual)viewer.Content!));
+            VisualTreeHelper.GetOffset(Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"))));
+        Assert.Equal(new Vector(10, 0), OffsetInViewer((Visual)viewer.Content!, viewer));
     }
 
     [Fact]
@@ -201,9 +204,9 @@ public sealed class CssScrollbarGutterTests
         CssBorderRadiusTests.Layout(viewer, 200, 140);
 
         Assert.Equal(new Size(148, 104), new Size(viewer.ViewportWidth, viewer.ViewportHeight));
-        Assert.Equal(new Vector(26, 12), VisualTreeHelper.GetOffset(content));
-        var vertical = Assert.IsType<ScrollBar>(viewer.GetVisualChild(1));
-        var horizontal = Assert.IsType<ScrollBar>(viewer.GetVisualChild(2));
+        Assert.Equal(new Vector(26, 12), OffsetInViewer(content, viewer));
+        var vertical = Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"));
+        var horizontal = Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar"));
         Assert.Equal(new Vector(180, 8), VisualTreeHelper.GetOffset(vertical));
         Assert.Equal(new Size(12, 112), vertical.RenderSize);
         Assert.Equal(new Vector(20, 120), VisualTreeHelper.GetOffset(horizontal));
@@ -244,15 +247,15 @@ public sealed class CssScrollbarGutterTests
         CssBorderRadiusTests.Layout(viewer, 100, 80);
 
         Assert.Equal(new Size(88, 68), new Size(viewer.ViewportWidth, viewer.ViewportHeight));
-        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).Visibility);
-        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.GetVisualChild(2)).Visibility);
+        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).Visibility);
+        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar")).Visibility);
 
         content.Width = 80;
         content.Height = 40;
         CssBorderRadiusTests.Layout(viewer, 100, 80);
         Assert.Equal(new Size(88, 80), new Size(viewer.ViewportWidth, viewer.ViewportHeight));
-        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).Visibility);
-        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.GetVisualChild(2)).Visibility);
+        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).Visibility);
+        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar")).Visibility);
     }
 
     [Fact]
@@ -309,6 +312,7 @@ public sealed class CssScrollbarGutterTests
     {
         var content = new ScrollInfoProbe();
         var viewer = Viewer(content);
+        viewer.CanContentScroll = true;
         viewer.HorizontalScrollBarVisibility = ScrollBarVisibility.Visible;
         viewer.VerticalScrollBarVisibility = ScrollBarVisibility.Visible;
         Css.SetStyle(viewer, "scrollbar-gutter:stable both-edges");
@@ -329,19 +333,20 @@ public sealed class CssScrollbarGutterTests
             FixedExtentHeight = 40,
         };
         var viewer = Viewer(content);
+        viewer.CanContentScroll = true;
         viewer.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
         viewer.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
         Css.SetStyle(viewer, "scrollbar-gutter:stable");
 
         CssBorderRadiusTests.Layout(viewer, 100, 100);
         Assert.Equal(new Size(88, 88), new Size(viewer.ViewportWidth, viewer.ViewportHeight));
-        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.GetVisualChild(2)).Visibility);
+        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar")).Visibility);
         Assert.Equal(new Size(88, 88), content.LastConstraint);
 
         viewer.InvalidateMeasure();
         CssBorderRadiusTests.Layout(viewer, 100, 100);
         Assert.Equal(new Size(88, 88), new Size(viewer.ViewportWidth, viewer.ViewportHeight));
-        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.GetVisualChild(2)).Visibility);
+        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar")).Visibility);
     }
 
     [Fact]
@@ -439,6 +444,14 @@ public sealed class CssScrollbarGutterTests
         public void SetHorizontalOffset(double offset) => HorizontalOffset = offset;
         public void SetVerticalOffset(double offset) => VerticalOffset = offset;
         public Rect MakeVisible(Visual visual, Rect rectangle) => rectangle;
+    }
+
+    private static Vector OffsetInViewer(Visual element, ScrollViewer viewer)
+    {
+        // Content is hosted by the template's ScrollContentPresenter; compare
+        // its effective viewport position, not its offset within that presenter.
+        var origin = element.TransformToAncestor(viewer).Transform(new Point());
+        return new Vector(origin.X, origin.Y);
     }
 
     private static ScrollViewer Viewer(FrameworkElement content) => new()

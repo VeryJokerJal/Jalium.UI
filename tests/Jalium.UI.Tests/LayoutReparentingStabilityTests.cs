@@ -84,6 +84,19 @@ public class LayoutReparentingStabilityTests
     [Fact]
     public void DockTabContentSwitch_ShouldKeepMeasuredWidthStableAcrossRepeatedSwitches()
     {
+        ScrollBarTemplateTestHelper.Register();
+        try
+        {
+            VerifyDockTabContentSwitch();
+        }
+        finally
+        {
+            ScrollBarTemplateTestHelper.Reset();
+        }
+    }
+
+    private static void VerifyDockTabContentSwitch()
+    {
         var host = new LayoutHostPanel();
         var panel = new DockTabPanel();
         var dockItem = new DockItem { Header = "Panel" };

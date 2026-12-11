@@ -1,6 +1,5 @@
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
-using System.Reflection;
 using Jalium.UI.Automation.Peers;
 using Jalium.UI.Data;
 using Jalium.UI.Media;
@@ -263,6 +262,13 @@ public class ListViewItem : ListBoxItem
         base.OnApplyTemplate();
         _cellsPanel = GetTemplateChild("PART_CellsPanel") as StackPanel;
         OnCellsPanelAttached(_cellsPanel);
+
+        // Item preparation can precede the default template. Build the columns
+        // once their real host exists instead of leaving the generic presenter.
+        if (ParentListBox is ListView { View: GridView gridView } && Content is { } item)
+        {
+            SetupGridViewCells(gridView, item);
+        }
     }
 
     /// <summary>
@@ -301,15 +307,23 @@ public class ListViewItem : ListBoxItem
             }
             else
             {
-                // Fall back to text rendering using DisplayMemberBinding or header name
-                var cellValue = GetPropertyValue(item, column);
+                // Each cell has its own row context while sharing the column's
+                // binding declaration, including converters and multi-bindings.
                 var cellText = new TextBlock
                 {
-                    Text = cellValue?.ToString() ?? "",
+                    DataContext = item,
                     Width = cellWidth,
                     VerticalAlignment = VerticalAlignment.Center,
                     Margin = new Thickness(8, 0, 8, 0)
                 };
+                if (column.DisplayMemberBinding is { } binding)
+                {
+                    BindingOperations.SetBinding(cellText, TextBlock.TextProperty, binding);
+                }
+                else
+                {
+                    cellText.Text = GetPropertyValue(item, column)?.ToString() ?? "";
+                }
                 _cellsPanel.Children.Add(cellText);
             }
         }
@@ -340,17 +354,15 @@ public class ListViewItem : ListBoxItem
         return null;
     }
 
-    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075:RequiresUnreferencedCode",
-        Justification = "Property-path resolution here implements GridViewColumn.DisplayMemberBinding (and the header-name fallback), the data-binding reflection fallback over a user-supplied data item whose concrete Type is only known at runtime via object.GetType(). Consumers that bind a GridView column to a property of a user-defined data type must keep that type's public instance properties preserved — the same documented prerequisite that applies to the data-binding surface under trimming/AOT — so this leaf is not a defect of this site.")]
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026:RequiresUnreferencedCode",
+        Justification = "GridView column paths use PropertyAccessorRegistry so registered accessors remain reflection-free while unregistered runtime item types retain the binding reflection fallback.")]
     private static object? ResolvePropertyPath(object obj, string path)
     {
-        var current = obj;
+        object? current = obj;
         foreach (var part in path.Split('.'))
         {
-            if (current == null) return null;
-            var prop = current.GetType().GetProperty(part, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
-            if (prop == null) return null;
-            current = prop.GetValue(current);
+            if (current == null || !PropertyAccessorRegistry.TryReadProperty(current, part, out current))
+                return null;
         }
         return current;
     }

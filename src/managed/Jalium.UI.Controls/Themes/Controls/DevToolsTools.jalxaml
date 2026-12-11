@@ -71,7 +71,7 @@
                             <StackPanel Grid.Column="1" Margin="12,0,0,0">
                                 <TextBlock Name="PART_Hex" Text="{Binding Sample.ArgbHex, RelativeSource={RelativeSource TemplatedParent}}" FontFamily="{TemplateBinding FontFamily}" Foreground="{TemplateBinding Foreground}" FontWeight="Bold" FontSize="18" TextTrimming="CharacterEllipsis" />
                                 <TextBlock Text="ARGB" Style="{StaticResource DevTools.MutedText}" Margin="0,3,0,4" />
-                                <dev:DevToolsActionButton Name="PART_Copy" Label="Copy ARGB" Variant="Ghost" Command="{TemplateBinding CopyCommand}" CommandParameter="{Binding Sample.ArgbHex, RelativeSource={RelativeSource TemplatedParent}}" Visibility="Collapsed" HorizontalAlignment="Left" automation:AutomationProperties.Name="Copy ARGB color" />
+                                <dev:DevToolsActionButton Name="PART_Copy" Label="Copy ARGB" IconKind="Copy" Variant="Default" Command="{TemplateBinding CopyCommand}" CommandParameter="{Binding Sample.ArgbHex, RelativeSource={RelativeSource TemplatedParent}}" Visibility="Collapsed" HorizontalAlignment="Left" automation:AutomationProperties.Name="Copy ARGB color" />
                             </StackPanel>
                         </Grid>
                         <Grid Margin="0,12,0,0">
@@ -104,10 +104,12 @@
                     </VisualState.Setters></VisualState></VisualStateGroup>
                     <VisualStateGroup Name="ToolStates"><VisualState Name="NoTool" /><VisualState Name="RulerTool"><VisualState.Setters>
                         <Setter TargetName="PART_RulerAction" Property="Label" Value="Stop ruler" /><Setter TargetName="PART_RulerAction" Property="Variant" Value="Danger" />
+                        <Setter TargetName="PART_RulerAction" Property="IconKind" Value="Stop" />
                         <Setter TargetName="PART_RulerAction" Property="automation:AutomationProperties.ItemStatus" Value="Measuring" />
                         <Setter TargetName="PART_RulerCard" Property="IndicatorBrush" Value="{DynamicResource DevTools.Info}" />
                     </VisualState.Setters></VisualState><VisualState Name="ColorPickerTool"><VisualState.Setters>
                         <Setter TargetName="PART_PickerAction" Property="Label" Value="Stop picker" /><Setter TargetName="PART_PickerAction" Property="Variant" Value="Danger" />
+                        <Setter TargetName="PART_PickerAction" Property="IconKind" Value="Stop" />
                         <Setter TargetName="PART_PickerAction" Property="automation:AutomationProperties.ItemStatus" Value="Sampling" />
                         <Setter TargetName="PART_PickerCard" Property="IndicatorBrush" Value="{DynamicResource DevTools.TokenKeyword}" />
                     </VisualState.Setters></VisualState></VisualStateGroup>
@@ -132,33 +134,33 @@
                     <Grid Name="PART_Cards" Margin="0,0,12,0">
                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Name="PART_GapColumn" Width="12" /><ColumnDefinition Name="PART_RightColumn" Width="*" /></Grid.ColumnDefinitions>
                         <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
-                        <dev:DevToolsSurface Name="PART_RulerCard" Heading="Ruler" Margin="0,0,0,12">
+                        <dev:DevToolsSurface Name="PART_RulerCard" Kind="Panel" Heading="Ruler" Margin="0,0,0,12">
                             <StackPanel>
-                                <dev:DevToolsActionButton Name="PART_RulerAction" Label="Start ruler" Command="{TemplateBinding RulerCommand}" Variant="Primary" HorizontalAlignment="Left" automation:AutomationProperties.ItemStatus="Stopped" />
-                                <TextBlock Name="PART_RulerStatus" Text="{TemplateBinding RulerStatusText}" Style="{StaticResource DevTools.MutedText}" TextWrapping="Wrap" Margin="0,8,0,0" automation:AutomationProperties.LiveSetting="Polite" />
+                                <dev:DevToolsActionButton Name="PART_RulerAction" Label="Start ruler" IconKind="Ruler" Command="{TemplateBinding RulerCommand}" Variant="Primary" HorizontalAlignment="Left" automation:AutomationProperties.ItemStatus="Stopped" />
+                                <TextBlock Name="PART_RulerStatus" Text="{TemplateBinding RulerStatusText}" Style="{StaticResource DevTools.MutedText}" TextWrapping="Wrap" Margin="2,6,0,0" automation:AutomationProperties.LiveSetting="Polite" />
                                 <dev:DevToolsMeasurementView Name="PART_Measurement" Measurement="{TemplateBinding Measurement}" Visibility="Collapsed" Margin="0,12,0,0" />
                             </StackPanel>
                         </dev:DevToolsSurface>
-                        <dev:DevToolsSurface Name="PART_PickerCard" Grid.Column="2" Heading="Color picker" Margin="0,0,0,12">
+                        <dev:DevToolsSurface Name="PART_PickerCard" Grid.Column="2" Kind="Panel" Heading="Color picker" Margin="0,0,0,12">
                             <StackPanel>
-                                <dev:DevToolsActionButton Name="PART_PickerAction" Label="Pick color" Command="{TemplateBinding ColorPickerCommand}" Variant="Primary" HorizontalAlignment="Left" automation:AutomationProperties.ItemStatus="Stopped" />
-                                <TextBlock Name="PART_PickerStatus" Text="{TemplateBinding PickerStatusText}" Style="{StaticResource DevTools.MutedText}" TextWrapping="Wrap" Margin="0,8,0,0" automation:AutomationProperties.LiveSetting="Polite" />
+                                <dev:DevToolsActionButton Name="PART_PickerAction" Label="Pick color" IconKind="Eyedropper" Command="{TemplateBinding ColorPickerCommand}" Variant="Primary" HorizontalAlignment="Left" automation:AutomationProperties.ItemStatus="Stopped" />
+                                <TextBlock Name="PART_PickerStatus" Text="{TemplateBinding PickerStatusText}" Style="{StaticResource DevTools.MutedText}" TextWrapping="Wrap" Margin="2,6,0,0" automation:AutomationProperties.LiveSetting="Polite" />
                                 <dev:DevToolsColorSampleView Name="PART_ColorSample" Sample="{TemplateBinding ColorSample}" CopyCommand="{TemplateBinding CopyArgbCommand}" Visibility="Collapsed" Margin="0,12,0,0" />
                             </StackPanel>
                         </dev:DevToolsSurface>
-                        <dev:DevToolsSurface Name="PART_RenderCard" Grid.Row="2" Heading="Rendering" Margin="0,0,0,12">
+                        <dev:DevToolsSurface Name="PART_RenderCard" Grid.Row="2" Kind="Panel" Heading="Rendering" Margin="0,0,0,12">
                             <StackPanel>
                                 <WrapPanel>
-                                    <dev:DevToolsActionButton Name="PART_OverdrawAction" Label="Overdraw" Command="{TemplateBinding OverdrawCommand}" Variant="Ghost" Margin="0,0,8,0" automation:AutomationProperties.ItemStatus="Off" />
-                                    <dev:DevToolsActionButton Name="PART_DirtyAction" Label="Dirty regions" Command="{TemplateBinding DirtyRegionsCommand}" Variant="Ghost" automation:AutomationProperties.ItemStatus="Off" />
+                                    <dev:DevToolsActionButton Name="PART_OverdrawAction" Label="Overdraw" IconKind="Layers" Command="{TemplateBinding OverdrawCommand}" automation:AutomationProperties.ItemStatus="Off" />
+                                    <dev:DevToolsActionButton Name="PART_DirtyAction" Label="Dirty regions" IconKind="Region" Command="{TemplateBinding DirtyRegionsCommand}" automation:AutomationProperties.ItemStatus="Off" />
                                 </WrapPanel>
-                                <TextBlock Text="Render overlays" Style="{StaticResource DevTools.MutedText}" Margin="0,8,0,0" />
+                                <TextBlock Text="Highlight redraws in the target window." Style="{StaticResource DevTools.MutedText}" Margin="2,6,0,0" />
                             </StackPanel>
                         </dev:DevToolsSurface>
-                        <dev:DevToolsSurface Name="PART_FocusCard" Grid.Row="2" Grid.Column="2" Heading="Keyboard focus" Margin="0,0,0,12">
+                        <dev:DevToolsSurface Name="PART_FocusCard" Grid.Row="2" Grid.Column="2" Kind="Panel" Heading="Keyboard focus" Margin="0,0,0,12">
                             <StackPanel>
-                                <dev:DevToolsActionButton Name="PART_FocusAction" Label="Track focus" Command="{TemplateBinding FocusCommand}" Variant="Ghost" HorizontalAlignment="Left" automation:AutomationProperties.ItemStatus="Stopped" />
-                                <TextBlock Text="{TemplateBinding FocusedElementText}" Style="{StaticResource DevTools.MutedText}" TextWrapping="Wrap" Margin="0,8,0,0" />
+                                <dev:DevToolsActionButton Name="PART_FocusAction" Label="Track focus" IconKind="Focus" Command="{TemplateBinding FocusCommand}" HorizontalAlignment="Left" automation:AutomationProperties.ItemStatus="Stopped" />
+                                <TextBlock Text="{TemplateBinding FocusedElementText}" Style="{StaticResource DevTools.MutedText}" TextWrapping="Wrap" Margin="2,6,0,0" />
                             </StackPanel>
                         </dev:DevToolsSurface>
                         <TextBlock Name="PART_Error" Grid.Row="4" Grid.ColumnSpan="3" Text="{TemplateBinding LastError}" Foreground="{DynamicResource DevTools.Error}" TextWrapping="Wrap" Visibility="Collapsed" automation:AutomationProperties.LiveSetting="Polite" Margin="0,0,0,8" />

@@ -222,7 +222,7 @@ public static class TileBrushHelper
         }
 
         if (brush is ImageBrush { CssBackgroundLayout: { } cssLayout } imageBrush)
-            return ComputeCssBackgroundTiles(imageBrush.ImageSource is { } source
+            return ComputeCssBackgroundTiles(imageBrush.ImageSource is SvgImage { UsesCssViewport: true } source
                     ? cssLayout.TilePattern(shapeBounds, source) : cssLayout.TilePattern(shapeBounds, contentWidth, contentHeight),
                 coverageBounds ?? shapeBounds);
 

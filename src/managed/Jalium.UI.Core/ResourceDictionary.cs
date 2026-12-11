@@ -358,7 +358,12 @@ public partial class ResourceDictionary : IDictionary, ISupportInitialize, Jaliu
     /// Gets or sets a callback used by the XAML parser to load ResourceDictionary from Source.
     /// This allows the Core assembly to remain independent of the Xaml assembly.
     /// </summary>
-    public static Func<ResourceDictionary, Uri, Assembly?, ResourceDictionary?>? SourceLoader { get; set; }
+    public static Func<ResourceDictionary, Uri, Assembly?, ResourceDictionary?>? SourceLoader
+    {
+        [RequiresUnreferencedCode("Loading external runtime XAML requires XamlTypeRegistry.RegisterType(Type) or RegisterType<T>() for element and static-owner types, plus preserved binding-model members. Generated dictionaries provide their own metadata.")]
+        get;
+        set;
+    }
 
     /// <summary>
     /// Defers <see cref="Changed"/> notifications until the returned scope is disposed.

@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Jalium.UI.Controls;
 using Jalium.UI.Controls.Primitives;
 using Jalium.UI.Threading;
@@ -50,6 +51,44 @@ public sealed class RepeatButtonLifecycleTests
             parent.Children.Remove(button);
             button.CompleteInteractionForDetach();
         }
+    }
+
+    [Fact]
+    public void DetachedButtonWithStoppedTimersIsReclaimedInOneCollection()
+    {
+        var reference = CreateDetachedButtonReference();
+
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+
+        Assert.False(reference.TryGetTarget(out _));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference<RepeatButton> CreateDetachedButtonReference()
+    {
+        var parent = new Grid();
+        var button = new RepeatButton { Delay = 60_000, UseScrollBarArrowAnimation = true };
+        parent.Children.Add(button);
+        DispatcherTimer repeatTimer;
+        DispatcherTimer arrowTimer;
+        try
+        {
+            button.SetIsPressed(true);
+            repeatTimer = Read<DispatcherTimer>(button, "_timer");
+            arrowTimer = Read<DispatcherTimer>(button, "_arrowStateTimer");
+            Assert.True(repeatTimer.IsEnabled);
+            Assert.True(arrowTimer.IsEnabled);
+        }
+        finally
+        {
+            parent.Children.Remove(button);
+        }
+
+        Assert.False(repeatTimer.IsEnabled);
+        Assert.False(arrowTimer.IsEnabled);
+        button.Dispatcher.ProcessQueue();
+
+        return new WeakReference<RepeatButton>(button, trackResurrection: true);
     }
 
     private static object Generation(DispatcherTimer timer) =>

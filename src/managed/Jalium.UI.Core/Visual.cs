@@ -605,6 +605,7 @@ public abstract class Visual : DependencyObject
         Styling.CssCompositingProperties.TreeChanged();
         ((DependencyObject)this).VisualChildrenCount = InternalVisualChildrenCount;
 
+        Automation.EventSinkRegistry.Sink?.OnVisualRemoved(child, this);
         OnVisualChildrenChanged(null, child);
         child.OnVisualParentChanged(oldParent);
         DragDrop.VisualTreeChangedOverride?.Invoke(child);

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Jalium.UI.Controls.Automation.Uia;
@@ -14,14 +15,14 @@ internal static partial class UiaTrace
     internal static bool Enabled => s_enabled;
     internal static string LogPath => s_path;
 
-    internal static void Log(string message)
+    internal static void Log(ref LogMessage message)
     {
         if (!s_enabled)
             return;
 
         try
         {
-            var line = $"{DateTimeOffset.Now:O} [tid {Environment.CurrentManagedThreadId}] {message}";
+            var line = $"{DateTimeOffset.Now:O} [tid {Environment.CurrentManagedThreadId}] {message.ToStringAndClear()}";
             Debug.WriteLine(line);
             if (OperatingSystem.IsWindows())
                 OutputDebugString(line + Environment.NewLine);
@@ -35,6 +36,23 @@ internal static partial class UiaTrace
         {
             // Never let diagnostics affect a COM callback.
         }
+    }
+
+    [InterpolatedStringHandler]
+    internal ref struct LogMessage
+    {
+        private DefaultInterpolatedStringHandler _builder;
+
+        public LogMessage(int literalLength, int formattedCount, out bool shouldAppend)
+        {
+            shouldAppend = s_enabled;
+            _builder = shouldAppend ? new(literalLength, formattedCount) : default;
+        }
+
+        public void AppendLiteral(string value) => _builder.AppendLiteral(value);
+        public void AppendFormatted<T>(T value) => _builder.AppendFormatted(value);
+        public void AppendFormatted<T>(T value, string? format) => _builder.AppendFormatted(value, format);
+        internal string ToStringAndClear() => _builder.ToStringAndClear();
     }
 
     private static bool IsEnabled()

@@ -1,17 +1,12 @@
 using System.Collections.Concurrent;
-using System.Reflection;
 using System.Text;
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
-using static Microsoft.CodeAnalysis.CSharp.SyntaxFactory;
 
 namespace Jalium.UI.Markup;
 
 /// <summary>
 /// Pre-processes JALXAML content to expand <c>@{ }</c> Razor code blocks that appear in
 /// element text content before XML parsing. Code blocks may contain C# control flow mixed
-/// with inline XML markup (Razor-style), which is compiled and executed to produce valid
+/// with inline XML markup (Razor-style), which is interpreted to produce valid
 /// XAML that replaces the original <c>@{ }</c> block.
 /// </summary>
 internal static class RazorCodeBlockPreprocessor
@@ -853,7 +848,7 @@ internal static class RazorCodeBlockPreprocessor
     #region Expand code block
 
     /// <summary>
-    /// Compiles and executes a Razor code block, returning the generated XAML string.
+    /// Interprets a Razor code block, returning the generated XAML string.
     /// When the block contains XML markup, it is expanded inline. When the block is pure
     /// C# (no markup), it is returned verbatim as <c>@{code}</c> so the caller can defer
     /// execution to runtime — the C# may reference DataContext members that are unbound
@@ -1390,108 +1385,6 @@ internal static class RazorCodeBlockPreprocessor
         body = markup[bodyStart..bodyEnd];
         directiveEnd = bodyEnd + 1;
         return true;
-    }
-
-    /// <summary>
-    /// Compiles and executes the generated script using SyntaxFactory to construct a
-    /// complete C# syntax tree, then compiles with CSharpCompilation and runs in-memory.
-    /// </summary>
-    [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("Loads a Roslyn-emitted assembly via Assembly.Load and reflectively invokes its entry point.")]
-    [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("Compiles C# script to IL via Roslyn at runtime.")]
-    [System.Diagnostics.CodeAnalysis.RequiresAssemblyFiles("Roslyn metadata reference enumeration falls back to Assembly.Location, which is empty in single-file/AOT publishing.")]
-    private static string ExecuteScript(string script)
-    {
-        var usingDirectives = List(new UsingDirectiveSyntax[]
-        {
-            UsingDirective(IdentifierName("System")),
-            UsingDirective(QualifiedName(IdentifierName("System"), IdentifierName("Linq"))),
-            UsingDirective(QualifiedName(
-                QualifiedName(IdentifierName("System"), IdentifierName("Collections")),
-                IdentifierName("Generic"))),
-            UsingDirective(QualifiedName(IdentifierName("System"), IdentifierName("Text"))),
-        });
-
-        // Parse script body as statements
-        var bodyStatements = ParseStatementList(script);
-
-        var runMethod = MethodDeclaration(
-                PredefinedType(Token(SyntaxKind.StringKeyword)),
-                Identifier("Run"))
-            .AddModifiers(Token(SyntaxKind.PublicKeyword), Token(SyntaxKind.StaticKeyword))
-            .WithBody(Block(bodyStatements));
-
-        var classDecl = ClassDeclaration("__RazorRunner")
-            .AddModifiers(Token(SyntaxKind.PublicKeyword), Token(SyntaxKind.StaticKeyword))
-            .AddMembers(runMethod);
-
-        var compilationUnit = CompilationUnit()
-            .WithUsings(usingDirectives)
-            .AddMembers(classDecl)
-            .NormalizeWhitespace();
-
-        var syntaxTree = CSharpSyntaxTree.Create(compilationUnit);
-        var metadataReferences = GetMetadataReferences();
-
-        var compilation = CSharpCompilation.Create(
-            assemblyName: "__RazorBlock_" + Guid.NewGuid().ToString("N"),
-            syntaxTrees: [syntaxTree],
-            references: metadataReferences,
-            options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)
-                .WithOptimizationLevel(OptimizationLevel.Release));
-
-        using var ms = new System.IO.MemoryStream();
-        var emitResult = compilation.Emit(ms);
-
-        if (!emitResult.Success)
-        {
-            var errors = emitResult.Diagnostics
-                .Where(static d => d.Severity == DiagnosticSeverity.Error)
-                .Select(static d => d.ToString());
-            throw new XamlParseException(
-                $"Razor code block compilation failed:\n{string.Join("\n", errors)}\n\nGenerated source:\n{compilationUnit.ToFullString()}");
-        }
-
-        ms.Seek(0, System.IO.SeekOrigin.Begin);
-        var assembly = Assembly.Load(ms.ToArray());
-        var type = assembly.GetType("__RazorRunner")!;
-        var method = type.GetMethod("Run", BindingFlags.Public | BindingFlags.Static)!;
-        var result = (string?)method.Invoke(null, null);
-        return result ?? string.Empty;
-    }
-
-    private static SyntaxList<StatementSyntax> ParseStatementList(string script)
-    {
-        var wrapper = $"void __M() {{ {script} }}";
-        var tree = CSharpSyntaxTree.ParseText(wrapper);
-        var root = tree.GetRoot();
-        var method = root.DescendantNodes().OfType<MethodDeclarationSyntax>().FirstOrDefault();
-        if (method?.Body != null)
-            return method.Body.Statements;
-
-        var block = (BlockSyntax)ParseStatement($"{{ {script} }}");
-        return block.Statements;
-    }
-
-    [System.Diagnostics.CodeAnalysis.RequiresAssemblyFiles("Roslyn metadata reference enumeration falls back to Assembly.Location, which is empty in single-file/AOT publishing.")]
-    private static MetadataReference[] GetMetadataReferences()
-    {
-        var trustedAssemblies = AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES") as string;
-        if (string.IsNullOrEmpty(trustedAssemblies))
-        {
-            return AppDomain.CurrentDomain.GetAssemblies()
-                .Where(static a => !a.IsDynamic && !string.IsNullOrWhiteSpace(a.Location))
-                .Select(static a => (MetadataReference)MetadataReference.CreateFromFile(a.Location))
-                .ToArray();
-        }
-
-        var separator = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(
-            System.Runtime.InteropServices.OSPlatform.Windows) ? ';' : ':';
-
-        return trustedAssemblies
-            .Split(separator, StringSplitOptions.RemoveEmptyEntries)
-            .Where(static p => System.IO.File.Exists(p))
-            .Select(static p => (MetadataReference)MetadataReference.CreateFromFile(p))
-            .ToArray();
     }
 
     #endregion

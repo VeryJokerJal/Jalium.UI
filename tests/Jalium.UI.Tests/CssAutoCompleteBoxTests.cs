@@ -1,11 +1,26 @@
 using Jalium.UI.Controls;
+using Jalium.UI.Controls.Primitives;
+using Jalium.UI.Input;
 using Jalium.UI.Media;
 using Jalium.UI.Styling;
+using System.Diagnostics;
 
 namespace Jalium.UI.Tests;
 
-public class CssAutoCompleteBoxTests
+[Collection("Application")]
+public class CssAutoCompleteBoxTests : IDisposable
 {
+    private readonly object? _previousThemeKey = ResourceDictionary.CurrentThemeKey;
+
+    public CssAutoCompleteBoxTests()
+    {
+        // These headless tests load the framework dictionary without creating
+        // an Application, which normally selects the active theme.
+        ResourceDictionary.CurrentThemeKey = "Dark";
+    }
+
+    public void Dispose() => ResourceDictionary.CurrentThemeKey = _previousThemeKey;
+
     [Fact]
     public void DirectBackgroundLayers_UseInputContentBox()
     {
@@ -56,23 +71,53 @@ public class CssAutoCompleteBoxTests
     }
 
     [Fact]
-    public void OpenDropDown_KeepsInputBorderAboveSuggestions()
+    public void OpenDropDown_KeepsInputBorderAndAnchorsSuggestionsBelowInput()
     {
-        var box = DirectBox();
-        box.FilteredItems.Add("apple");
-        box.IsDropDownOpen = true;
+        var box = ThemedBox();
         Css.SetStyle(box, "border:8px solid red;background-color:blue");
         CssBorderRadiusTests.Layout(box, 80, 100);
-
+        var border = Assert.IsType<Border>(box.FindName("OuterBorder"));
+        Assert.Equal(new Thickness(8), border.BorderThickness);
+        Assert.Equal(Colors.Red, Assert.IsType<SolidColorBrush>(border.GetEffectiveBaseValue(Border.BorderBrushProperty)).Color);
+        SettleChrome(border);
         var pixels = CssBorderRadiusTests.Pixels(box, 80, 100);
-        Assert.Equal((byte)255, Channel(pixels, 40, 68, 2));
-        Assert.True(Channel(pixels, 40, 96, 2) < 200);
+        Assert.Equal((byte)255, Channel(pixels, 40, 96, 2));
+        box.FilteredItems.Add("apple");
+        box.IsDropDownOpen = true;
+        CssBorderRadiusTests.Layout(box, 80, 100);
+        // The open state uses the theme focus brush, but must retain CSS geometry.
+        Assert.Equal(new Thickness(8), border.BorderThickness);
+        SettleChrome(border);
+        Assert.Equal(Assert.IsType<SolidColorBrush>(box.FindResource("ControlBorderFocused")).Color,
+            Assert.IsType<SolidColorBrush>(border.BorderBrush).Color);
+        pixels = CssBorderRadiusTests.Pixels(box, 80, 100);
+        Assert.Equal((byte)255, Channel(pixels, 40, 96, 3));
+        Assert.Equal(Channel(pixels, 40, 4, 0), Channel(pixels, 40, 96, 0));
+        Assert.Equal(Channel(pixels, 40, 4, 1), Channel(pixels, 40, 96, 1));
+        Assert.Equal(Channel(pixels, 40, 4, 2), Channel(pixels, 40, 96, 2));
+        var popup = Assert.IsType<Popup>(box.FindName("PART_Popup"));
+        Assert.True(popup.IsOpen);
+        Assert.Same(box, popup.PlacementTarget);
+        Assert.Equal(PlacementMode.Bottom, popup.Placement);
+    }
+
+    // The template intentionally animates its chrome for 140 ms. Headless
+    // bitmap rendering does not drive the composition clock. Render the
+    // completed transition, rather than sampling its initial frame.
+    private static void SettleChrome(Border border)
+    {
+        var start = Stopwatch.GetTimestamp();
+        Jalium.UI.Animation.AnimationManager.ProcessFrame(start);
+        var duration = border.TransitionDuration;
+        var elapsed = duration.HasTimeSpan ? duration.TimeSpan.TotalSeconds : 0;
+        Jalium.UI.Animation.AnimationManager.ProcessFrame(start + (long)((elapsed + 0.01) * Stopwatch.Frequency));
+        Assert.False(border.HasAutomaticTransition(Border.BorderBrushProperty));
     }
 
     [Fact]
     public void OpenDropDown_PositionsBackgroundImageInInputContentBox()
     {
-        var box = DirectBox();
+        var box = ThemedBox();
         box.FilteredItems.Add("apple");
         box.IsDropDownOpen = true;
         Css.SetStyle(box,
@@ -84,8 +129,8 @@ public class CssAutoCompleteBoxTests
         CssBorderRadiusTests.Layout(box, 80, 100);
 
         var pixels = CssBorderRadiusTests.Pixels(box, 80, 100);
-        Assert.True(Channel(pixels, 50, 59, 2) > 100);
-        Assert.True(Channel(pixels, 65, 59, 1) > 100);
+        Assert.True(Channel(pixels, 50, 83, 2) > 100);
+        Assert.True(Channel(pixels, 65, 83, 1) > 100);
     }
 
     [Fact]
@@ -102,33 +147,43 @@ public class CssAutoCompleteBoxTests
     }
 
     [Fact]
-    public void CssEdges_MoveSuggestionHitRegionWithInputBox()
+    public void CssEdges_PreserveSuggestionSelectionAndPopupAnchor()
     {
-        var box = new ProbeAutoCompleteBox
-        {
-            Template = null,
-            PlaceholderText = string.Empty,
-        };
-        box.FilteredItems.Add("apple");
-        box.IsDropDownOpen = true;
+        var box = ThemedBox();
+        box.ItemsSource = new[] { "apple", "apricot" };
+        box.Text = "app";
         Css.SetStyle(box, "border:8px solid transparent;padding:4px");
         CssBorderRadiusTests.Layout(box, 80, 100);
 
-        box.ProbeCaretAt(new Point(10, 75));
+        var popup = Assert.IsType<Popup>(box.FindName("PART_Popup"));
+        var list = Assert.IsType<ListBox>(box.FindName("PART_SuggestionsList"));
+        Assert.Same(box, popup.PlacementTarget);
+        Assert.Equal(80, popup.Width);
+        Assert.Equal("apple", Assert.Single(list.Items));
+        var args = new KeyEventArgs(UIElement.KeyDownEvent, Key.Enter, ModifierKeys.None, true, false, 0);
+        box.RaiseEvent(args);
+        Assert.True(args.Handled);
         Assert.Equal("apple", box.Text);
         Assert.False(box.IsDropDownOpen);
     }
 
     [Fact]
-    public void CssEdges_AddToDirectDesiredInputHeight()
+    public void CssEdges_AddToInputHeightWithoutIncludingPopup()
     {
-        var box = DirectBox();
+        var box = ThemedBox();
+        Css.SetStyle(box, "border:0;padding:0");
+        box.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        var baseline = box.DesiredSize.Height;
         box.FilteredItems.Add("apple");
         box.IsDropDownOpen = true;
         Css.SetStyle(box, "border:8px solid transparent;padding:4px");
         box.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
 
-        Assert.Equal(84, box.DesiredSize.Height);
+        Assert.Equal(baseline + 24, box.DesiredSize.Height);
+        var openHeight = box.DesiredSize.Height;
+        box.IsDropDownOpen = false;
+        box.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        Assert.Equal(openHeight, box.DesiredSize.Height);
     }
 
     [Fact]
@@ -171,9 +226,18 @@ public class CssAutoCompleteBoxTests
         PlaceholderText = string.Empty,
     };
 
-    private sealed class ProbeAutoCompleteBox : AutoCompleteBox
+    private static AutoCompleteBox ThemedBox()
     {
-        internal int ProbeCaretAt(Point position) => GetCaretIndexFromPosition(position);
+        var box = new AutoCompleteBox
+        {
+            Foreground = Brushes.Transparent,
+            PlaceholderText = string.Empty,
+            MinWidth = 0,
+            MinHeight = 0,
+            CornerRadius = new CornerRadius(0),
+        };
+        box.Resources.MergedDictionaries.Add(MenuFlyoutTemplateTestHelper.Themes.Value);
+        return box;
     }
 
     private sealed class TextOriginContext : DrawingContextAdapter

@@ -245,18 +245,18 @@ public class RenderTargetDrawingContextStrokePhaseTests
     }
 
     [Fact]
-    public void ComputeAxisAlignedSnap_FoldsNativeScaleIntoDeviceSpace()
+    public void ComputeAxisAlignedSnap_DoesNotSnapLiveScale()
     {
-        // A ×2 native scale: DIP 2.6667 sits at device 5.3333; a 1.2 DIP stroke is
-        // 2.4 device px → even → integer center 5.0 → snap of −0.3333/2 DIP.
+        // Live scaling must preserve relative geometry rather than independently
+        // snapping each primitive to a device pixel during the scale.
         var ok = RenderTargetDrawingContext.ComputeAxisAlignedSnap(
             baseX: 2.6666666667, baseY: 0.0, strokeThickness: 1.2, hasStroke: true,
             m11: 2, m12: 0, m21: 0, m22: 2, tdx: 0, tdy: 0,
             dpiScaleX: 1.0, dpiScaleY: 1.0,
             out var snapDx, out _);
 
-        Assert.True(ok);
-        Assert.Equal((5.0 - 5.3333333334) / 2.0, snapDx, 8);
+        Assert.False(ok);
+        Assert.Equal(0.0, snapDx);
     }
 
     [Fact]

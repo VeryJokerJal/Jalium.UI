@@ -293,18 +293,20 @@ public class ShapeGeometryAndFreezeTests
         }
         var a = Width("A");
         var b = Width("B");
+        var o = Width("O");
         var parentLength = (a + 80 + b + 30).ToString(
             System.Globalization.CultureInfo.InvariantCulture);
         var svg = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='120'>" +
                   $"<text x='20' y='80' font-size='40' textLength='{parentLength}'>" +
                   "A<tspan textLength='80' lengthAdjust='spacingAndGlyphs'>OO</tspan>B" +
                   "</text></svg>";
-        var runs = CollectGlyphRuns(SvgImage.FromSvgString(svg).Drawing);
-        Assert.Equal(new[] { "A", "O", "O", "B" },
-            runs.Select(run => run.FormattedText!.Text));
-        Assert.Equal(20 + a + 15, runs[1].Origin.X, 1);
-        Assert.Equal(40, runs[2].Origin.X - runs[1].Origin.X, 1);
-        Assert.Equal(20 + a + 80 + 30, runs[3].Origin.X, 1);
+        // Contiguous scaled glyphs share a paint path. Check the actual ink
+        // against independently positioned outlines, including both scales.
+        AssertGlyphContours(SvgImage.FromSvgString(svg).Drawing,
+            new("A", 40, 20, 80),
+            new("O", 40, 20 + a + 15, 80, 40.0 / o),
+            new("O", 40, 20 + a + 55, 80, 40.0 / o),
+            new("B", 40, 20 + a + 80 + 30, 80));
 
         var scaledLength = (2 * a + 80 + 2 * b).ToString(
             System.Globalization.CultureInfo.InvariantCulture);
@@ -312,11 +314,11 @@ public class ShapeGeometryAndFreezeTests
                         $"<text x='20' y='80' font-size='40' textLength='{scaledLength}' lengthAdjust='spacingAndGlyphs'>" +
                         "A<tspan textLength='80' lengthAdjust='spacingAndGlyphs'>OO</tspan>B" +
                         "</text></svg>";
-        var scaledRuns = CollectGlyphRuns(SvgImage.FromSvgString(scaledSvg).Drawing);
-        Assert.Equal(4, scaledRuns.Count);
-        Assert.Equal(20 + 2 * a, scaledRuns[1].Origin.X, 1);
-        Assert.Equal(40, scaledRuns[2].Origin.X - scaledRuns[1].Origin.X, 1);
-        Assert.Equal(20 + 2 * a + 80, scaledRuns[3].Origin.X, 1);
+        AssertGlyphContours(SvgImage.FromSvgString(scaledSvg).Drawing,
+            new("A", 40, 20, 80, 2),
+            new("O", 40, 20 + 2 * a, 80, 40.0 / o),
+            new("O", 40, 20 + 2 * a + 40, 80, 40.0 / o),
+            new("B", 40, 20 + 2 * a + 80, 80, 2));
     }
 
     [Fact]
@@ -325,19 +327,15 @@ public class ShapeGeometryAndFreezeTests
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux() &&
             !OperatingSystem.IsAndroid()) return;
         Assert.True(NativeTextOutline.TryGetPath("O", "Segoe UI", 30, 400, 0,
-            out _, out var width, out var baseline));
+            out _, out var width, out _));
         var svg = "<svg xmlns='http://www.w3.org/2000/svg' width='240' height='120'>" +
                   "<defs><path id='line' d='M20 70 H200'/></defs>" +
                   "<text font-size='30'><textPath href='#line' startOffset='25%'>OO</textPath>" +
                   "<tspan>O</tspan></text></svg>";
-        var runs = CollectGlyphRuns(SvgImage.FromSvgString(svg).Drawing);
-        Assert.Equal(new[] { "O", "O", "O" },
-            runs.Select(run => run.FormattedText!.Text));
-        Assert.Equal(65, runs[0].Origin.X, 1);
-        Assert.Equal(65 + width, runs[1].Origin.X, 1);
-        Assert.Equal(200, runs[2].Origin.X, 1);
-        Assert.Equal(70 - baseline, runs[0].Origin.Y, 1);
-        Assert.Equal(70 - baseline, runs[2].Origin.Y, 1);
+        AssertGlyphContours(SvgImage.FromSvgString(svg).Drawing,
+            new("O", 30, 65, 70),
+            new("O", 30, 65 + width, 70),
+            new("O", 30, 200, 70));
     }
 
     [Fact]
@@ -408,6 +406,46 @@ public class ShapeGeometryAndFreezeTests
 
     private static Point[] ContourPoints(PathGeometry geometry) => geometry.Figures.SelectMany(figure =>
         new[] { figure.StartPoint }.Concat(figure.Segments.SelectMany(segment => segment.GetPoints()))).ToArray();
+
+    private readonly record struct SvgGlyph(string Text, double Size, double X, double Y,
+        double ScaleX = 1, double Angle = 0);
+
+    private static Point[] GlyphContours(string text, double size, out float advance, out float baseline)
+    {
+        Assert.True(NativeTextOutline.TryGetPath(text, "Segoe UI", (float)size, 400, 0,
+            out var data, out advance, out baseline));
+        var path = PathMarkupParser.ParseSvgPathData(data)
+            .GetFlattenedPathGeometry(0.01, ToleranceType.Absolute);
+        var points = ContourPoints(path);
+        Assert.NotEmpty(points);
+        return points;
+    }
+
+    private static void AssertGlyphContours(Drawing? drawing, params SvgGlyph[] glyphs)
+    {
+        var expected = new List<Point>();
+        foreach (var glyph in glyphs)
+        {
+            var source = GlyphContours(glyph.Text, glyph.Size, out _, out var baseline);
+            var cosine = Math.Cos(glyph.Angle * Math.PI / 180);
+            var sine = Math.Sin(glyph.Angle * Math.PI / 180);
+            foreach (var point in source)
+            {
+                var x = point.X * glyph.ScaleX;
+                var y = point.Y - baseline;
+                expected.Add(new Point(glyph.X + x * cosine - y * sine,
+                    glyph.Y + x * sine + y * cosine));
+            }
+        }
+        var actual = new List<Point>();
+        CollectTextContours(drawing, Matrix.Identity, actual);
+        Assert.Equal(expected.Count, actual.Count);
+        for (var index = 0; index < expected.Count; index++)
+        {
+            Assert.InRange(Math.Abs(actual[index].X - expected[index].X), 0, 0.0001);
+            Assert.InRange(Math.Abs(actual[index].Y - expected[index].Y), 0, 0.0001);
+        }
+    }
 
     private static void CollectTextContours(Drawing? drawing, Matrix parent, List<Point> points)
     {
@@ -510,8 +548,8 @@ public class ShapeGeometryAndFreezeTests
     {
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux() &&
             !OperatingSystem.IsAndroid()) return;
-        Assert.True(NativeTextOutline.TryGetPath("A", "Segoe UI", 30, 400, 0,
-            out _, out var width, out _));
+        var a = GlyphContours("A", 30, out var width, out _);
+        var o = GlyphContours("O", 30, out var circleAdvance, out _);
         var lineEnd = (20 + 1.2 * width).ToString(
             System.Globalization.CultureInfo.InvariantCulture);
         var svg = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200'>" +
@@ -519,9 +557,19 @@ public class ShapeGeometryAndFreezeTests
                   $"<text font-size='30'><textPath path='M20 70 H{lineEnd}'>AAAA</textPath></text>" +
                   "<text font-size='30'><textPath href='#ring' startOffset='75%'>" +
                   "OOOOOOOOOOOOOOOOOOOO</textPath></text></svg>";
-        var runs = CollectGlyphRuns(SvgImage.FromSvgString(svg).Drawing);
-        Assert.Equal(1, runs.Count(run => run.FormattedText!.Text == "A"));
-        Assert.InRange(runs.Count(run => run.FormattedText!.Text == "O"), 10, 19);
+        var drawing = SvgImage.FromSvgString(svg).Drawing;
+        var runs = CollectGlyphRuns(drawing);
+        var visibleA = Assert.Single(runs.Where(run => run.FormattedText!.Text == "A"));
+        AssertGlyphContours(visibleA, new SvgGlyph("A", 30, 20, 70));
+        var contours = new List<Point>();
+        CollectTextContours(drawing, Matrix.Identity, contours);
+        // A glyph is visible while its midpoint is within the first circuit.
+        // The circular group may be one drawing; its contour count still proves
+        // that overflow is omitted rather than wrapped for another circuit.
+        var expectedCircleGlyphs = Math.Min(20,
+            (int)Math.Floor(2 * Math.PI * 50 / circleAdvance + 0.5));
+        Assert.InRange(expectedCircleGlyphs, 10, 19);
+        Assert.Equal(a.Length + expectedCircleGlyphs * o.Length, contours.Count);
     }
 
     [Fact]
@@ -529,24 +577,11 @@ public class ShapeGeometryAndFreezeTests
     {
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux() &&
             !OperatingSystem.IsAndroid()) return;
-        Assert.True(NativeTextOutline.TryGetPath("O", "Segoe UI", 30, 400, 0,
-            out _, out _, out var baseline));
         var svg = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100'>" +
                   "<text font-size='30'><textPath path='M20 70 H180'>" +
                   "<tspan dy='10' rotate='30'>O</tspan></textPath></text></svg>";
         var image = SvgImage.FromSvgString(svg);
-        var run = Assert.Single(CollectGlyphRuns(image.Drawing));
-        Assert.Equal(80 - baseline, run.Origin.Y, 1);
-        var rotations = new List<double>();
-        Collect(image.Drawing);
-        Assert.Contains(rotations, value => Math.Abs(value - 30) < 0.01);
-
-        void Collect(Drawing? drawing)
-        {
-            if (drawing is not DrawingGroup group) return;
-            if (group.Transform is RotateTransform rotation) rotations.Add(rotation.Angle);
-            foreach (var child in group.Children) Collect(child);
-        }
+        AssertGlyphContours(image.Drawing, new SvgGlyph("O", 30, 20, 80, Angle: 30));
     }
 
     [Fact]
@@ -573,10 +608,9 @@ public class ShapeGeometryAndFreezeTests
         var svg = "<svg xmlns='http://www.w3.org/2000/svg' width='220' height='100'>" +
                   "<text font-size='30'><textPath path='M20 70 H200' " +
                   "textLength='80'>OO</textPath></text></svg>";
-        var runs = CollectGlyphRuns(SvgImage.FromSvgString(svg).Drawing);
-        Assert.Equal(2, runs.Count);
-        Assert.Equal(20, runs[0].Origin.X, 1);
-        Assert.Equal(20 + 80 - width, runs[1].Origin.X, 1);
+        AssertGlyphContours(SvgImage.FromSvgString(svg).Drawing,
+            new("O", 30, 20, 70),
+            new("O", 30, 20 + 80 - width, 70));
     }
 
     [Fact]

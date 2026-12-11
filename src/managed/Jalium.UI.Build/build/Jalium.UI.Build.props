@@ -19,6 +19,9 @@
     <!-- 默认启用优化 -->
     <EnableJalxamlOptimization Condition="'$(EnableJalxamlOptimization)' == ''">true</EnableJalxamlOptimization>
 
+    <!-- Opt-in: construct safe anonymous-dictionary styles and literal brushes on first lookup. -->
+    <JalxamlDeferResourceConstruction Condition="'$(JalxamlDeferResourceConstruction)' == ''">false</JalxamlDeferResourceConstruction>
+
     <!-- Debug 配置下生成调试信息 -->
     <JalxamlDebugInfo Condition="'$(JalxamlDebugInfo)' == '' And '$(Configuration)' == 'Debug'">true</JalxamlDebugInfo>
     <JalxamlDebugInfo Condition="'$(JalxamlDebugInfo)' == ''">false</JalxamlDebugInfo>
@@ -68,13 +71,14 @@
     can compute the canonical manifest resource name for each AdditionalFiles entry. Without
     these the SG cannot derive the same name the .NET SDK uses for embedded jalxaml
     resources, which means runtime ResourceDictionary lookups would never match the
-    SG-emitted prebuilt-dictionary registry. Visible only to the compiler — does not change
-    runtime behaviour.
+    SG-emitted prebuilt-dictionary registry. Resource construction is a compile-time option;
+    it does not require a runtime configuration switch.
   -->
   <ItemGroup>
     <CompilerVisibleProperty Include="MSBuildProjectDirectory" />
     <CompilerVisibleProperty Include="RootNamespace" />
     <CompilerVisibleProperty Include="AssemblyName" />
+    <CompilerVisibleProperty Include="JalxamlDeferResourceConstruction" />
     <!-- See Jalium.UI.Build.targets:PrepareJalxamlForSourceGenerator for what this carries. -->
     <CompilerVisibleItemMetadata Include="AdditionalFiles" MetadataName="JalxamlSourceRelativePath" />
   </ItemGroup>

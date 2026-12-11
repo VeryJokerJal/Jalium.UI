@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Runtime.Serialization;
 
@@ -201,6 +202,7 @@ public interface IProvideCustomContentState
 [Serializable]
 public class JournalEntry : DependencyObject, ISerializable
 {
+    private Uri? _source;
     public static readonly DependencyProperty NameProperty =
         DependencyProperty.RegisterAttached(
             "Name",
@@ -217,7 +219,8 @@ public class JournalEntry : DependencyObject, ISerializable
 
     internal JournalEntry(Uri? source, object? content, object? extraData, bool isObjectNavigation)
     {
-        Source = source;
+        // The service records a URI already accepted at its annotated input.
+        _source = source;
         Content = content;
         ExtraData = extraData;
         IsObjectNavigation = isObjectNavigation;
@@ -226,6 +229,7 @@ public class JournalEntry : DependencyObject, ISerializable
     /// <summary>
     /// Initializes a journal entry from serialized state.
     /// </summary>
+    [RequiresUnreferencedCode(Application.XamlUriReflectionContract)]
     protected JournalEntry(SerializationInfo info, StreamingContext context)
     {
         ArgumentNullException.ThrowIfNull(info);
@@ -235,7 +239,12 @@ public class JournalEntry : DependencyObject, ISerializable
         IsObjectNavigation = info.GetBoolean(nameof(IsObjectNavigation));
     }
 
-    public Uri? Source { get; set; }
+    public Uri? Source
+    {
+        get => _source;
+        [RequiresUnreferencedCode(Application.XamlUriReflectionContract)]
+        set => _source = value;
+    }
 
     public CustomContentState? CustomContentState { get; internal set; }
 

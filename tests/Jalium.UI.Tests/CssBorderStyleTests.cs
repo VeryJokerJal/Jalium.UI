@@ -5,6 +5,8 @@ using Jalium.UI.Styling;
 
 namespace Jalium.UI.Tests;
 
+using Css = global::Jalium.UI.Styling.Css;
+
 public class CssBorderStyleTests
 {
     [Theory]
@@ -356,6 +358,38 @@ public class CssBorderStyleTests
         Assert.InRange(Pixel(border, 40, 2).A, (byte)120, (byte)136);
         Assert.InRange(Pixel(border, 40, 7).A, (byte)120, (byte)136);
         Assert.True(Pixel(border, 40, 2).R < Pixel(border, 40, 7).R);
+    }
+
+    [Theory]
+    [InlineData("solid", "rgba(255,0,0,.5) rgba(0,255,0,.5)", "")]
+    [InlineData("solid", "rgba(255,0,0,.5) rgba(0,255,0,.25)", "border-radius:12px")]
+    [InlineData("groove", "rgba(255,0,0,.5) rgba(0,255,0,.25)", "border-radius:12px")]
+    [InlineData("solid dashed double dotted", "rgba(255,0,0,.5) rgba(0,255,0,.25)", "border-radius:12px")]
+    public void TranslucentSidesReuseTheBrushAndGeometryUntilSizeChanges(string styles, string colors, string radius)
+    {
+        var border = new InspectableBorder();
+        Css.SetStyle(border, $"border-width:10px; border-style:{styles}; border-color:{colors}; {radius}");
+        CssBorderRadiusTests.Layout(border, 80, 60);
+
+        var initial = Draw();
+        var repeated = Draw();
+        Assert.Same(initial.Brush, repeated.Brush);
+        Assert.Same(initial.Geometry, repeated.Geometry);
+        Assert.True(initial.Geometry.IsFrozen);
+
+        CssBorderRadiusTests.Layout(border, 96, 60);
+        var resized = Draw();
+        Assert.NotSame(initial.Brush, resized.Brush);
+        Assert.NotSame(initial.Geometry, resized.Geometry);
+        Assert.True(resized.Geometry.IsFrozen);
+
+        (ImageBrush Brush, Geometry Geometry) Draw()
+        {
+            var context = new RecordingContext();
+            border.DrawPost(context);
+            var draw = Assert.Single(context.Draws, item => item.Brush is ImageBrush);
+            return (Assert.IsType<ImageBrush>(draw.Brush), draw.Geometry);
+        }
     }
 
     [Theory]

@@ -24,6 +24,8 @@ internal static class CssFontFaces
 
     internal static string MaterializeSource(string source, string? text)
     {
+        if (!CssFontRenderingPlan.MayContainPlan(source)) return source;
+
         if (FontFeatureRenderingSource.TryUnwrap(source, out var features, out var family, out var caps, out var capsContext))
         {
             bool blocked = IsBlocked(source);

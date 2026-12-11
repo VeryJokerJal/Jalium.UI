@@ -1,6 +1,7 @@
 using Jalium.UI;
 using Jalium.UI.Shapes;
 using Jalium.UI.Media;
+using Jalium.UI.Media.Rendering;
 using ShapePath = Jalium.UI.Shapes.Path;
 using ShapeStretch = Jalium.UI.Media.Stretch;
 using TestPath = Jalium.UI.Shapes.Path;
@@ -338,6 +339,116 @@ public class PathShapeTests
 
         var geometry = Assert.IsType<PathGeometry>(drawingContext.LastGeometry);
         Assert.NotEmpty(geometry.Figures);
+    }
+
+    [Fact]
+    public void Path_Layout_ReusesBakedGeometryAndFrozenSnapshotUntilSizeChanges()
+    {
+        var path = CreatePath("M 0,0 L 4,4 L 8,8", 16, 16, ShapeStretch.Fill);
+        var rendered = Assert.IsType<PathGeometry>(path.RenderedGeometry);
+        Assert.NotSame(path.Data, rendered);
+        Assert.False(rendered.IsFrozen);
+        var snapshot = DrawInputSnapshotter.SnapshotGeometry(rendered);
+        Assert.NotSame(rendered, snapshot);
+        Assert.True(snapshot.IsFrozen);
+
+        ArrangePathAgain(path);
+
+        Assert.Same(rendered, path.RenderedGeometry);
+        Assert.Same(snapshot, DrawInputSnapshotter.SnapshotGeometry(path.RenderedGeometry));
+
+        path.Width = 24;
+        path.Measure(new Size(24, 16));
+        path.Arrange(new Rect(0, 0, 24, 16));
+
+        var stretched = Assert.IsType<PathGeometry>(path.RenderedGeometry);
+        Assert.NotSame(rendered, stretched);
+        Assert.Equal(new Rect(0, 0, 24, 16), stretched.Bounds);
+    }
+
+    [Fact]
+    public void Path_EqualArrange_UpdatesBakedGeometryAfterSegmentValueChanges()
+    {
+        var path = CreatePath("M 0,0 L 4,4 L 8,8", 16, 16, ShapeStretch.Fill);
+        var source = Assert.IsType<PathGeometry>(path.Data);
+        var rendered = Assert.IsType<PathGeometry>(path.RenderedGeometry);
+
+        var segment = Assert.IsType<LineSegment>(source.Figures[0].Segments[0]);
+        segment.SetValue(LineSegment.PointProperty, new Point(4, 2));
+        ArrangePathAgain(path);
+
+        var updated = Assert.IsType<PathGeometry>(path.RenderedGeometry);
+        Assert.NotSame(rendered, updated);
+        Assert.Equal(new Point(8, 4), Assert.IsType<LineSegment>(updated.Figures[0].Segments[0]).Point);
+    }
+
+    [Fact]
+    public void Path_EqualArrange_UpdatesBakedGeometryAfterPointCollectionReplacementAndEdit()
+    {
+        var segment = new PolyLineSegment { Points = [new Point(4, 4), new Point(8, 8)] };
+        var source = new PathGeometry([new PathFigure(new Point(0, 0), [segment], false)]);
+        var path = new TestPath { Data = source, Width = 16, Height = 16, Stretch = ShapeStretch.Fill };
+        path.Measure(new Size(16, 16));
+        path.Arrange(new Rect(0, 0, 16, 16));
+        var rendered = Assert.IsType<PathGeometry>(path.RenderedGeometry);
+
+        var points = new PointCollection { new Point(4, 2), new Point(8, 8) };
+        segment.SetValue(PolyLineSegment.PointsProperty, points);
+        ArrangePathAgain(path);
+
+        var updated = Assert.IsType<PathGeometry>(path.RenderedGeometry);
+        Assert.NotSame(rendered, updated);
+        Assert.Equal(new Point(8, 4), Assert.IsType<PolyLineSegment>(updated.Figures[0].Segments[0]).Points[0]);
+
+        points[0] = new Point(2, 4);
+        ArrangePathAgain(path);
+
+        var edited = Assert.IsType<PathGeometry>(path.RenderedGeometry);
+        Assert.NotSame(updated, edited);
+        Assert.Equal(new Point(4, 8), Assert.IsType<PolyLineSegment>(edited.Figures[0].Segments[0]).Points[0]);
+    }
+
+    [Fact]
+    public void Path_EqualArrange_UpdatesBakedGeometryAfterSourceTransformChanges()
+    {
+        var path = CreatePath("M 0,0 L 8,8", 16, 16, ShapeStretch.Fill);
+        var source = Assert.IsType<PathGeometry>(path.Data);
+        var transform = new TranslateTransform();
+        source.Transform = transform;
+        var rendered = Assert.IsType<PathGeometry>(path.RenderedGeometry);
+
+        transform.X = 3;
+        ArrangePathAgain(path);
+
+        var updated = Assert.IsType<PathGeometry>(path.RenderedGeometry);
+        Assert.NotSame(rendered, updated);
+        Assert.Equal(new Point(6, 0), updated.Figures[0].StartPoint);
+    }
+
+    [Fact]
+    public void Path_EditedRenderedGeometry_PreservesEarlierSnapshotAndRebakesOnArrange()
+    {
+        var path = CreatePath("M 0,0 L 8,8", 16, 16, ShapeStretch.Fill);
+        var rendered = Assert.IsType<PathGeometry>(path.RenderedGeometry);
+        var snapshot = Assert.IsType<PathGeometry>(DrawInputSnapshotter.SnapshotGeometry(rendered));
+        Assert.IsType<LineSegment>(rendered.Figures[0].Segments[0]).Point = new Point(8, 8);
+
+        var updated = Assert.IsType<PathGeometry>(DrawInputSnapshotter.SnapshotGeometry(rendered));
+        Assert.NotSame(snapshot, updated);
+        Assert.Equal(new Point(16, 16), Assert.IsType<LineSegment>(snapshot.Figures[0].Segments[0]).Point);
+        Assert.Equal(new Point(8, 8), Assert.IsType<LineSegment>(updated.Figures[0].Segments[0]).Point);
+
+        ArrangePathAgain(path);
+
+        var rebuilt = Assert.IsType<PathGeometry>(path.RenderedGeometry);
+        Assert.NotSame(rendered, rebuilt);
+        Assert.Equal(new Point(16, 16), Assert.IsType<LineSegment>(rebuilt.Figures[0].Segments[0]).Point);
+    }
+
+    private static void ArrangePathAgain(TestPath path)
+    {
+        path.InvalidateArrange();
+        path.Arrange(new Rect(0, 0, 16, 16));
     }
 
     private static TestPath CreatePath(string data, double width, double height, ShapeStretch stretch)

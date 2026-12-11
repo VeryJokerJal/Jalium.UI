@@ -1,6 +1,5 @@
 // Orchestrates all LSP features for a single EditControl instance.
 
-using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using Jalium.UI.Controls.Editor.LanguageServer.Protocol;
 
@@ -11,8 +10,6 @@ namespace Jalium.UI.Controls.Editor.LanguageServer.Client;
 /// Handles initialization, document sync, diagnostics, completion, hover, signature help,
 /// navigation, code actions, formatting, rename, semantic tokens, folding, inlay hints, etc.
 /// </summary>
-[RequiresUnreferencedCode("Drives LspClient/JsonRpcConnection which use System.Text.Json reflection.")]
-[RequiresDynamicCode("Drives LspClient/JsonRpcConnection which use System.Text.Json runtime code generation.")]
 internal sealed class EditControlLspIntegration : IAsyncDisposable
 {
     private readonly EditControl _editor;
@@ -299,7 +296,7 @@ internal sealed class EditControlLspIntegration : IAsyncDisposable
         // Return empty config for each requested item
         var results = new JsonElement[configParams.Items.Length];
         for (int i = 0; i < results.Length; i++)
-            results[i] = JsonSerializer.SerializeToElement(new { });
+            results[i] = LspJson.EmptyObject;
         return Task.FromResult(results);
     }
 

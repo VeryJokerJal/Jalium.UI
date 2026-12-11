@@ -416,6 +416,8 @@ public static class JalxamlParser
         result.NamedElements.Clear();
         result.ReferencedElements.Clear();
         result.DataTypeReferences.Clear();
+        result.ArrayTypeReferences.Clear();
+        result.StaticMemberReferences.Clear();
         result.RootPrefixMappings.Clear();
         result.ClassName = null;
         result.RootElementType = null;
@@ -487,7 +489,7 @@ public static class JalxamlParser
         }
 
         // Track every element type for AOT pinning (legacy metadata path used by the SG to
-        // emit `RegisterType(typeof(T))` calls in the ModuleInitializer). The synthetic Razor
+        // emit XAML type registration calls in the ModuleInitializer). The synthetic Razor
         // wrappers have no element-named CLR type (RazorSectionHost is referenced directly
         // by the emitted `new` instead), so they must never enter the referenced-type set.
         if (!isSynthetic)
@@ -664,6 +666,9 @@ public static class JalxamlParser
             var prefix = string.IsNullOrEmpty(reader.Prefix) ? null : reader.Prefix;
             var value = reader.Value;
 
+            CaptureStaticMemberReferences(reader, node, local, value, result);
+            CaptureArrayTypeReference(reader, node, local, value, result);
+
             if (string.Equals(local, "xmlns", StringComparison.Ordinal) ||
                 string.Equals(prefix, "xmlns", StringComparison.Ordinal))
             {
@@ -719,7 +724,7 @@ public static class JalxamlParser
 
                 // Attached-property owners are referenced only by their XAML spelling in
                 // the generated SetAttachedProperty call. Keep them in the same AOT root
-                // set as element types so RegisterType(typeof(T)) preserves public Set/Get
+                // set as element types so XamlTypeRegistry registration preserves public Set/Get
                 // methods and makes the owner resolvable without Assembly.GetType.
                 //
                 // XML default namespaces do not apply to unprefixed attributes, so
@@ -921,6 +926,296 @@ public static class JalxamlParser
 
             AddDataTypeReference(result, localName, namespaceUri);
         }
+
+        var staticMemberMatches = System.Text.RegularExpressions.Regex.Matches(
+            content,
+            @"\{x:Static\s+(?:Member\s*=\s*)?(?<owner>(?:[A-Za-z_][\w]*:)?[A-Za-z_][\w.]*)\.(?<member>[A-Za-z_][\w]*)");
+        foreach (System.Text.RegularExpressions.Match match in staticMemberMatches)
+        {
+            AddStaticMemberReference(
+                result,
+                match.Groups["owner"].Value,
+                defaultXmlns,
+                prefixToXmlns);
+        }
+
+        var staticObjectMatches = System.Text.RegularExpressions.Regex.Matches(
+            content,
+            @"<x:Static(?:Extension)?\b[^>]*\bMember\s*=\s*[""'](?<value>[^""']+)[""']",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        foreach (System.Text.RegularExpressions.Match match in staticObjectMatches)
+        {
+            var value = match.Groups["value"].Value;
+            var dot = value.LastIndexOf('.');
+            if (dot > 0)
+            {
+                AddStaticMemberReference(
+                    result,
+                    value.Substring(0, dot),
+                    defaultXmlns,
+                    prefixToXmlns);
+            }
+        }
+
+        var arrayTypeMatches = System.Text.RegularExpressions.Regex.Matches(
+            content,
+            @"<x:Array(?:Extension)?\b[^>]*\bType\s*=\s*[""'](?<value>[^""']+)[""']",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        foreach (System.Text.RegularExpressions.Match match in arrayTypeMatches)
+        {
+            AddArrayTypeTokenReference(
+                result,
+                match.Groups["value"].Value,
+                defaultXmlns,
+                prefixToXmlns);
+        }
+    }
+
+    private static void CaptureArrayTypeReference(
+        XmlReader reader,
+        JalxamlAstNode node,
+        string attributeName,
+        string value,
+        JalxamlParseResult result)
+    {
+        if (!IsXamlMarkupNamespace(node.NamespaceUri) ||
+            (!string.Equals(node.LocalName, "Array", StringComparison.OrdinalIgnoreCase) &&
+             !string.Equals(node.LocalName, "ArrayExtension", StringComparison.OrdinalIgnoreCase)) ||
+            !string.Equals(attributeName, "Type", StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        var typeRef = NormalizeTypeReference(value);
+        if (string.IsNullOrEmpty(typeRef))
+        {
+            return;
+        }
+
+        var colon = typeRef.IndexOf(':');
+        string typeName;
+        string namespaceUri;
+        if (colon > 0 && colon < typeRef.Length - 1)
+        {
+            var prefix = typeRef.Substring(0, colon);
+            typeName = typeRef.Substring(colon + 1);
+            namespaceUri = reader.LookupNamespace(prefix) ?? string.Empty;
+        }
+        else
+        {
+            typeName = typeRef;
+            namespaceUri = reader.LookupNamespace(string.Empty) ?? string.Empty;
+        }
+
+        AddArrayTypeReference(result, typeName, namespaceUri);
+    }
+
+    private static void AddArrayTypeTokenReference(
+        JalxamlParseResult result,
+        string rawValue,
+        string defaultXmlns,
+        IReadOnlyDictionary<string, string> prefixToXmlns)
+    {
+        var typeRef = NormalizeTypeReference(rawValue);
+        if (string.IsNullOrEmpty(typeRef))
+        {
+            return;
+        }
+
+        var colon = typeRef.IndexOf(':');
+        string typeName;
+        string namespaceUri;
+        if (colon > 0 && colon < typeRef.Length - 1)
+        {
+            var prefix = typeRef.Substring(0, colon);
+            typeName = typeRef.Substring(colon + 1);
+            namespaceUri = prefixToXmlns.TryGetValue(prefix, out var mapped)
+                ? mapped
+                : string.Empty;
+        }
+        else
+        {
+            typeName = typeRef;
+            namespaceUri = defaultXmlns;
+        }
+
+        AddArrayTypeReference(result, typeName, namespaceUri);
+    }
+
+    private static string NormalizeTypeReference(string rawValue)
+    {
+        var trimmed = rawValue.Trim();
+        var xType = StripXTypeMarkup(trimmed);
+        if (!string.IsNullOrEmpty(xType))
+        {
+            return xType;
+        }
+
+        return trimmed.StartsWith("{", StringComparison.Ordinal)
+            ? string.Empty
+            : trimmed;
+    }
+
+    private static void AddArrayTypeReference(
+        JalxamlParseResult result,
+        string typeName,
+        string namespaceUri)
+    {
+        if (string.IsNullOrWhiteSpace(typeName))
+        {
+            return;
+        }
+
+        for (var i = 0; i < result.ArrayTypeReferences.Count; i++)
+        {
+            var existing = result.ArrayTypeReferences[i];
+            if (string.Equals(existing.ElementName, typeName, StringComparison.Ordinal) &&
+                string.Equals(existing.NamespaceUri, namespaceUri, StringComparison.Ordinal))
+            {
+                return;
+            }
+        }
+
+        result.ArrayTypeReferences.Add(new ReferencedElement
+        {
+            ElementName = typeName,
+            NamespaceUri = namespaceUri ?? string.Empty,
+        });
+    }
+
+    private static void CaptureStaticMemberReferences(
+        XmlReader reader,
+        JalxamlAstNode node,
+        string attributeName,
+        string value,
+        JalxamlParseResult result)
+    {
+        if (IsXamlMarkupNamespace(node.NamespaceUri) &&
+            (string.Equals(node.LocalName, "Static", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(node.LocalName, "StaticExtension", StringComparison.OrdinalIgnoreCase)) &&
+            string.Equals(attributeName, "Member", StringComparison.OrdinalIgnoreCase))
+        {
+            AddStaticMemberReference(reader, value, result);
+        }
+
+        const string marker = "{x:Static";
+        var searchStart = 0;
+        while (searchStart < value.Length)
+        {
+            var markerIndex = value.IndexOf(marker, searchStart, StringComparison.OrdinalIgnoreCase);
+            if (markerIndex < 0)
+            {
+                break;
+            }
+
+            var expressionStart = markerIndex + marker.Length;
+            var expressionEnd = value.IndexOf('}', expressionStart);
+            if (expressionEnd < 0)
+            {
+                expressionEnd = value.Length;
+            }
+
+            AddStaticMemberReference(
+                reader,
+                value.Substring(expressionStart, expressionEnd - expressionStart),
+                result);
+            searchStart = expressionEnd + 1;
+        }
+    }
+
+    private static void AddStaticMemberReference(
+        XmlReader reader,
+        string expression,
+        JalxamlParseResult result)
+    {
+        var member = expression.Trim().Trim('"', '\'');
+        if (member.StartsWith("Member=", StringComparison.OrdinalIgnoreCase))
+        {
+            member = member.Substring("Member=".Length).Trim();
+        }
+
+        var comma = member.IndexOf(',');
+        if (comma >= 0)
+        {
+            member = member.Substring(0, comma).Trim();
+        }
+
+        var dot = member.LastIndexOf('.');
+        if (dot <= 0)
+        {
+            return;
+        }
+
+        var owner = member.Substring(0, dot);
+        var colon = owner.IndexOf(':');
+        string typeName;
+        string namespaceUri;
+        if (colon > 0 && colon < owner.Length - 1)
+        {
+            var prefix = owner.Substring(0, colon);
+            typeName = owner.Substring(colon + 1);
+            namespaceUri = reader.LookupNamespace(prefix) ?? string.Empty;
+        }
+        else
+        {
+            typeName = owner;
+            namespaceUri = reader.LookupNamespace(string.Empty) ?? string.Empty;
+        }
+
+        AddStaticMemberReference(result, typeName, namespaceUri);
+    }
+
+    private static void AddStaticMemberReference(
+        JalxamlParseResult result,
+        string owner,
+        string defaultXmlns,
+        IReadOnlyDictionary<string, string> prefixToXmlns)
+    {
+        var colon = owner.IndexOf(':');
+        string typeName;
+        string namespaceUri;
+        if (colon > 0 && colon < owner.Length - 1)
+        {
+            var prefix = owner.Substring(0, colon);
+            typeName = owner.Substring(colon + 1);
+            namespaceUri = prefixToXmlns.TryGetValue(prefix, out var mapped)
+                ? mapped
+                : string.Empty;
+        }
+        else
+        {
+            typeName = owner;
+            namespaceUri = defaultXmlns;
+        }
+
+        AddStaticMemberReference(result, typeName, namespaceUri);
+    }
+
+    private static void AddStaticMemberReference(
+        JalxamlParseResult result,
+        string typeName,
+        string namespaceUri)
+    {
+        if (string.IsNullOrWhiteSpace(typeName))
+        {
+            return;
+        }
+
+        for (var i = 0; i < result.StaticMemberReferences.Count; i++)
+        {
+            var existing = result.StaticMemberReferences[i];
+            if (string.Equals(existing.ElementName, typeName, StringComparison.Ordinal) &&
+                string.Equals(existing.NamespaceUri, namespaceUri, StringComparison.Ordinal))
+            {
+                return;
+            }
+        }
+
+        result.StaticMemberReferences.Add(new ReferencedElement
+        {
+            ElementName = typeName,
+            NamespaceUri = namespaceUri ?? string.Empty,
+        });
     }
 
     private static string ExtractDefaultXmlns(string content)

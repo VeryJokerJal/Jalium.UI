@@ -5986,7 +5986,8 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     /// </summary>
     /// <returns>The automation peer, or null if no peer should be created.</returns>
     protected virtual Automation.Peers.AutomationPeer? OnCreateAutomationPeer() =>
-        OperatingSystem.IsMacOS() ? new Automation.Peers.MacOSFallbackAutomationPeer(this) : null;
+        OperatingSystem.IsMacOS() ? new Automation.Peers.MacOSFallbackAutomationPeer(this) :
+        Automation.Peers.SemanticAutomationPeer.HasSemantics(this) ? new Automation.Peers.SemanticAutomationPeer(this) : null;
 
     /// <summary>
     /// Gets or creates the automation peer for this element.
@@ -7407,7 +7408,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
             if (!(bool)(e.NewValue ?? false))
                 Input.KeyboardFocusRevalidation.OnSelfFocusabilityChanged(element);
 
-            if (element.GetExistingAutomationPeer() is Automation.Peers.MacOSFallbackAutomationPeer peer)
+            if (element.GetExistingAutomationPeer() is Automation.Peers.SemanticAutomationPeer peer)
                 peer.RaiseAutomationEvent(Automation.Peers.AutomationEvents.StructureChanged);
         }
     }

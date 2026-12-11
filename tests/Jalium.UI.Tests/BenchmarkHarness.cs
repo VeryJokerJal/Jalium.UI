@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime;
+using System.Runtime.CompilerServices;
 
 namespace Jalium.UI.Tests;
 
@@ -69,15 +70,29 @@ internal static class BenchmarkHarness
     /// <param name="minRounds">最少采集的干净样本数。</param>
     /// <param name="maxRounds">最多尝试的轮数（含被剔除的污染样本）。</param>
     /// <param name="targetRelativeSpread">达到该相对离散度即可提前结束。</param>
+    /// <param name="diagnosticCaller">仅用于计时窗口外的可选进度记录。</param>
     internal static Stats Measure(
         Action timedBody,
         Action? beforeEachRound = null,
         int warmupRounds = 5,
         int minRounds = 15,
         int maxRounds = 60,
-        double targetRelativeSpread = 0.03d)
+        double targetRelativeSpread = 0.03d,
+        [CallerMemberName] string diagnosticCaller = "")
     {
         ArgumentNullException.ThrowIfNull(timedBody);
+
+        // Optional acceptance diagnostics live outside the measured interval.
+        // Long adaptive benchmarks must remain distinguishable from a stalled
+        // test without reducing their workload or changing their statistics.
+        var progressPath = Environment.GetEnvironmentVariable("JALIUM_BENCHMARK_PROGRESS");
+        var totalElapsed = Stopwatch.StartNew();
+        void Progress(string phase)
+        {
+            if (!string.IsNullOrEmpty(progressPath))
+                File.AppendAllText(progressPath, $"{DateTimeOffset.Now:O} test={diagnosticCaller} thread={Environment.CurrentManagedThreadId} {phase} wall={totalElapsed.Elapsed.TotalSeconds:F2}s heap={GC.GetTotalMemory(false) / (1024 * 1024)}MiB gen2={GC.CollectionCount(2)}{Environment.NewLine}");
+        }
+        Progress($"start warmup={warmupRounds} min={minRounds} max={maxRounds}");
 
         for (var i = 0; i < warmupRounds; i++)
         {
@@ -111,6 +126,7 @@ internal static class BenchmarkHarness
         {
             for (var round = 0; round < maxRounds; round++)
             {
+                if (round % 10 == 0) Progress($"round={round} clean={clean.Count} discarded={contaminated.Count}");
                 beforeEachRound?.Invoke();
 
                 // 把 GC 赶出测量窗口：先在窗口外把该回收的都回收掉，Gen2 预算重置为满，
@@ -158,7 +174,9 @@ internal static class BenchmarkHarness
             contaminated.Clear();
         }
 
-        return Summarize(clean, contaminated.Count);
+        var result = Summarize(clean, contaminated.Count);
+        Progress($"complete {result.Format("sample")}");
+        return result;
     }
 
     private static void Collect()

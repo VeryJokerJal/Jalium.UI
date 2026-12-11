@@ -10,6 +10,8 @@ namespace Jalium.UI.Tests;
 [Collection("Application")]
 public sealed class CssScrollbarColorTransitionTests
 {
+    public CssScrollbarColorTransitionTests() => ScrollBarTemplateTestHelper.Register();
+
     [Fact]
     public void PairInterpolationUsesLegacySrgbOrModernOklabForBothColors()
     {
@@ -95,7 +97,7 @@ public sealed class CssScrollbarColorTransitionTests
             Css.SetStyle(viewer,
                 "scrollbar-color:red blue; transition:scrollbar-color 1s linear");
             CssBorderRadiusTests.Layout(host, 200, 140);
-            var bar = Assert.IsType<ScrollBar>(viewer.GetVisualChild(1));
+            var bar = Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"));
             Assert.Equal(Colors.Red.ToArgb(), ColorOf(bar.Track.Thumb!.Background));
             Assert.Equal(Colors.Blue.ToArgb(), ColorOf(bar.Background));
 

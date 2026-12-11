@@ -5,11 +5,14 @@ using TabDock = Jalium.UI.Controls.Dock;
 
 namespace Jalium.UI.Tests;
 
-public class CssTabControlBorderLayoutTests
+public class CssTabControlBorderLayoutTests : IDisposable
 {
+    public CssTabControlBorderLayoutTests() => ScrollBarTemplateTestHelper.Register();
+    public void Dispose() => ScrollBarTemplateTestHelper.Reset();
+
     [Theory]
-    [InlineData(TabDock.Top, 14, 12, 172, 36, 14, 48, 172, 80)]
-    [InlineData(TabDock.Bottom, 14, 92, 172, 36, 14, 12, 172, 80)]
+    [InlineData(TabDock.Top, 14, 12, 172, 37, 14, 49, 172, 79)]
+    [InlineData(TabDock.Bottom, 14, 91, 172, 37, 14, 12, 172, 79)]
     [InlineData(TabDock.Left, 14, 12, 120, 116, 134, 12, 52, 116)]
     [InlineData(TabDock.Right, 66, 12, 120, 116, 14, 12, 52, 116)]
     public void CssBorderAndPadding_ReserveSpaceForStripAndSelectedContent(
@@ -20,11 +23,11 @@ public class CssTabControlBorderLayoutTests
         var tabs = CreateTabs(placement);
         CssBorderRadiusTests.Layout(tabs, 200, 140);
 
-        var strip = Assert.IsAssignableFrom<UIElement>(tabs.GetVisualChild(0));
-        var content = Assert.IsType<ContentPresenter>(tabs.GetVisualChild(1));
-        Assert.Equal(new Vector(stripX, stripY), VisualTreeHelper.GetOffset(strip));
+        var strip = Assert.IsAssignableFrom<UIElement>(tabs.FindName("PART_HeaderDock"));
+        var content = Assert.IsType<ContentPresenter>(tabs.FindName("PART_SelectedContentHost"));
+        Assert.Equal(new Vector(stripX, stripY), OffsetWithin(tabs, strip));
         Assert.Equal(new Size(stripWidth, stripHeight), strip.RenderSize);
-        Assert.Equal(new Vector(contentX, contentY), VisualTreeHelper.GetOffset(content));
+        Assert.Equal(new Vector(contentX, contentY), OffsetWithin(tabs, content));
         Assert.Equal(new Size(contentWidth, contentHeight), content.RenderSize);
     }
 
@@ -45,19 +48,20 @@ public class CssTabControlBorderLayoutTests
     {
         var tabs = CreateTabs(TabDock.Top);
         CssBorderRadiusTests.Layout(tabs, 200, 140);
-        var content = Assert.IsType<ContentPresenter>(tabs.GetVisualChild(1));
-        Assert.Equal(new Vector(14, 48), VisualTreeHelper.GetOffset(content));
+        var content = Assert.IsType<ContentPresenter>(tabs.FindName("PART_SelectedContentHost"));
+        // The theme's one-pixel strip separator occupies layout space too.
+        Assert.Equal(new Vector(14, 49), OffsetWithin(tabs, content));
 
         Css.SetStyle(tabs, "padding:2px");
         CssBorderRadiusTests.Layout(tabs, 200, 140);
-        Assert.Equal(new Vector(2, 38), VisualTreeHelper.GetOffset(content));
-        Assert.Equal(new Size(196, 100), content.RenderSize);
+        Assert.Equal(new Vector(2, 39), OffsetWithin(tabs, content));
+        Assert.Equal(new Size(196, 99), content.RenderSize);
 
         tabs.BorderThickness = new Thickness(2, 3, 4, 5);
         Css.SetStyle(tabs, "border:8px solid red; padding:4px 6px");
         CssBorderRadiusTests.Layout(tabs, 200, 140);
-        Assert.Equal(new Vector(8, 43), VisualTreeHelper.GetOffset(content));
-        Assert.Equal(new Size(182, 88), content.RenderSize);
+        Assert.Equal(new Vector(8, 44), OffsetWithin(tabs, content));
+        Assert.Equal(new Size(182, 87), content.RenderSize);
     }
 
     private static TabControl CreateTabs(TabDock placement)
@@ -65,6 +69,7 @@ public class CssTabControlBorderLayoutTests
         var tabs = new TabControl
         {
             Background = null,
+            CornerRadius = new CornerRadius(0),
             TabStripBackground = Brushes.Lime,
             TabStripPlacement = placement,
         };
@@ -77,5 +82,16 @@ public class CssTabControlBorderLayoutTests
         });
         Css.SetStyle(tabs, "border:8px solid red; padding:4px 6px");
         return tabs;
+    }
+
+    private static Vector OffsetWithin(Visual ancestor, Visual element)
+    {
+        var offset = new Vector();
+        for (var current = element; !ReferenceEquals(current, ancestor); current = current.VisualParent!)
+        {
+            Assert.NotNull(current);
+            offset += VisualTreeHelper.GetOffset(current);
+        }
+        return offset;
     }
 }

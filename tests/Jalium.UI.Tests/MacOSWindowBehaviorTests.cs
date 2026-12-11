@@ -2230,9 +2230,9 @@ public sealed class MacOSWindowBehaviorTests : MacOSGeometryTestBase
         Assert.True(editor.Support.TrySetImeSelection(2, 2));
         editor.Support.OnImeCompositionStart();
         editor.Support.OnImeCompositionUpdate("pin", 2);
-        // AppKit keeps the selected committed text until commit; other hosts
-        // delete it at composition start. Geometry queries must preserve either state.
-        string expectedText = OperatingSystem.IsMacOS() ? "123456" : "1256";
+        // Editors now defer replacing the selection until the IME commits on
+        // every host. Provisional geometry must not change committed text.
+        const string expectedText = "123456";
         Assert.Equal(expectedText, editor.Text().TrimEnd('\n'));
         Assert.True(editor.Support.TryGetImeSurroundingText(out var before));
         Assert.True(editor.Support.TryGetImeTextRangeGeometry(2, 0, true, out var insertion));
@@ -2262,7 +2262,7 @@ public sealed class MacOSWindowBehaviorTests : MacOSGeometryTestBase
         password.Select(2, 2);
         IImeSupport support = password;
         support.OnImeCompositionStart(); support.OnImeCompositionUpdate("pin", 2);
-        string expectedPassword = OperatingSystem.IsMacOS() ? "secret" : "seet";
+        const string expectedPassword = "secret";
         Assert.Equal(expectedPassword, password.Password);
         Assert.True(support.TryGetImeTextRangeGeometry(0, 3, true, out var marked));
         Assert.True(marked.Rectangle.Width > 0);

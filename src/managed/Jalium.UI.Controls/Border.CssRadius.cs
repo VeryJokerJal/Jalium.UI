@@ -7,11 +7,19 @@ public partial class Border
 {
     internal override bool RendersBackdropEffectInOnRender => true;
 
-    private CssRoundedRectangleGeometry? _cssOuterGeometry;
+    private CssRadiusGeometryCache? _cssRadiusGeometry;
     private CssRoundedRectangleGeometry? _cssOverflowClipGeometry;
-    private Geometry? _cssInnerGeometry;
-    private PathGeometry? _cssBorderGeometry;
-    private (Rect Bounds, CssUsedBorderRadii Radii, Thickness Border, ClipEdges Edges)? _cssGeometryKey;
+
+    private sealed class CssRadiusGeometryCache(
+        (Rect Bounds, CssUsedBorderRadii Radii, Thickness Border, ClipEdges Edges) key,
+        CssRoundedRectangleGeometry outer,
+        CssRoundedRectangleGeometry inner)
+    {
+        public (Rect Bounds, CssUsedBorderRadii Radii, Thickness Border, ClipEdges Edges) Key = key;
+        public CssRoundedRectangleGeometry Outer = outer;
+        public CssRoundedRectangleGeometry Inner = inner;
+        public PathGeometry? Stroke;
+    }
 
     private bool TryGetCssRadius(out CssUsedBorderRadii radii)
     {
@@ -32,28 +40,34 @@ public partial class Border
     internal override bool LayoutClipIncludesSelf => Clip is not null ||
         !CssOverflowProperties.TryGetActiveClipMargin(this, out _) && !TryGetCssRadius(out _);
 
-    private void EnsureCssRadiusGeometry(CssUsedBorderRadii radii)
+    private CssRadiusGeometryCache GetCssRadiusGeometry(CssUsedBorderRadii radii)
     {
         var bounds = new Rect(RenderSize);
         var border = GetSnappedBorderThickness();
         var edges = CssBorderRadiusProperties.EffectiveClip(this).Edges;
         var key = (bounds, radii, border, edges);
-        if (_cssGeometryKey == key) return;
-        _cssGeometryKey = key;
-        _cssOuterGeometry = new(bounds, radii);
-        _cssOuterGeometry.Freeze();
-        _cssBorderGeometry = null;
-        var inner = GetInnerRect(bounds, border);
-        _cssInnerGeometry = new CssRoundedRectangleGeometry(ExpandBoundsClip(inner, edges),
-            radii.Inset(border).Mask(edges), edges, inner);
-        _cssInnerGeometry.Freeze();
+        var cache = _cssRadiusGeometry;
+        if (cache is not null && cache.Key == key) return cache;
+
+        var outer = new CssRoundedRectangleGeometry(bounds, radii);
+        outer.Freeze();
+        var innerBounds = GetInnerRect(bounds, border);
+        var inner = new CssRoundedRectangleGeometry(ExpandBoundsClip(innerBounds, edges),
+            radii.Inset(border).Mask(edges), edges, innerBounds);
+        inner.Freeze();
+
+        if (cache is null)
+            return _cssRadiusGeometry = new CssRadiusGeometryCache(key, outer, inner);
+
+        cache.Key = key;
+        cache.Outer = outer;
+        cache.Inner = inner;
+        cache.Stroke = null;
+        return cache;
     }
 
     private CssRoundedRectangleGeometry GetCssOuterGeometry(CssUsedBorderRadii radii)
-    {
-        EnsureCssRadiusGeometry(radii);
-        return _cssOuterGeometry!;
-    }
+        => GetCssRadiusGeometry(radii).Outer;
 
     private Geometry? GetCssRadiusClip(CssUsedBorderRadii radii)
     {
@@ -62,8 +76,7 @@ public partial class Border
         if (!clip.Enabled || clip.Edges == ClipEdges.None) return null;
         if (CssOverflowProperties.TryGetActiveClipMargin(this, out var margin))
             return GetCssOverflowClip(margin, radii);
-        EnsureCssRadiusGeometry(radii);
-        return _cssInnerGeometry;
+        return GetCssRadiusGeometry(radii).Inner;
     }
 
     private Geometry GetCssOverflowClip(CssOverflowClipMargin margin, CssUsedBorderRadii radii)
@@ -90,11 +103,10 @@ public partial class Border
 
     private PathGeometry GetCssBorderGeometry(CssUsedBorderRadii radii)
     {
-        EnsureCssRadiusGeometry(radii);
-        if (_cssBorderGeometry is null)
+        var cache = GetCssRadiusGeometry(radii);
+        if (cache.Stroke is null)
         {
-            var bounds = new Rect(RenderSize);
-            var border = GetSnappedBorderThickness();
+            var (bounds, _, border, _) = cache.Key;
             var ring = new PathGeometry { FillRule = FillRule.EvenOdd };
             if (bounds.Width > 0 && bounds.Height > 0)
             {
@@ -105,9 +117,9 @@ public partial class Border
                         ring.Figures.Add(figure);
             }
             ring.Freeze();
-            _cssBorderGeometry = ring;
+            cache.Stroke = ring;
         }
-        return _cssBorderGeometry;
+        return cache.Stroke;
     }
 
     protected override HitTestResult? HitTestCore(Point point)

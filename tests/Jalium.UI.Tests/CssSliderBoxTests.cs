@@ -347,6 +347,16 @@ public class CssSliderBoxTests
             Assert.True(slider.RenderSize.Height >= 48);
             Assert.True(((FrameworkElement)slider.FindName(range ? "PART_StartThumb" : "PART_Thumb")!)
                 .RenderSize.Height >= 16);
+
+            slider.Height = 60;
+            CssBorderRadiusTests.Layout(host, 100, 80);
+            Assert.Equal(60, slider.RenderSize.Height);
+            slider.ClearValue(FrameworkElement.HeightProperty);
+            Css.SetStyle(slider, string.Empty);
+            CssBorderRadiusTests.Layout(host, 100, 80);
+            Assert.True(double.IsNaN(slider.Height));
+            Assert.Equal(32, slider.MinHeight);
+            Assert.Equal(32, slider.DesiredSize.Height);
         }
         finally
         {

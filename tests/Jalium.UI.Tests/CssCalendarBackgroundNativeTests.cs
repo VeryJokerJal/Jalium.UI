@@ -9,6 +9,8 @@ namespace Jalium.UI.Tests;
 [Collection("Application")]
 public class CssCalendarBackgroundNativeTests
 {
+    public CssCalendarBackgroundNativeTests() => ScrollBarTemplateTestHelper.Register();
+
     [RequiresWindowsBackendFact(RenderBackend.Software)]
     public void Software_BoxClipsAndPositionedGradient() => Verify(RenderBackend.Software);
 

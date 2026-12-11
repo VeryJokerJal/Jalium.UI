@@ -309,7 +309,6 @@ public sealed class StyleXamlReceiverParityTests
     private sealed class ProbeMarkupExtension : MarkupExtension
     {
         [RequiresUnreferencedCode("Matches the annotated MarkupExtension contract.")]
-        [RequiresDynamicCode("Matches the annotated MarkupExtension contract.")]
         public override object? ProvideValue(IServiceProvider serviceProvider) => this;
     }
 

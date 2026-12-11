@@ -456,7 +456,19 @@ public class CssZeroFontSizeTests
         banner.Arrange(new Rect(0, 0, 220, 100));
         var drawing = new TextDrawingContext();
         banner.Render(drawing);
-        Assert.Empty(drawing.Texts);
+        Assert.DoesNotContain(drawing.Texts, text => text.Text is "Notice" or "Body");
+        if (banner is ToastNotificationItem)
+        {
+            // The native SymbolIcon template paints its independent 2048-unit
+            // glyph inside a Viewbox. Those fixed-size icons are not the title
+            // or message and remain visible when the inherited text size is zero.
+            var title = Assert.IsType<TextBlock>(banner.FindName("PART_TitleText"));
+            var message = Assert.IsType<TextBlock>(banner.FindName("PART_MessageText"));
+            Assert.Equal("Notice", title.Text);
+            Assert.Equal("Body", message.Text);
+            Assert.Equal(0, title.FontSize);
+            Assert.Equal(0, message.FontSize);
+        }
 
         // Exceed the notification template's 56px minimum to test natural text growth.
         Css.SetStyle(banner, "font-size:32px");

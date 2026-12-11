@@ -12,27 +12,11 @@ public sealed class CompositionTargetRequestFrameTests
     public void RequestFrame_DispatchesOnlyPendingWorkAndPreservesRequestsMadeDuringAFrame()
     {
         var dispatcher = Dispatcher.GetForCurrentThread();
-        dispatcher.ProcessQueue();
+        using var frameScope = new CompositionTargetTestScope();
 
         var compositionType = typeof(CompositionTarget);
-        var keepAliveField = GetStaticField(compositionType, "_keepAliveUntilTick");
-        var subscriberCountField = GetStaticField(compositionType, "_subscriberCount");
-        var framePostedField = GetStaticField(compositionType, "_framePosted");
-        var frameRequestedField = GetStaticField(compositionType, "_frameRequested");
-        var suspendedField = GetStaticField(compositionType, "_suspended");
         var tick = compositionType.GetMethod("OnFrameTick", BindingFlags.NonPublic | BindingFlags.Static)!
             .CreateDelegate<Action<object?>>();
-
-        var dispatcherCoreType = compositionType.Assembly.GetType("Jalium.UI.Threading.DispatcherCore")
-            ?? throw new InvalidOperationException("DispatcherCore type not found.");
-        var mainDispatcherField = GetStaticField(dispatcherCoreType, "_mainDispatcher");
-
-        var previousKeepAlive = keepAliveField.GetValue(null);
-        var previousSubscriberCount = subscriberCountField.GetValue(null);
-        var previousFramePosted = framePostedField.GetValue(null);
-        var previousFrameRequested = frameRequestedField.GetValue(null);
-        var previousSuspended = suspendedField.GetValue(null);
-        var previousMainDispatcher = mainDispatcherField.GetValue(null);
         var frameStarts = 0;
         Action handler = () =>
         {
@@ -43,11 +27,7 @@ public sealed class CompositionTargetRequestFrameTests
         try
         {
             Dispatcher.SetAsMainThread();
-            keepAliveField.SetValue(null, 0L);
-            subscriberCountField.SetValue(null, 0);
-            framePostedField.SetValue(null, 0);
-            frameRequestedField.SetValue(null, 0);
-            suspendedField.SetValue(null, false);
+            Assert.Null(GetStaticField(compositionType, "Rendering").GetValue(null));
             CompositionTarget.FrameStarting += handler;
 
             CompositionTarget.RequestFrame();
@@ -84,12 +64,6 @@ public sealed class CompositionTargetRequestFrameTests
         {
             CompositionTarget.FrameStarting -= handler;
             dispatcher.ProcessQueue();
-            keepAliveField.SetValue(null, previousKeepAlive);
-            subscriberCountField.SetValue(null, previousSubscriberCount);
-            framePostedField.SetValue(null, previousFramePosted);
-            frameRequestedField.SetValue(null, previousFrameRequested);
-            suspendedField.SetValue(null, previousSuspended);
-            mainDispatcherField.SetValue(null, previousMainDispatcher);
         }
     }
 

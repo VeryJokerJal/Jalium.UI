@@ -33,8 +33,6 @@ public class TemplateBindingExtension : MarkupExtension
     /// <inheritdoc />
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode(
         "Template binding markup can resolve runtime dependency-property metadata.")]
-    [System.Diagnostics.CodeAnalysis.RequiresDynamicCode(
-        "Template binding markup can activate runtime binding infrastructure.")]
     public override object ProvideValue(IServiceProvider serviceProvider)
     {
         if (Property is null)

@@ -2,7 +2,7 @@ project(jalium.native.vulkan)
 
 # Keep Linux/Android builds hermetic: stb_image is vendored beside the other
 # native single-header dependencies. Windows still uses the repository-local
-# Vulkan SDK by default because its import library is linked explicitly below.
+# Vulkan SDK headers; the runtime loader is resolved only when Vulkan is used.
 set(JALIUM_STB_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/stb")
 if(NOT EXISTS "${JALIUM_STB_ROOT}/stb_image.h")
     message(FATAL_ERROR "Vendored stb_image.h is missing: ${JALIUM_STB_ROOT}")
@@ -24,8 +24,6 @@ if(WIN32)
     set(JALIUM_VULKAN_SDK_ROOT "${_jalium_vulkan_sdk_default}" CACHE PATH
         "Vulkan SDK containing headers for the Windows target")
     list(APPEND JALIUM_VULKAN_INCLUDE_DIRS "${JALIUM_VULKAN_SDK_ROOT}/Include")
-    set(JALIUM_VULKAN_LIBRARY "${JALIUM_VULKAN_SDK_ROOT}/Lib/vulkan-1.lib"
-        CACHE FILEPATH "Vulkan loader import library for the target Windows architecture")
 endif()
 
 set(HEADERS
@@ -41,6 +39,7 @@ set(HEADERS
     include/vulkan_render_target.h
     include/vulkan_resources.h
     include/vulkan_runtime.h
+    src/vulkan_runtime_loader.h
     include/vulkan_environment.h
     include/vulkan_shader_compiler.h
     include/vulkan_vello_engine.h
@@ -115,7 +114,6 @@ if(WIN32)
     endif()
     target_link_libraries(${PROJECT_NAME}
         PRIVATE
-            ${JALIUM_VULKAN_LIBRARY}
             # DirectWrite: Windows-Vulkan text rasterization + layout mirrors the
             # D3D12 backend's DWrite path (IDWriteFactory5, IDWriteTextLayout,
             # IDWriteGlyphRunAnalysis). Required since the GDI text path was
@@ -190,6 +188,18 @@ if(JALIUM_VULKAN_BUILD_TESTS OR
 endif()
 
 if(JALIUM_VULKAN_BUILD_TESTS)
+    if(WIN32)
+        add_executable(jalium.native.vulkan.runtime-loader.tests
+            tests/vulkan_runtime_loader_tests.cpp src/vulkan_runtime.cpp)
+        target_include_directories(jalium.native.vulkan.runtime-loader.tests PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${JALIUM_VULKAN_INCLUDE_DIRS})
+        add_test(NAME jalium.native.vulkan.runtime-loader
+            COMMAND jalium.native.vulkan.runtime-loader.tests)
+        set_tests_properties(jalium.native.vulkan.runtime-loader PROPERTIES TIMEOUT 20)
+    endif()
+
     if(WIN32 OR ANDROID)
         set(_jalium_external_video_test jalium.native.vulkan.external-video.tests)
     elseif(UNIX AND NOT APPLE)

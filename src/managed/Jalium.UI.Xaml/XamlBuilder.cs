@@ -15,13 +15,12 @@ internal static class XamlBuilderInitializer
 {
     [ModuleInitializer]
     [SuppressMessage("Usage", "CA2255:The 'ModuleInitializer' attribute should not be used in libraries", Justification = "Jalium.UI.Xaml is the canonical XAML implementation; its ModuleInitializer is the documented integration point.")]
-    [SuppressMessage("Trimming", "IL2026", Justification = "ModuleInitializer registers RUC-bearing delegates; the public API surface is annotated where appropriate.")]
     public static void Register()
     {
         XamlBuilder.BeginComponentImpl = static (component, baseUri, sourceAssembly) =>
         {
             sourceAssembly ??= component.GetType().Assembly;
-            var inner = XamlReader.CreateBuilderContext(component, baseUri, sourceAssembly);
+            var inner = XamlBuildScope.Create(component, baseUri, sourceAssembly);
             return new XamlBuildContext(inner);
         };
 
@@ -42,7 +41,7 @@ internal static class XamlBuilderInitializer
         XamlBuilder.BeginTemplateImpl = static context =>
         {
             var parent = CtxOf(context);
-            var inner = XamlReader.CreateBuilderContext(parent.CodeBehindInstance, parent.BaseUri, parent.SourceAssembly);
+            var inner = XamlBuildScope.Create(parent.CodeBehindInstance, parent.BaseUri, parent.SourceAssembly);
             inner.DesignerOptions = parent.DesignerOptions;
             inner.IsRestrictive = parent.IsRestrictive;
             inner.ParentResourceDictionary = parent.ParentResourceDictionary;
@@ -59,39 +58,16 @@ internal static class XamlBuilderInitializer
             CtxOf(ctx).PopParent();
         };
 
-        XamlBuilder.SetPropertyImpl = static (instance, propertyName, value, ctx) =>
-        {
-            // SetProperty may return a different instance for special-cased properties
-            // (notably ResourceDictionary.Source, which loads an external dictionary and
-            // hands the populated instance back). Surface the returned reference to the
-            // SG-emitted code; callers reassign their local variable.
-            return XamlReader.BuilderSetProperty(instance, propertyName, value, CtxOf(ctx));
-        };
-
-        XamlBuilder.SetAttachedPropertyImpl = static (instance, ownerTypeName, propertyName, value, ctx, elementNamespaceUri) =>
-        {
-            XamlReader.BuilderSetAttachedProperty(instance, ownerTypeName, propertyName, value, CtxOf(ctx), elementNamespaceUri);
-        };
-
-        XamlBuilder.AddChildImpl = static (parent, child, ctx, resourceKey) =>
-        {
-            XamlReader.BuilderAddChild(parent, child, CtxOf(ctx), resourceKey);
-        };
-
-        XamlBuilder.ApplyPropertyElementChildImpl = static (parent, propertyName, child, ctx, resourceKey) =>
-        {
-            XamlReader.BuilderApplyPropertyElementChild(parent, propertyName, child, CtxOf(ctx), resourceKey);
-        };
-
-        XamlBuilder.ApplyXDirectiveImpl = static (instance, directive, value, ctx) =>
-        {
-            XamlReader.BuilderApplyXDirective(instance, directive, value, CtxOf(ctx));
-        };
+        XamlBuilder.SetPropertyImpl = SetProperty;
+        XamlBuilder.SetAttachedPropertyImpl = SetAttachedProperty;
+        XamlBuilder.AddChildImpl = AddChild;
+        XamlBuilder.ApplyPropertyElementChildImpl = ApplyPropertyElementChild;
+        XamlBuilder.ApplyXDirectiveImpl = ApplyXDirective;
 
         XamlBuilder.EndComponentImpl = static (root, ctx, namedElementsOut) =>
         {
             var inner = CtxOf(ctx);
-            XamlReader.BuilderRegisterNamedScope(root, inner);
+            XamlBuildScope.RegisterNames(root, inner.NamedElements);
             if (namedElementsOut != null)
             {
                 foreach (var pair in inner.NamedElements)
@@ -101,7 +77,7 @@ internal static class XamlBuilderInitializer
             }
 
             var component = inner.CodeBehindInstance ?? root;
-            XamlReader.BuilderRegisterHotReload(component);
+            HotReloadRuntime.RegisterComponent(component);
         };
 
         XamlBuilder.GetNamedImpl = static (name, ctx) =>
@@ -109,30 +85,10 @@ internal static class XamlBuilderInitializer
             return CtxOf(ctx).NamedElements.TryGetValue(name, out var value) ? value : null;
         };
 
-        XamlBuilder.SetContentTextImpl = static (instance, text, ctx) =>
-        {
-            // SetContentProperty may return a different instance — value-type elements
-            // (Color, Thickness via inner-text shorthand, …) get parsed by their registered
-            // TypeConverter, which yields a fresh boxed value. The SG-emitted code reassigns
-            // its local from the returned reference so subsequent AddChild / SetProperty
-            // calls see the parsed value rather than the default-constructed stub.
-            return XamlReader.BuilderSetContentText(instance, text, CtxOf(ctx));
-        };
-
-        XamlBuilder.SetStaticResourceImpl = static (target, propertyName, key, ctx) =>
-        {
-            XamlReader.BuilderSetStaticResource(target, propertyName, key, CtxOf(ctx));
-        };
-
-        XamlBuilder.SetDynamicResourceImpl = static (target, propertyName, key, ctx) =>
-        {
-            XamlReader.BuilderSetDynamicResource(target, propertyName, key, CtxOf(ctx));
-        };
-
-        XamlBuilder.SetTemplateBindingImpl = static (target, propertyName, sourcePropertyName, ctx) =>
-        {
-            XamlReader.BuilderSetTemplateBinding(target, propertyName, sourcePropertyName, CtxOf(ctx));
-        };
+        XamlBuilder.SetContentTextImpl = SetContentText;
+        XamlBuilder.SetStaticResourceImpl = SetStaticResource;
+        XamlBuilder.SetDynamicResourceImpl = SetDynamicResource;
+        XamlBuilder.SetTemplateBindingImpl = SetTemplateBinding;
 
         XamlBuilder.SetRazorBindingImpl = static (target, propertyName, expression, dependencies, ctx) =>
         {
@@ -154,42 +110,68 @@ internal static class XamlBuilderInitializer
             RazorExpressionRegistry.RegisterSectionFactory(name, factory);
         };
 
-        XamlBuilder.SetCompiledBindingImpl = static (target, propertyName, positionalPath, names, values, ctx) =>
-        {
-            XamlReader.BuilderApplyCompiledBinding(target, propertyName, positionalPath, names, values, CtxOf(ctx));
-        };
-
-        XamlBuilder.SetCompiledAttachedBindingImpl = static (
-            target,
-            ownerTypeName,
-            propertyName,
-            positionalPath,
-            names,
-            values,
-            ctx,
-            elementNamespaceUri) =>
-        {
-            XamlReader.BuilderApplyCompiledAttachedBinding(
-                target,
-                ownerTypeName,
-                propertyName,
-                positionalPath,
-                names,
-                values,
-                CtxOf(ctx),
-                elementNamespaceUri);
-        };
-
-        XamlBuilder.SetCompiledDependencyPropertyBindingImpl = static (target, property, positionalPath, names, values, ctx) =>
-        {
-            XamlReader.BuilderApplyCompiledDependencyPropertyBinding(target, property, positionalPath, names, values, CtxOf(ctx));
-        };
+        XamlBuilder.SetCompiledBindingImpl = SetCompiledBinding;
+        XamlBuilder.SetCompiledAttachedBindingImpl = SetCompiledAttachedBinding;
+        XamlBuilder.SetCompiledDependencyPropertyBindingImpl = SetCompiledDependencyPropertyBinding;
     }
+
+    // Keep each delegate boundary in a named method: both the compiler analyzer
+    // and Native AOT then observe the same narrow, documented public contract.
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Implements the RequiresUnreferencedCode contract on XamlBuilder.SetProperty and its callback getter. Generated callers preserve exact fallback members; dynamic callers must register runtime metadata.")]
+    private static object SetProperty(object instance, string propertyName, object? value, XamlBuildContext ctx)
+        // ResourceDictionary.Source can replace the instance; generated callers
+        // must retain that returned reference.
+        => XamlReader.BuilderSetProperty(instance, propertyName, value, CtxOf(ctx));
+
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Implements the RequiresUnreferencedCode contract on XamlBuilder.SetAttachedProperty and its callback getter. Generated callers preserve exact fallback members; dynamic callers must register runtime metadata.")]
+    private static void SetAttachedProperty(object instance, string ownerTypeName, string propertyName, string value, XamlBuildContext ctx, string elementNamespaceUri)
+        => XamlReader.BuilderSetAttachedProperty(instance, ownerTypeName, propertyName, value, CtxOf(ctx), elementNamespaceUri);
+
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Implements the RequiresUnreferencedCode contract on XamlBuilder.AddChild and its callback getter. Generated callers preserve exact fallback members; dynamic callers must register runtime metadata.")]
+    private static void AddChild(object parent, object child, XamlBuildContext ctx, string? resourceKey)
+        => XamlReader.BuilderAddChild(parent, child, CtxOf(ctx), resourceKey);
+
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Implements the RequiresUnreferencedCode contract on XamlBuilder.ApplyPropertyElementChild and its callback getter. Generated callers preserve exact fallback members; dynamic callers must register runtime metadata.")]
+    private static void ApplyPropertyElementChild(object parent, string propertyName, object? child, XamlBuildContext ctx, string? resourceKey)
+        => XamlReader.BuilderApplyPropertyElementChild(parent, propertyName, child, CtxOf(ctx), resourceKey);
+
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Implements the RequiresUnreferencedCode contract on XamlBuilder.ApplyXDirective and its callback getter. Generated callers preserve exact fallback members; dynamic callers must register runtime metadata.")]
+    private static void ApplyXDirective(object instance, string directive, string value, XamlBuildContext ctx)
+        => XamlReader.BuilderApplyXDirective(instance, directive, value, CtxOf(ctx));
+
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Implements the RequiresUnreferencedCode contract on XamlBuilder.SetContentText and its callback getter. Generated callers preserve exact fallback members; dynamic callers must register runtime metadata.")]
+    private static object SetContentText(object instance, string text, XamlBuildContext ctx)
+        // Type converters may produce a new boxed value for shorthand content.
+        => XamlReader.BuilderSetContentText(instance, text, CtxOf(ctx));
+
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Implements the RequiresUnreferencedCode contract on XamlBuilder.SetStaticResource and its callback getter. Generated callers preserve exact fallback members; dynamic callers must register runtime metadata.")]
+    private static void SetStaticResource(object target, string propertyName, string key, XamlBuildContext ctx)
+        => XamlReader.BuilderSetStaticResource(target, propertyName, key, CtxOf(ctx));
+
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Implements the RequiresUnreferencedCode contract on XamlBuilder.SetDynamicResource and its callback getter. Generated callers preserve exact fallback members; dynamic callers must register runtime metadata.")]
+    private static void SetDynamicResource(object target, string propertyName, string key, XamlBuildContext ctx)
+        => XamlReader.BuilderSetDynamicResource(target, propertyName, key, CtxOf(ctx));
+
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Implements the RequiresUnreferencedCode contract on XamlBuilder.SetTemplateBinding and its callback getter. Generated callers preserve exact fallback members; dynamic callers must register runtime metadata.")]
+    private static void SetTemplateBinding(object target, string propertyName, string sourcePropertyName, XamlBuildContext ctx)
+        => XamlReader.BuilderSetTemplateBinding(target, propertyName, sourcePropertyName, CtxOf(ctx));
+
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Implements the RequiresUnreferencedCode contract on XamlBuilder.SetCompiledBinding and its callback getter. Generated callers preserve exact fallback members; dynamic callers must register runtime metadata.")]
+    private static void SetCompiledBinding(object target, string propertyName, string? positionalPath, string[] names, string[] values, XamlBuildContext ctx)
+        => XamlReader.BuilderApplyCompiledBinding(target, propertyName, positionalPath, names, values, CtxOf(ctx));
+
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Implements the RequiresUnreferencedCode contract on XamlBuilder.SetCompiledAttachedBinding and its callback getter. Generated callers preserve exact fallback members; dynamic callers must register runtime metadata.")]
+    private static void SetCompiledAttachedBinding(object target, string ownerTypeName, string propertyName, string? positionalPath, string[] names, string[] values, XamlBuildContext ctx, string elementNamespaceUri)
+        => XamlReader.BuilderApplyCompiledAttachedBinding(target, ownerTypeName, propertyName, positionalPath, names, values, CtxOf(ctx), elementNamespaceUri);
+
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Implements the RequiresUnreferencedCode contract on XamlBuilder.SetCompiledDependencyPropertyBinding and its callback getter. Generated callers preserve exact fallback members; dynamic callers must register runtime metadata.")]
+    private static void SetCompiledDependencyPropertyBinding(object target, DependencyProperty property, string? positionalPath, string[] names, string[] values, XamlBuildContext ctx)
+        => XamlReader.BuilderApplyCompiledDependencyPropertyBinding(target, property, positionalPath, names, values, CtxOf(ctx));
 
     /// <summary>
     /// Cast the opaque <see cref="XamlBuildContext.Inner"/> back into the internal parser
     /// context. The contract is enforced by <see cref="XamlBuilder.BeginComponent"/> only
-    /// returning contexts created via <see cref="XamlReader.CreateBuilderContext"/>.
+    /// returning contexts created via <see cref="XamlBuildScope.Create"/>.
     /// </summary>
     private static XamlParserContext CtxOf(XamlBuildContext ctx)
     {

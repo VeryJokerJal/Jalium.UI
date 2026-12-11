@@ -3017,6 +3017,66 @@ JaliumResult SoftwareTextFormat::MeasureText(
     return JALIUM_OK;
 }
 
+JaliumResult SoftwareTextFormat::GetFontInkBounds(const wchar_t* text, uint32_t length, JaliumTextRangeMetrics* bounds)
+{
+    if (!text || !bounds) return JALIUM_ERROR_INVALID_ARGUMENT;
+    *bounds = {};
+    bounds->length = length;
+    if (!length || fontSize <= 0) return JALIUM_OK;
+#ifdef _WIN32
+    // Use the same selected font and em height as the GDI measurement path.
+    // Glyph origins are relative to the baseline, with GDI's Y axis pointing up.
+    std::vector<WORD> glyphs(length);
+    std::vector<int> advances(length);
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) return JALIUM_ERROR_RESOURCE_CREATION_FAILED;
+    HFONT font = CreateFontW(-(std::max)(1, static_cast<int>(fontSize + 0.5f)), 0, 0, 0,
+        fontWeight, fontStyle == 1 || fontStyle == 2, FALSE, FALSE, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, fontFamily.c_str());
+    if (!font) { DeleteDC(dc); return JALIUM_ERROR_RESOURCE_CREATION_FAILED; }
+    auto previous = SelectObject(dc, font);
+    if (!previous || previous == HGDI_ERROR) {
+        DeleteObject(font); DeleteDC(dc); return JALIUM_ERROR_RESOURCE_CREATION_FAILED;
+    }
+    SIZE extent{};
+    auto status = JALIUM_OK;
+    if (GetGlyphIndicesW(dc, text, static_cast<int>(length), glyphs.data(), GGI_MARK_NONEXISTING_GLYPHS) == GDI_ERROR ||
+        !GetTextExtentExPointW(dc, text, static_cast<int>(length), INT_MAX, nullptr, advances.data(), &extent)) {
+        status = JALIUM_ERROR_NOT_SUPPORTED;
+    } else {
+        MAT2 identity{};
+        identity.eM11.value = identity.eM22.value = 1;
+        bool hasInk = false;
+        float left = 0, top = 0, right = 0, bottom = 0;
+        for (uint32_t i = 0; i < length; ++i) {
+            GLYPHMETRICS glyph{};
+            if (glyphs[i] == 0xffff || GetGlyphOutlineW(dc, glyphs[i], GGO_METRICS | GGO_GLYPH_INDEX,
+                &glyph, 0, nullptr, &identity) == GDI_ERROR) {
+                status = JALIUM_ERROR_NOT_SUPPORTED;
+                break;
+            }
+            if (!glyph.gmBlackBoxX || !glyph.gmBlackBoxY) continue;
+            const float x = static_cast<float>((i ? advances[i - 1] : 0) + glyph.gmptGlyphOrigin.x);
+            const float y = -static_cast<float>(glyph.gmptGlyphOrigin.y);
+            const float x2 = x + glyph.gmBlackBoxX, y2 = y + glyph.gmBlackBoxY;
+            left = hasInk ? (std::min)(left, x) : x;
+            top = hasInk ? (std::min)(top, y) : y;
+            right = hasInk ? (std::max)(right, x2) : x2;
+            bottom = hasInk ? (std::max)(bottom, y2) : y2;
+            hasInk = true;
+        }
+        if (status == JALIUM_OK && hasInk) {
+            bounds->x = left; bounds->y = top;
+            bounds->width = right - left; bounds->height = bottom - top;
+        }
+    }
+    SelectObject(dc, previous); DeleteObject(font); DeleteDC(dc);
+    return status;
+#else
+    return JALIUM_ERROR_NOT_SUPPORTED;
+#endif
+}
+
 JaliumResult SoftwareTextFormat::GetFontUnitMetrics(JaliumFontUnitMetrics* metrics)
 {
     if (!metrics) return JALIUM_ERROR_INVALID_ARGUMENT;
@@ -6790,139 +6850,35 @@ void SoftwareRenderTarget::DrawLine(float x1, float y1, float x2, float y2, Brus
     DrawBresenhamLine(x1, y1, x2, y2, r, g, b, a, strokeWidth);
 }
 
+// Polygon primitives share the path rasterizer so buffer ownership, fill
+// rules, joins, and antialiasing do not depend on the caller's representation.
 void SoftwareRenderTarget::FillPolygon(const float* points, uint32_t pointCount, Brush* brush, int32_t fillRule)
 {
-    if (!brush || pointCount < 3) return;
-
-    // Transform all points first
-    std::vector<float> tpts(pointCount * 2);
-    for (uint32_t i = 0; i < pointCount; i++) {
-        currentTransform_.Apply(points[i * 2], points[i * 2 + 1], tpts[i * 2], tpts[i * 2 + 1]);
+    if (!points || !brush || pointCount < 3) return;
+    std::vector<float> commands;
+    commands.reserve(static_cast<size_t>(pointCount - 1) * 3 + 1);
+    for (uint32_t i = 1; i < pointCount; ++i) {
+        commands.insert(commands.end(), {0.0f, points[i * 2], points[i * 2 + 1]});
     }
-
-    // Compute bounding box from transformed points
-    float minX = tpts[0], maxX = tpts[0];
-    float minY = tpts[1], maxY = tpts[1];
-    for (uint32_t i = 1; i < pointCount; i++) {
-        minX = std::min(minX, tpts[i * 2]);
-        maxX = std::max(maxX, tpts[i * 2]);
-        minY = std::min(minY, tpts[i * 2 + 1]);
-        maxY = std::max(maxY, tpts[i * 2 + 1]);
-    }
-
-    // Float bounding box. Span endpoints and scanline extent are kept in float
-    // (no (int32_t) truncation), so an animated / rotated / DPI-scaled polygon's
-    // fill boundary tracks its true sub-pixel position instead of stepping 1px.
-    // 4 vertical sub-scanlines + analytic horizontal coverage give edge AA that
-    // matches the rest of the backend and the GPU feathered fills.
-    int32_t ix0 = (int32_t)std::floor(minX);
-    int32_t ix1 = (int32_t)std::ceil(maxX);
-    int32_t iy0 = (int32_t)std::floor(minY);
-    int32_t iy1 = (int32_t)std::ceil(maxY);
-    if (!TightenToRectClip(ix0, iy0, ix1, iy1)) return;
-
-    const PreparedPaint paint = PreparePaint(brush);
-    if (!paint.IsValid()) return;
-    const bool hasRoundedClip = !roundedClipStack_.empty();
-
-    const bool useWinding = (fillRule == 1);
-    constexpr int kSub = 4;
-    constexpr float kInv = 1.0f / kSub;
-    const int32_t rowW = ix1 - ix0;
-    std::vector<float> cov(static_cast<size_t>(rowW));
-
-    // Accumulate analytic horizontal coverage for one filled span [xL,xR],
-    // weighted by the per-sub-scanline weight.
-    auto accumulateSpan = [&](float xL, float xR) {
-        if (xR <= xL) return;
-        int32_t cx0 = std::max(ix0, (int32_t)std::floor(xL));
-        int32_t cx1 = std::min(ix1, (int32_t)std::ceil(xR));
-        for (int32_t px = cx0; px < cx1; px++) {
-            float c = std::min((float)px + 1.0f, xR) - std::max((float)px, xL);
-            if (c <= 0.0f) continue;
-            if (c > 1.0f) c = 1.0f;
-            cov[static_cast<size_t>(px - ix0)] += c * kInv;
-        }
-    };
-
-    std::vector<float> intersections;
-    std::vector<std::pair<float, int>> crossings;
-
-    for (int32_t row = iy0; row < iy1; row++) {
-        std::fill(cov.begin(), cov.end(), 0.0f);
-
-        for (int k = 0; k < kSub; k++) {
-            float sy = (float)row + (k + 0.5f) * kInv;
-
-            if (useWinding) {
-                crossings.clear();
-                for (uint32_t i = 0; i < pointCount; i++) {
-                    uint32_t j = (i + 1) % pointCount;
-                    float y0 = tpts[i * 2 + 1], y1 = tpts[j * 2 + 1];
-                    float x0 = tpts[i * 2], x1 = tpts[j * 2];
-                    if ((y0 <= sy && y1 > sy) || (y1 <= sy && y0 > sy)) {
-                        float t = (sy - y0) / (y1 - y0);
-                        crossings.push_back({ x0 + t * (x1 - x0), (y1 > y0) ? 1 : -1 });
-                    }
-                }
-                std::sort(crossings.begin(), crossings.end(),
-                    [](const auto& a, const auto& b) { return a.first < b.first; });
-                int winding = 0;
-                float spanStart = 0.0f;
-                for (size_t i = 0; i < crossings.size(); i++) {
-                    int prev = winding;
-                    winding += crossings[i].second;
-                    if (prev == 0 && winding != 0) spanStart = crossings[i].first;
-                    else if (prev != 0 && winding == 0) accumulateSpan(spanStart, crossings[i].first);
-                }
-            } else {
-                intersections.clear();
-                for (uint32_t i = 0; i < pointCount; i++) {
-                    uint32_t j = (i + 1) % pointCount;
-                    float y0 = tpts[i * 2 + 1], y1 = tpts[j * 2 + 1];
-                    float x0 = tpts[i * 2], x1 = tpts[j * 2];
-                    if ((y0 <= sy && y1 > sy) || (y1 <= sy && y0 > sy)) {
-                        float t = (sy - y0) / (y1 - y0);
-                        intersections.push_back(x0 + t * (x1 - x0));
-                    }
-                }
-                std::sort(intersections.begin(), intersections.end());
-                for (size_t i = 0; i + 1 < intersections.size(); i += 2) {
-                    accumulateSpan(intersections[i], intersections[i + 1]);
-                }
-            }
-        }
-
-        for (int32_t px = ix0; px < ix1;) {
-            float c = cov[static_cast<size_t>(px - ix0)];
-            if (c <= 0.0f) { ++px; continue; }
-            if (hasRoundedClip &&
-                IsClipped((float)px + 0.5f, (float)row + 0.5f)) {
-                ++px;
-                continue;
-            }
-
-            if (!hasRoundedClip && c >= 0.99999f) {
-                int32_t runEnd = px + 1;
-                while (runEnd < ix1 &&
-                       cov[static_cast<size_t>(runEnd - ix0)] >= 0.99999f) {
-                    ++runEnd;
-                }
-                CompositeSpan(row, px, runEnd, paint);
-                px = runEnd;
-                continue;
-            }
-
-            uint8_t r, g, b, a;
-            SamplePaint(paint, (float)px + 0.5f, (float)row + 0.5f, r, g, b, a);
-            if (c < 1.0f) a = (uint8_t)((float)a * c + 0.5f);
-            if (a != 0) fb_.BlendPixelUnchecked(px, row, r, g, b, a);
-            ++px;
-        }
-    }
+    commands.push_back(5.0f);
+    FillPath(points[0], points[1], commands.data(), static_cast<uint32_t>(commands.size()), brush, fillRule);
 }
 
 void SoftwareRenderTarget::DrawPolygon(const float* points, uint32_t pointCount, Brush* brush, float strokeWidth, bool closed, int32_t lineJoin, float miterLimit)
+{
+    if (!points || !brush || pointCount < 2 || !(strokeWidth > 0.0f)) return;
+    std::vector<float> commands;
+    commands.reserve(static_cast<size_t>(pointCount - 1) * 5 + 8);
+    commands.insert(commands.end(), {2.0f, points[0], points[1], 7.0f, 0.0f, 0.0f, 1.0f});
+    for (uint32_t i = 1; i < pointCount; ++i) {
+        commands.insert(commands.end(), {6.0f, 1.0f, 0.0f, points[i * 2], points[i * 2 + 1]});
+    }
+    if (closed && pointCount > 2) commands.push_back(5.0f);
+    StrokePath(0.0f, 0.0f, commands.data(), static_cast<uint32_t>(commands.size()),
+        brush, strokeWidth, false, lineJoin, miterLimit, 1, nullptr, 0, 0.0f);
+}
+
+void SoftwareRenderTarget::DrawPolygonAliased(const float* points, uint32_t pointCount, Brush* brush, float strokeWidth, bool closed)
 {
     if (!brush || pointCount < 2) return;
     uint8_t r, g, b, a;
@@ -7530,10 +7486,10 @@ void SoftwareRenderTarget::StrokePathAliased(float startX, float startY, const f
             for (auto& seg : dashSegments) {
                 uint32_t segPts = (uint32_t)(seg.size() / 2);
                 if (segPts < 2) continue;
-                DrawPolygon(seg.data(), segPts, brush, strokeWidth, false, lineJoin, miterLimit);
+                DrawPolygonAliased(seg.data(), segPts, brush, strokeWidth, false);
             }
         } else {
-            DrawPolygon(sp.points.data(), ptCount, brush, strokeWidth, subClosed, lineJoin, miterLimit);
+            DrawPolygonAliased(sp.points.data(), ptCount, brush, strokeWidth, subClosed);
         }
     }
 }

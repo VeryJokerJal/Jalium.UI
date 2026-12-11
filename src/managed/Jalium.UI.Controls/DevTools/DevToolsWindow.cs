@@ -35,8 +35,7 @@ namespace Jalium.UI.Controls.DevTools;
 /// Developer tools window for inspecting the visual tree and element properties.
 /// Features: syntax-highlighted values, color swatches, inline editing, font preview,
 /// toolbar, element picker, search, breadcrumb, box model, grid/style/resource/binding inspectors.
-/// Top-level layout is a TabControl that pins every DevTools surface (Inspector, Logical, Layout,
-/// Events, Bindings, Resources, Perf, UIA, Tools, REPL).
+/// The workspace hosts the inspector, diagnostic captures, performance, accessibility and interactive tools.
 /// </summary>
 public partial class DevToolsWindow : Window
 {
@@ -145,8 +144,8 @@ public partial class DevToolsWindow : Window
         using var __devToolsCreationScope = Jalium.UI.Diagnostics.DiagnosticsScope.BeginIgnoredCreation();
 
         Title = $"DevTools · {targetWindow.Title}";
-        Width = 1040;
-        Height = 860;
+        Width = 1160;
+        Height = 800;
         SystemBackdrop = WindowBackdropType.Mica;
         Background = DevToolsTheme.Chrome;
 
@@ -433,49 +432,6 @@ public partial class DevToolsWindow : Window
         return false;
     }
 
-    /// <summary>
-    /// Builds the inspector row label for a visual: "TypeName [#Name | "text" | "title"] [WxH] [(childCount)]".
-    /// </summary>
-    internal static string GetVisualDisplayName(Visual visual)
-    {
-        var typeName = visual.GetType().Name;
-        var suffix = "";
-
-        // Append dimensions for FrameworkElements
-        if (visual is FrameworkElement fe && fe.ActualWidth > 0 && fe.ActualHeight > 0)
-        {
-            suffix = $" {fe.ActualWidth:F0}×{fe.ActualHeight:F0}";
-        }
-
-        // Append child count for containers
-        int childCount = visual.VisualChildrenCount;
-        if (childCount > 0)
-        {
-            suffix += $" ({childCount})";
-        }
-
-        if (visual is Window window)
-        {
-            return $"{typeName} \"{window.Title}\"{suffix}";
-        }
-        if (visual is TextBlock textBlock && !string.IsNullOrEmpty(textBlock.Text))
-        {
-            var text = textBlock.Text.Length > 20 ? textBlock.Text[..20] + "..." : textBlock.Text;
-            return $"{typeName} \"{text}\"{suffix}";
-        }
-        if (visual is ContentControl { Content: string contentString })
-        {
-            var text = contentString.Length > 20 ? contentString[..20] + "..." : contentString;
-            return $"{typeName} \"{text}\"{suffix}";
-        }
-        if (visual is FrameworkElement namedFe && !string.IsNullOrEmpty(namedFe.Name))
-        {
-            return $"{typeName} #{namedFe.Name}{suffix}";
-        }
-
-        return $"{typeName}{suffix}";
-    }
-
     // 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
     //  Expand / Collapse All
     // 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
@@ -690,6 +646,7 @@ public partial class DevToolsWindow : Window
         }
 
         _rows.Reset(rows);
+        _inspector.VisibleNodeCount = rows.Count;
 
         // Row objects are all new — restore the selection highlight for the inspected visual.
         // OnInspectorSelectionChanged short-circuits on the same Visual, so this won't churn
@@ -1009,8 +966,8 @@ public partial class DevToolsWindow : Window
             if (ReferenceEquals(row.Visual, _selectedVisual)) return;
             _selectedVisual = row.Visual;
             UpdateMutationButtons();
-            UpdatePropertiesPanel(row.Visual);
             _overlay?.HighlightElement(row.Visual as UIElement);
+            UpdatePropertiesPanel(row.Visual);
         }
     }
 
@@ -1055,48 +1012,62 @@ public partial class DevToolsWindow : Window
     private void UpdatePropertiesPanel(Visual? visual)
     {
         using var ignoredCreation = DiagnosticsScope.BeginIgnoredCreation();
-        _inspector.IsDetailsEmpty = visual == null;
-        ClearPropertyModels();
-        _propertiesPanel.Items.Clear();
-
-        if (visual == null)
-        {
-            _inspector.InvalidateMeasure();
-            return;
-        }
+        var previousModels = _propertyModels.ToArray();
+        _propertyModels.Clear();
+        var details = new List<UIElement>();
 
         try
         {
-            UpdatePropertiesPanelCore(visual);
+            if (visual != null)
+            {
+                try
+                {
+                    UpdatePropertiesPanelCore(visual, details);
+                }
+                catch (Exception ex)
+                {
+                    details.Add(new DevToolsDetailRow { Label = "Error", ValueText = $"{ex.GetType().Name}: {ex.Message}", Foreground = DevToolsTheme.Error });
+                }
+            }
+
+            // Publish once so new sections don't repeatedly reattach the preceding controls.
+            _propertiesPanel.ItemsSource = details;
         }
-        catch (Exception ex)
+        finally
         {
-            _propertiesPanel.Items.Add(new DevToolsDetailRow { Label = "Error", ValueText = $"{ex.GetType().Name}: {ex.Message}", Foreground = DevToolsTheme.Error });
+            foreach (var model in previousModels)
+                model.Dispose();
         }
 
-        // Force the ScrollViewer to re-measure after content changed
+        // The source-view commands check that their buttons belong to the current details.
+        foreach (var detail in details)
+            if (detail is DevToolsActionButton { Command: RelayCommand command })
+                command.RaiseCanExecuteChanged();
+
+        _inspector.IsDetailsEmpty = visual == null;
+        _inspector.ScrollDetailsToTop();
         _inspector.InvalidateMeasure();
         InvalidateWindow();
     }
 
     [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026:RequiresUnreferencedCode",
         Justification = "AddBindingInspector 'enumerates static DependencyProperty fields on FrameworkElement subtypes via reflection.' DevTools is an opt-in developer inspector control (UseDevTools()); consumers that inspect their own FrameworkElement subtypes under trimming/AOT must keep those types' static DependencyProperty fields preserved. That preservation is the documented consumer responsibility, not a defect of this site.")]
-    private void UpdatePropertiesPanelCore(Visual visual)
+    private void UpdatePropertiesPanelCore(Visual visual, List<UIElement> details)
     {
-        AddElementSummary(visual);
-        AddBreadcrumb(visual);
-        if (visual is FrameworkElement box) AddBoxModel(box);
-        AddCategorizedDependencyPropertyInspector(visual);
-        AddElementDiagnostics(visual);
+        AddElementSummary(visual, details);
+        AddBreadcrumb(visual, details);
+        if (visual is FrameworkElement box) AddBoxModel(box, details);
+        AddCategorizedDependencyPropertyInspector(visual, details);
+        AddElementDiagnostics(visual, details);
         if (visual is not FrameworkElement element) return;
-        if (element is Grid grid) AddGridDefinitions(grid);
-        try { if (element.Style is { } style) AddStyleInspector(style); } catch { }
-        try { if (element.ResourcesOrNull is { Count: > 0 } resources) AddResourceInspector(resources); } catch { }
-        try { AddBindingInspector(element); } catch { }
-        try { AppendTemplateXamlViewer(element); } catch { }
+        if (element is Grid grid) AddGridDefinitions(grid, details);
+        try { if (element.Style is { } style) AddStyleInspector(style, details); } catch { }
+        try { if (element.ResourcesOrNull is { Count: > 0 } resources) AddResourceInspector(resources, details); } catch { }
+        try { AddBindingInspector(element, details); } catch { }
+        try { AppendTemplateXamlViewer(element, details); } catch { }
     }
 
-    private void AddElementDiagnostics(Visual visual)
+    private static void AddElementDiagnostics(Visual visual, List<UIElement> details)
     {
         var items = new List<DevToolsDetailItem>();
         if (visual is UIElement ui)
@@ -1124,12 +1095,12 @@ public partial class DevToolsWindow : Window
             if (toggle.OnContent == null) items.Add(DevToolsDetailItem.FromValue("On label", "On"));
             if (toggle.OffContent == null) items.Add(DevToolsDetailItem.FromValue("Off label", "Off"));
         }
-        if (items.Count > 0) AddDetailSection("Diagnostics", items);
+        if (items.Count > 0) AddDetailSection(details, "Diagnostics", items);
     }
 
     [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026:RequiresUnreferencedCode",
         Justification = "GetCategorizedDependencyProperties 'enumerates static DependencyProperty fields on the target runtime type via reflection.' DevTools is an opt-in developer inspector control (UseDevTools()); consumers that inspect their own runtime types under trimming/AOT must keep those types' static DependencyProperty fields preserved. That preservation is the documented consumer responsibility, not a defect of this site.")]
-    private void AddCategorizedDependencyPropertyInspector(DependencyObject dependencyObject)
+    private void AddCategorizedDependencyPropertyInspector(DependencyObject dependencyObject, List<UIElement> details)
     {
         var entries = GetCategorizedDependencyProperties(dependencyObject.GetType()).ToDictionary(entry => entry.Property);
         if (dependencyObject is Visual { VisualParent: Grid })
@@ -1148,7 +1119,7 @@ public partial class DevToolsWindow : Window
             return;
         }
 
-        AddSection($"Properties by Category ({entries.Count})");
+        details.Add(new DevToolsHeading { Text = $"Properties by Category ({entries.Count})" });
 
         foreach (var group in entries.Values
                      .GroupBy(static entry => entry.Category)
@@ -1157,7 +1128,15 @@ public partial class DevToolsWindow : Window
             var models = group.OrderBy(static entry => entry.DisplayName ?? entry.Property.Name, StringComparer.Ordinal)
                 .Select(entry => new DevToolsDependencyPropertyModel(dependencyObject, entry.Property, entry.Category.ToString(), entry.DisplayName)).ToArray();
             _propertyModels.AddRange(models);
-            _propertiesPanel.Items.Add(new DevToolsPropertyGroup { Category = group.Key, ItemsSource = models, NameColumnWidth = NameWidth, FontDialogCommand = Platform.PlatformFactory.IsWindows ? _fontDialogCommand : null });
+            details.Add(new DevToolsPropertyGroup
+            {
+                Category = group.Key,
+                // Keep the element identity visible and realize other editors when the user expands their section.
+                IsExpanded = group.Key == DevToolsPropertyCategory.Framework,
+                ItemsSource = models,
+                NameColumnWidth = NameWidth,
+                FontDialogCommand = Platform.PlatformFactory.IsWindows ? _fontDialogCommand : null,
+            });
         }
     }
 
@@ -1303,7 +1282,7 @@ public partial class DevToolsWindow : Window
 
 
 
-    private void AddElementSummary(Visual visual)
+    private static void AddElementSummary(Visual visual, List<UIElement> details)
     {
         int depth = 0;
         for (var ancestor = visual.VisualParent; ancestor != null; ancestor = ancestor.VisualParent) depth++;
@@ -1320,7 +1299,7 @@ public partial class DevToolsWindow : Window
         };
         if (visual is FrameworkElement element)
             summary.SetBinding(DevToolsElementSummary.ElementNameProperty, new Binding(nameof(FrameworkElement.Name)) { Source = element, Mode = BindingMode.OneWay });
-        _propertiesPanel.Items.Add(summary);
+        details.Add(summary);
     }
 
     private static int CountDescendants(Visual visual)
@@ -1343,7 +1322,7 @@ public partial class DevToolsWindow : Window
     //  Breadcrumb Path
     // 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
-    private void AddBreadcrumb(Visual visual)
+    private void AddBreadcrumb(Visual visual, List<UIElement> details)
     {
         var ancestors = new List<Visual>();
         for (Visual? current = visual; current != null; current = current.VisualParent) ancestors.Add(current);
@@ -1354,20 +1333,20 @@ public partial class DevToolsWindow : Window
             Margin = new Thickness(8, 0, 4, 6),
         };
         view.NavigationRequested += (_, args) => RevealInInspector(args.Target);
-        _propertiesPanel.Items.Add(view);
+        details.Add(view);
     }
 
     // 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
     //  Box Model Diagram (Margin > Border > Padding > Content)
     // 鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲鈺愨晲
 
-    private void AddBoxModel(FrameworkElement element)
+    private static void AddBoxModel(FrameworkElement element, List<UIElement> details)
     {
         Thickness border = element is Control control ? control.BorderThickness : element is Border frame ? frame.BorderThickness : default;
         Thickness padding = element is Control control2 ? control2.Padding : element is Border frame2 ? frame2.Padding : default;
         if (element.Margin == default && border == default && padding == default) return;
 
-        AddSection("Box Model");
+        details.Add(new DevToolsHeading { Text = "Box Model" });
         var view = new DevToolsBoxModel
         {
             Margin = new Thickness(8, 2, 4, 8),
@@ -1381,44 +1360,42 @@ public partial class DevToolsWindow : Window
             Bind(DevToolsBoxModel.ElementBorderThicknessProperty, nameof(Control.BorderThickness));
             Bind(DevToolsBoxModel.ElementPaddingProperty, nameof(Control.Padding));
         }
-        _propertiesPanel.Items.Add(view);
+        details.Add(view);
     }
 
-    private DevToolsDetailSection AddDetailSection(string title, IEnumerable<DevToolsDetailItem> items, bool showCount = false)
+    private static void AddDetailSection(List<UIElement> details, string title, IEnumerable<DevToolsDetailItem> items, bool showCount = false)
     {
-        var section = new DevToolsDetailSection { Title = title, ItemsSource = items.ToArray(), ShowCount = showCount };
-        _propertiesPanel.Items.Add(section);
-        return section;
+        details.Add(new DevToolsDetailSection { Title = title, ItemsSource = items.ToArray(), ShowCount = showCount });
     }
 
-    private void AddGridDefinitions(Grid grid)
+    private static void AddGridDefinitions(Grid grid, List<UIElement> details)
     {
         if (grid.RowDefinitions.Count > 0)
-            AddDetailSection("Row Definitions", grid.RowDefinitions.Select((definition, index) => new DevToolsDetailItem
+            AddDetailSection(details, "Row Definitions", grid.RowDefinitions.Select((definition, index) => new DevToolsDetailItem
             {
                 Name = $"Row[{index}]", ValueText = definition.Height.ToString(), ValueKind = DevToolsResourceValueKind.Enum,
                 DetailText = $"Actual: {definition.ActualHeight:F1}"
             }));
         if (grid.ColumnDefinitions.Count > 0)
-            AddDetailSection("Column Definitions", grid.ColumnDefinitions.Select((definition, index) => new DevToolsDetailItem
+            AddDetailSection(details, "Column Definitions", grid.ColumnDefinitions.Select((definition, index) => new DevToolsDetailItem
             {
                 Name = $"Col[{index}]", ValueText = definition.Width.ToString(), ValueKind = DevToolsResourceValueKind.Enum,
                 DetailText = $"Actual: {definition.ActualWidth:F1}"
             }));
     }
 
-    private void AddStyleInspector(Style style)
+    private void AddStyleInspector(Style style, List<UIElement> details)
     {
         var items = new List<DevToolsDetailItem>();
         if (style.TargetType != null) items.Add(new() { Name = "TargetType", ValueText = style.TargetType.Name, ValueKind = DevToolsResourceValueKind.Style });
         if (style.BasedOn != null) items.Add(new() { Name = "BasedOn", ValueText = style.BasedOn.TargetType?.Name ?? "(unknown)", ValueKind = DevToolsResourceValueKind.Style });
         foreach (var setter in style.Setters.OfType<Setter>())
             items.Add(DevToolsDetailItem.FromValue(setter.Property?.Name ?? "?", setter.Value));
-        AddDetailSection("Style", items);
-        AppendStyleXamlViewer(style);
+        AddDetailSection(details, "Style", items);
+        AddRevealXamlButton("View style XAML", () => BuildStyleXaml(style), details);
     }
 
-    private void AddResourceInspector(System.Collections.IDictionary resources)
+    private static void AddResourceInspector(System.Collections.IDictionary resources, List<UIElement> details)
     {
         var items = new List<DevToolsDetailItem>();
         foreach (var key in resources.Keys)
@@ -1426,11 +1403,11 @@ public partial class DevToolsWindow : Window
             try { items.Add(DevToolsDetailItem.FromValue(key?.ToString() ?? "?", resources[key!])); }
             catch (Exception error) { items.Add(new() { Name = key?.GetType().Name ?? "?", ValueText = error.Message }); }
         }
-        AddDetailSection("Resources", items, showCount: true);
+        AddDetailSection(details, "Resources", items, showCount: true);
     }
 
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("DevTools binding inspector enumerates static DependencyProperty fields on FrameworkElement subtypes via reflection.")]
-    private void AddBindingInspector(FrameworkElement element)
+    private static void AddBindingInspector(FrameworkElement element, List<UIElement> details)
     {
         var items = new List<DevToolsDetailItem>();
         foreach (var property in EnumerateDependencyProperties(element.GetType()).Distinct())
@@ -1457,11 +1434,9 @@ public partial class DevToolsWindow : Window
             }
             catch { /* One unavailable diagnostic binding must not hide other properties. */ }
         }
-        if (items.Count > 0) AddDetailSection("Bindings", items, showCount: true);
+        if (items.Count > 0) AddDetailSection(details, "Bindings", items, showCount: true);
         static string BindingPath(BindingBase binding) => binding is Binding ordinary ? ordinary.Path?.Path ?? "(no path)" : binding.GetType().Name;
     }
-
-    private void AddSection(string name) => _propertiesPanel.Items.Add(new DevToolsHeading { Text = name });
 
     private bool CanExecuteFontDialog(object? value) => !_isClosing && Platform.PlatformFactory.IsWindows &&
         value is DevToolsDependencyPropertyModel model && _propertyModels.Contains(model) && model.TryGetTarget(out var target) &&
@@ -1683,6 +1658,12 @@ public partial class DevToolsWindow : Window
 
         var menu = new ContextMenu
         {
+            Background = DevToolsTheme.SurfaceAlt,
+            Foreground = DevToolsTheme.TextPrimary,
+            BorderBrush = DevToolsTheme.BorderStrong,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(5),
             PlacementTarget = placementTarget,
             Placement = Jalium.UI.Controls.Primitives.PlacementMode.MousePoint,
             StaysOpen = false,
@@ -1694,23 +1675,23 @@ public partial class DevToolsWindow : Window
         // Clipboard APIs, and screenshot PrintWindow calls have all been
         // observed to no-op when fired during the Click bubble that is also
         // tearing down the ContextMenu popup.
-        menu.Items.Add(MakeMenuItem("Reveal in Inspector", "→",
+        menu.Items.Add(MakeMenuItem("Reveal in Inspector", DevToolsIconKind.Reveal,
             () => RevealInInspector(target)));
 
         menu.Items.Add(new Separator());
 
-        menu.Items.Add(MakeMenuItem("Export element as XAML…", "⇣",
+        menu.Items.Add(MakeMenuItem("Export element as XAML…", DevToolsIconKind.File,
             () => Defer(() => ExportVisualAsXaml(target, recurse: false))));
-        menu.Items.Add(MakeMenuItem("Export subtree as XAML…", "⇓",
+        menu.Items.Add(MakeMenuItem("Export subtree as XAML…", DevToolsIconKind.Download,
             () => Defer(() => ExportVisualAsXaml(target, recurse: true))));
-        menu.Items.Add(MakeMenuItem("Copy XAML to clipboard", "⧉",
+        menu.Items.Add(MakeMenuItem("Copy XAML to clipboard", DevToolsIconKind.Copy,
             () => Defer(() => CopyVisualXamlToClipboard(target))));
 
         menu.Items.Add(new Separator());
 
-        menu.Items.Add(MakeMenuItem("Save element screenshot…", "▢",
+        menu.Items.Add(MakeMenuItem("Save element screenshot…", DevToolsIconKind.Image,
             () => Defer(() => SaveElementScreenshot(target))));
-        menu.Items.Add(MakeMenuItem("Save whole window screenshot…", "◱",
+        menu.Items.Add(MakeMenuItem("Save whole window screenshot…", DevToolsIconKind.Maximize,
             () => Defer(() => SaveWholeWindowScreenshot())));
 
         menu.Items.Add(new Separator());
@@ -1719,7 +1700,7 @@ public partial class DevToolsWindow : Window
         // disabled (with an explanatory tooltip) when the parent container has no
         // safe removal API. Undo only appears when there is something to restore.
         bool canDelete = CanDeleteElement(target, out var deleteReason);
-        var deleteItem = MakeMenuItem("Delete element", "✕",
+        var deleteItem = MakeMenuItem("Delete element", DevToolsIconKind.Delete,
             () => Defer(() => DeleteElement(target)));
         if (!canDelete)
         {
@@ -1730,7 +1711,7 @@ public partial class DevToolsWindow : Window
 
         if (_deleteRecord != null)
         {
-            menu.Items.Add(MakeMenuItem($"Undo delete ({_deleteRecord.Label})", "↩",
+            menu.Items.Add(MakeMenuItem($"Undo delete ({_deleteRecord.Label})", DevToolsIconKind.Undo,
                 () => Defer(() => UndoDelete())));
         }
 
@@ -1759,21 +1740,13 @@ public partial class DevToolsWindow : Window
         });
     }
 
-    private static MenuItem MakeMenuItem(string header, string glyph, Action onClick)
+    private static MenuItem MakeMenuItem(string header, DevToolsIconKind icon, Action onClick)
     {
-        var icon = new TextBlock
-        {
-            Text = glyph,
-            FontSize = DevToolsTheme.FontSm,
-            FontFamily = DevToolsTheme.UiFont,
-            Foreground = DevToolsTheme.Accent,
-            Width = 16,
-            TextAlignment = TextAlignment.Center,
-        };
         var mi = new MenuItem
         {
             Header = header,
-            Icon = icon,
+            Style = DevToolsThemeResources.GetStyle("DevTools.MenuItem"),
+            Icon = new DevToolsIcon { Kind = icon },
         };
         mi.Click += (_, _) => onClick();
         return mi;
@@ -2433,7 +2406,7 @@ public partial class DevToolsWindow : Window
 
         // The right-click handler selected `target` before opening the menu, so it
         // is the current selection. Drop every reference to the now-detached element
-        // before rebuilding so no stale amber highlight or property row survives the
+        // before rebuilding so no stale selection highlight or property row survives the
         // refresh.
         if (ReferenceEquals(_selectedVisual, target))
         {
@@ -3191,35 +3164,28 @@ public partial class DevToolsWindow : Window
 
     #region StyleTemplateXaml
 
-    private void AppendStyleXamlViewer(Style style)
-    {
-        AddRevealXamlButton("View style XAML", () => BuildStyleXaml(style));
-    }
-
-    private void AppendTemplateXamlViewer(FrameworkElement fe)
+    private void AppendTemplateXamlViewer(FrameworkElement fe, List<UIElement> details)
     {
         if (fe is Control ctrl && ctrl.Template != null)
-            AddRevealXamlButton("View ControlTemplate XAML", () => BuildTemplateXaml(ctrl));
+            AddRevealXamlButton("View ControlTemplate XAML", () => BuildTemplateXaml(ctrl), details);
     }
 
-    private void AddRevealXamlButton(string label, Func<string> xamlProvider)
+    private void AddRevealXamlButton(string label, Func<string> xamlProvider, List<UIElement> details)
     {
         var button = new DevToolsActionButton { Label = label, Margin = new Thickness(8,4,8,4), HorizontalAlignment = HorizontalAlignment.Left };
-        // ButtonBase evaluates CanExecute when the command is assigned. Attach
-        // first so the initial ownership check enables this current action.
-        _propertiesPanel.Items.Add(button);
         button.Command = new RelayCommand(() =>
         {
             try { ShowXamlPopup(label, xamlProvider()); }
             catch (Exception error) { ShowXamlPopup(label, $"(failed to render XAML: {error.Message})"); }
         }, () => !_isClosing && _propertiesPanel.Items.Contains(button));
+        details.Add(button);
     }
 
     private void ShowXamlPopup(string title, string xaml)
     {
         new Window
         {
-            Title = "DevTools — " + title, Width = 640, Height = 520,
+            Title = "DevTools — " + title, Width = 720, Height = 540,
             SystemBackdrop = WindowBackdropType.Mica, Background = DevToolsTheme.Chrome,
             Content = new DevToolsXamlView { Text = xaml }
         }.Show();
@@ -3338,6 +3304,7 @@ public partial class DevToolsWindow : Window
             ToolsContent = BuildToolsTab(),
             ReplContent = BuildReplTab(),
         };
+        _workspace.SetBinding(DevToolsWorkspace.TargetTitleProperty, new Binding(nameof(Window.Title)) { Source = _targetWindow });
         _workspace.SelectedPageChanged += OnWorkspacePageChanged;
         return _workspace;
     }

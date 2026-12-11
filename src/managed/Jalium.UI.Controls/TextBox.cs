@@ -563,8 +563,9 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
         double width;
         if (usedNative && formattedText.IsMeasured)
         {
-            // Use accurate native measurement
-            width = formattedText.Width;
+            // Caret prefixes include the advance of trailing spaces. Trimming
+            // them collapses the two sides of a space onto the same hit position.
+            width = formattedText.WidthIncludingTrailingWhitespace;
         }
         else
         {
@@ -854,16 +855,10 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
         bool wraps = TextWrapping != TextWrapping.NoWrap;
         if (wraps) _horizontalOffset = 0;
 
-        var border = BorderThickness;
-        var padding = Padding;
+        var viewport = GetTextViewportRect();
         var lineHeight = Math.Round(GetLineHeight());
-
-        double contentWidth = HasContentHost
-            ? _textContentSize.Width
-            : Math.Max(0, RenderSize.Width - border.Left - border.Right - padding.Left - padding.Right);
-        double contentHeight = HasContentHost
-            ? _textContentSize.Height
-            : Math.Max(0, RenderSize.Height - border.Top - border.Bottom - padding.Top - padding.Bottom);
+        double contentWidth = viewport.Width;
+        double contentHeight = viewport.Height;
 
         if (contentWidth <= 0 || contentHeight <= 0)
         {
@@ -887,9 +882,11 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
         double logicalTop = GetVisualRowsBeforeLogicalLine(lineIndex) * lineHeight;
         double caretTop = logicalTop + InputEmphasis.Above;
         double caretHeight = lineHeight;
-        double caretX = GetCharacterXInLine(lineText, clampedColumn);
+        var aligned = GetMacOSAlignedLayout(lineText, contentWidth);
+        double alignmentOffset = aligned is null ? GetFallbackLineAlignmentOffset(lineText, contentWidth, _lineVisualCounts[lineIndex]) : 0;
+        double caretX = alignmentOffset + GetCharacterXInLine(lineText, clampedColumn);
 
-        if (GetMacOSAlignedLayout(lineText, contentWidth) is { } aligned && aligned.Caret(caretEdge.position, caretEdge.trailing, out var alignedHit))
+        if (aligned is not null && aligned.Caret(caretEdge.position, caretEdge.trailing, out var alignedHit))
         {
             caretX = alignedHit.CaretX; caretTop = logicalTop + InputBodyY(alignedHit.CaretY, alignedHit.CaretHeight);
             if (alignedHit.CaretHeight > 0) caretHeight = alignedHit.CaretHeight;
@@ -905,7 +902,7 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
                     lineText, fontFamily, fontSize, fontWeight, fontStyle,
                     wraps ? (float)contentWidth : float.PositiveInfinity, caretEdge.position, caretEdge.trailing, out var hit))
             {
-                caretX = hit.CaretX;
+                caretX = alignmentOffset + hit.CaretX;
                 caretTop = logicalTop + InputBodyY(hit.CaretY, hit.CaretHeight);
                 if (hit.CaretHeight > 0) caretHeight = hit.CaretHeight;
             }
@@ -925,11 +922,13 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
 
         if (!wraps)
         {
+            // Reserve room to scroll past the last glyph only when the line overflows.
+            double overflow = Math.Max(caretX, aligned?.ExtentWidth ?? MeasureTextWidth(lineText)) - contentWidth;
+            double maximum = Math.Round(overflow) > 0 ? Math.Ceiling(overflow) + 2 : 0;
             caretX = Math.Round(caretX);
             if (caretX < _horizontalOffset) _horizontalOffset = caretX;
             else if (caretX > _horizontalOffset + contentWidth - 2)
                 _horizontalOffset = caretX - contentWidth + 2;
-            double maximum = Math.Max(0, Math.Ceiling(Math.Max(caretX, GetMacOSAlignedLayout(lineText, contentWidth)?.ExtentWidth ?? MeasureTextWidth(lineText))) - contentWidth + 2);
             _horizontalOffset = Math.Round(Math.Clamp(_horizontalOffset, 0, maximum));
         }
         else _horizontalOffset = 0;
@@ -958,9 +957,9 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
         // Mouse event positions come from e.GetPosition(this) which is
         // relative to the TextBox itself. Use the actual template renderer's
         // origin, which can differ from the control's border and padding.
-        Point contentOrigin = GetTextContentOrigin();
-        var contentX = position.X - contentOrigin.X + _horizontalOffset;
-        var contentY = position.Y - contentOrigin.Y + _verticalOffset;
+        var viewport = GetTextViewportRect();
+        var contentX = position.X - viewport.X + Math.Round(_horizontalOffset);
+        var contentY = position.Y - viewport.Y + Math.Round(_verticalOffset);
 
         // The wrap width used during rendering is the content-area width.
         // In PART_ContentHost mode that's the size the host was arranged to
@@ -969,7 +968,7 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
         // unconditionally (as an earlier revision did) overshoots in
         // content-host mode, and if it happens to be 0 during first layout
         // the hit-test degenerates, yanking _horizontalOffset off-screen.
-        double contentWidth = GetTextViewportRect().Width;
+        double contentWidth = viewport.Width;
         if (contentWidth <= 0) contentWidth = Math.Max(0, ActualWidth - border.Left - border.Right - padding.Left - padding.Right);
 
         EnsureLinesValid();
@@ -978,7 +977,7 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
         // Mirror the render-side VerticalContentAlignment shift so clicks in
         // the empty space above vertically-centered text still map to the
         // first visible row rather than a non-existent row above the glyphs.
-        double contentHeightForShift = GetTextViewportRect().Height;
+        double contentHeightForShift = viewport.Height;
         if (contentHeightForShift <= 0)
             contentHeightForShift = Math.Max(0, ActualHeight - border.Top - border.Bottom - padding.Top - padding.Bottom);
         var verticalContentShift = ComputeVerticalContentOffset(contentWidth, contentHeightForShift, lineHeight);
@@ -1043,6 +1042,8 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
         float hitPointY = (float)Math.Max(0, InputNativeY(lineText, contentWidth, localY) - nudge);
 
         var aligned = GetMacOSAlignedLayout(lineText, contentWidth);
+        if (aligned is null)
+            contentX -= GetFallbackLineAlignmentOffset(lineText, contentWidth, _lineVisualCounts[targetLineIndex]);
         TextHitTestResult hit;
         if (aligned is not null ? aligned.Hit((float)contentX, hitPointY, out hit) : TextMeasurement.HitTestPointWrapped(
                 lineText, fontFamily, fontSize, fontWeight, fontStyle,
@@ -1054,8 +1055,7 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
             return targetLine.StartIndex + Math.Clamp(column, 0, targetLine.Length);
         }
 
-        // Native failed — fall back to the base single-line path.
-        return base.GetCaretIndexFromPosition(position);
+        return targetLine.StartIndex + GetMeasuredColumnFromX(lineText, contentX);
     }
 
     /// <inheritdoc />
@@ -1226,6 +1226,8 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
         var height = lineHeight;
 
         var aligned = GetMacOSAlignedLayout(lineText, viewport.Width);
+        if (aligned is null)
+            x += GetFallbackLineAlignmentOffset(lineText, viewport.Width, _lineVisualCounts[lineIndex]);
         TextHitTestResult hit;
         if (aligned is not null ? aligned.Caret((uint)columnIndex, trailingEdge, out hit) : lineText.Length > 0 && TextMeasurement.HitTestTextPositionWrapped(
                 lineText,
@@ -1327,6 +1329,20 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
         Point origin = GetTextContentOrigin();
         if (!HasContentHost) origin = new Point(Math.Round(origin.X), Math.Round(origin.Y));
         return new Rect(origin.X, origin.Y, width, height);
+    }
+
+    private double GetFallbackLineAlignmentOffset(string lineText, double viewportWidth, int visualRows)
+    {
+        // Single visual rows can be aligned by shifting their origin.
+        if (visualRows > 1)
+            return 0;
+
+        var alignment = CssFlowProperties.NativeLineTextAlignment(this, TextAlignmentProperty, isLast: true);
+        if (alignment is not (TextAlignment.Center or TextAlignment.Right))
+            return 0;
+
+        double remainingWidth = Math.Max(0, viewportWidth - MeasureTextWidth(lineText));
+        return alignment == TextAlignment.Center ? remainingWidth / 2 : remainingWidth;
     }
 
     /// <summary>
@@ -1458,9 +1474,9 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
                     FontWeight = fontWeight,
                     FontStyle = fontStyle,
                 };
-                if (GetMacOSAlignedLayout(lineText, wrapWidth)?.SpacedRows is { } spacedRows)
+                if (GetMacOSAlignedLayout(lineText, wrapWidth)?.ManagedRowCount is { } managedRows)
                 {
-                    count = spacedRows;
+                    count = managedRows;
                 }
                 else if (TextMeasurement.MeasureText(ft) && ft.LineCount > 0)
                 {
@@ -1721,15 +1737,8 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
             dc.DrawRoundedRectangle(null, borderPen, borderRect, borderRadius);
         }
 
-        // Content area
-        var contentRect = new Rect(
-            Math.Round(border.Left + padding.Left),
-            Math.Round(border.Top + padding.Top),
-            Math.Max(0, Math.Round(bounds.Width - border.Left - border.Right - padding.Left - padding.Right)),
-            Math.Max(0, Math.Round(bounds.Height - border.Top - border.Bottom - padding.Top - padding.Bottom)));
-
         // Render text content
-        RenderTextContentCore(dc, contentRect, lineHeight);
+        RenderTextContentCore(dc, GetTextViewportRect(), lineHeight);
 
         // Focus indicator is painted by FocusVisualManager into the adorner layer.
     }
@@ -1974,19 +1983,9 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
             }
 
             var x = contentRect.X - roundedHorizontalOffset;
-
-            // Apply text alignment
+            if (aligned is null)
+                x += GetFallbackLineAlignmentOffset(lineText, wrapWidth, visualRows);
             var lineWidth = MeasureTextWidth(lineText);
-            var alignment = CssFlowProperties.NativeLineTextAlignment(this, TextAlignmentProperty,
-                isLast: visualRows == 1);
-            if (aligned is null && alignment == TextAlignment.Center)
-            {
-                x = contentRect.X + (contentRect.Width - lineWidth) / 2;
-            }
-            else if (aligned is null && alignment == TextAlignment.Right)
-            {
-                x = contentRect.X + contentRect.Width - lineWidth;
-            }
 
             // Round to pixel boundaries to prevent sub-pixel jittering
             var shadowCapture = CssTextShadowPainter.Begin(dc, this,
@@ -1997,7 +1996,7 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
                 using var textInk = MacOSWritingToolsPresentation.BeginCssTextInk(CssSelectionPainter.Unwrap(dc));
                 MacOSWritingToolsPresentation.ApplyGlyphRanges(this, formattedText, line.StartIndex);
                 var emphasis = InputEmphasis;
-                Action<DrawingContext, FormattedText, Point>? draw = aligned is { HasSpacing: true } ? aligned.Draw : null;
+                Action<DrawingContext, FormattedText, Point>? draw = aligned is { UsesManagedLayout: true } ? aligned.Draw : null;
                 if (!emphasis.Draw(dc, formattedText, new Point(x, y),
                     aligned is null ? null : aligned.Row, aligned is null ? null : aligned.Range, drawText: draw))
                 {
@@ -2175,8 +2174,9 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
                                     Math.Round(y + InputBodyY(fragment.Y, fragment.Height) + fragment.Height - 2));
                             continue;
                         }
-                        var startX = Math.Round(contentRect.X + GetCharacterXInLine(lineText, startInLine) - roundedHorizontalOffset);
-                        var endX = Math.Round(contentRect.X + GetCharacterXInLine(lineText, endInLine) - roundedHorizontalOffset);
+                        var lineOriginX = contentRect.X - roundedHorizontalOffset + GetFallbackLineAlignmentOffset(lineText, contentRect.Width, visualRows);
+                        var startX = Math.Round(lineOriginX + GetCharacterXInLine(lineText, startInLine));
+                        var endX = Math.Round(lineOriginX + GetCharacterXInLine(lineText, endInLine));
                         var underlineY = y + lineHeight - 2;
 
                         // Draw wavy underline
@@ -2285,6 +2285,11 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
                                 Math.Max(1, right - left), Math.Max(1, InputEmphasis.Active ? lineHeight : fragment.Height)));
                         }
                     }
+                    else if (GetFallbackBidiSelection(lineText, startInLine, endInLine, contentRect, y, lineHeight, visualRows) is { } bidiRegions)
+                    {
+                        foreach (var region in bidiRegions)
+                            dc.DrawRectangle(selectionBrush, null, region);
+                    }
                     else if (visualRows > 1)
                     {
                         // Wrapped paragraph: ask DirectWrite for the real (x, y)
@@ -2372,13 +2377,10 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
                     }
                     else
                     {
-                        // Non-wrapped line: precise selection rectangle.
-                        var startXOffset = GetCharacterXInLine(lineText, startInLine);
-                        var endXOffset = GetCharacterXInLine(lineText, endInLine);
-                        var startX = Math.Round(contentRect.X + startXOffset - roundedHorizontalOffset);
-                        var width = Math.Max(Math.Round(endXOffset - startXOffset), 1);
-
-                        var selRect = new Rect(startX, y, width, lineHeight);
+                        var lineOriginX = contentRect.X - roundedHorizontalOffset + GetFallbackLineAlignmentOffset(lineText, wrapWidth, visualRows);
+                        var startX = Math.Round(lineOriginX + GetCharacterXInLine(lineText, startInLine));
+                        var endX = Math.Round(lineOriginX + GetCharacterXInLine(lineText, endInLine));
+                        var selRect = new Rect(startX, y, Math.Max(endX - startX, 1), lineHeight);
                         dc.DrawRectangle(selectionBrush, null, selRect);
                     }
                 }
@@ -2390,12 +2392,65 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
                     double caretX = GetCharacterXInLine(lineText, lineText.Length), caretY = 0;
                     if (GetMacOSAlignedLayout(lineText, wrapWidth) is { } aligned && aligned.Caret((uint)lineText.Length, false, out var endHit))
                     { caretX = endHit.CaretX; caretY = InputRowY(endHit.CaretY, endHit.CaretHeight); }
+                    else
+                        caretX += GetFallbackLineAlignmentOffset(lineText, wrapWidth, visualRows);
                     var startX = Math.Round(contentRect.X + caretX - roundedHorizontalOffset);
                     var selRect = new Rect(startX, Math.Round(y + caretY), Math.Round(FontSize * 0.3), lineHeight);
                     dc.DrawRectangle(selectionBrush, null, selRect);
                 }
             }
         }
+    }
+
+    private List<Rect>? GetFallbackBidiSelection(
+        string text, int start, int end, Rect content, double y, double lineHeight, int visualRows)
+    {
+        if (RenderContext.Current is not { IsValid: true } || !TextBlock.NeedsBidiParagraph(text))
+            return null;
+
+        var family = FontFamily?.GetRenderingSource(this) ?? FrameworkElement.DefaultFontFamilyName;
+        var size = FontSize;
+        var weight = FontWeight.ToOpenTypeWeight();
+        var style = FontStyle.ToOpenTypeStyle();
+        float width = TextWrapping == TextWrapping.NoWrap ? float.PositiveInfinity : (float)Math.Max(1, content.Width);
+        double originX = content.X + GetFallbackLineAlignmentOffset(text, content.Width, visualRows) - Math.Round(_horizontalOffset);
+        var emphasis = InputEmphasis;
+        var fragments = new List<Rect>();
+
+        // The logical endpoints of a bidi range can enclose unselected glyphs.
+        // Use both visual edges of each selected grapheme, then join adjacent boxes.
+        for (int index = start; index < end; index = GraphemeClusters.NextBoundary(text, index))
+        {
+            if (!TextMeasurement.HitTestTextPositionWrapped(text, family, size, weight, style,
+                    width, (uint)index, false, out var leading) ||
+                !TextMeasurement.HitTestTextPositionWrapped(text, family, size, weight, style,
+                    width, (uint)index, true, out var trailing))
+                return null;
+
+            double left = Math.Round(originX + Math.Min(leading.CaretX, trailing.CaretX));
+            double right = Math.Round(originX + Math.Max(leading.CaretX, trailing.CaretX));
+            if (right <= left) continue;
+            double top = Math.Round(y + emphasis.RowY(leading.CaretY, leading.CaretHeight));
+            double height = emphasis.Active || leading.CaretHeight <= 0 ? lineHeight : leading.CaretHeight;
+            fragments.Add(new Rect(left, top, right - left, height));
+        }
+
+        fragments.Sort(static (a, b) => a.Y == b.Y ? a.X.CompareTo(b.X) : a.Y.CompareTo(b.Y));
+        var regions = new List<Rect>();
+        foreach (var fragment in fragments)
+        {
+            if (regions.Count == 0 || regions[^1].Top != fragment.Top || regions[^1].Right < fragment.Left)
+            {
+                regions.Add(fragment);
+                continue;
+            }
+
+            var previous = regions[^1];
+            regions[^1] = new Rect(previous.X, previous.Y, Math.Max(previous.Right, fragment.Right) - previous.X,
+                Math.Max(previous.Height, fragment.Height));
+        }
+
+        return regions;
     }
 
     private void DrawImeComposition(DrawingContext dc, Rect contentRect, double lineHeight)
@@ -2430,8 +2485,7 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
             FontStyle = FontStyle.ToOpenTypeStyle(),
             MaxTextWidth = width
         };
-        using var tracking = CssInputTextSpacing.For(this).Active
-            ? CssInputTextSpacing.Composition(this, _imeCompositionString, width, s_compositionTextBrush) : null;
+        var tracking = ImeTextGeometry.GetManagedCompositionLayout(this, _imeCompositionString, width);
         if (!InputEmphasis.Draw(dc, compositionText, new Point(x, y - InputEmphasis.Above),
             tracking is null ? null : tracking.Row, tracking is null ? null : tracking.Range,
             drawText: tracking is null ? null : tracking.Draw))
@@ -2499,10 +2553,14 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
         double caretHeight = lineHeight;
 
         var aligned = GetMacOSAlignedLayout(lineText, wrapWidthForCaret);
+        double lineOriginX = contentRect.X - roundedHorizontalOffset;
+        if (aligned is null)
+            lineOriginX += GetFallbackLineAlignmentOffset(lineText, wrapWidthForCaret, _lineVisualCounts[lineIndex]);
+
         var activeEdge = GetActiveCaretEdge(lineText, clampedColumn);
         if (aligned is not null && aligned.Caret(activeEdge.position, activeEdge.trailing, out var alignedHit))
         {
-            caretX = Math.Round(contentRect.X + alignedHit.CaretX - roundedHorizontalOffset);
+            caretX = Math.Round(lineOriginX + alignedHit.CaretX);
             caretY = Math.Round(paragraphTop + InputBodyY(alignedHit.CaretY, alignedHit.CaretHeight));
             if (alignedHit.CaretHeight > 0) caretHeight = alignedHit.CaretHeight;
         }
@@ -2514,27 +2572,24 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
             var fontSize = FontSize;
             var fontWeight = FontWeight.ToOpenTypeWeight();
             var fontStyle = FontStyle.ToOpenTypeStyle();
-            var edge = GetActiveCaretEdge(lineText, clampedColumn);
-
             if (TextMeasurement.HitTestTextPositionWrapped(
                     lineText, fontFamily, fontSize, fontWeight, fontStyle,
                     TextWrapping == TextWrapping.NoWrap ? float.PositiveInfinity : (float)Math.Max(1, wrapWidthForCaret),
-                    edge.position, edge.trailing, out var caretHit))
+                    activeEdge.position, activeEdge.trailing, out var caretHit))
             {
-                caretX = Math.Round(contentRect.X + caretHit.CaretX - roundedHorizontalOffset);
+                caretX = Math.Round(lineOriginX + caretHit.CaretX);
                 caretY = Math.Round(paragraphTop + InputBodyY(caretHit.CaretY, caretHit.CaretHeight));
                 if (caretHit.CaretHeight > 0) caretHeight = caretHit.CaretHeight;
             }
             else
             {
-                caretX = Math.Round(contentRect.X + GetCharacterXInLine(lineText, clampedColumn) - roundedHorizontalOffset);
+                caretX = Math.Round(lineOriginX + GetCharacterXInLine(lineText, clampedColumn));
                 caretY = Math.Round(paragraphTop + InputEmphasis.Above);
             }
         }
         else
         {
-            // Single-row line: base-class geometry is correct.
-            caretX = Math.Round(contentRect.X + GetCharacterXInLine(lineText, clampedColumn) - roundedHorizontalOffset);
+            caretX = Math.Round(lineOriginX);
             caretY = Math.Round(paragraphTop + InputEmphasis.Above);
         }
 
@@ -2554,19 +2609,24 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
             caretBrushWithOpacity = caretBrush;
         }
 
+        const double caretThickness = 1.5;
         var caretShape = Styling.CssCaretShapeProperties.Get(this);
         if (caretShape != Styling.CssCaretShape.Auto)
         {
             var advance = CssCaretPainter.NextAdvance(lineText, clampedColumn,
                 index => GetCharacterXInLine(lineText, index), MeasureTextWidth("0"));
             _lastRenderedCaretRect = CssCaretPainter.Draw(dc, caretBrushWithOpacity,
-                caretShape, x, y, caretHeight, advance, 1.5);
+                caretShape, x, y, caretHeight, advance, caretThickness);
             return;
         }
 
+        // Keep the bar inside the clip when the insertion point is on its right edge.
+        if (x == Math.Round(contentRect.Right))
+            x = Math.Max(contentRect.X, contentRect.Right - caretThickness / 2);
+
         if (_caretPen == null || _caretPenBrush != caretBrushWithOpacity || _caretPenOpacity != caretOpacity)
         {
-            _caretPen = new Pen(caretBrushWithOpacity, 1.5);
+            _caretPen = new Pen(caretBrushWithOpacity, caretThickness);
             _caretPenBrush = caretBrushWithOpacity;
             _caretPenOpacity = caretOpacity;
         }
@@ -2659,16 +2719,28 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
                 textBox._caretIndex = newText.Length;
             }
 
-            // Clear selection if text changed externally
-            if (textBox._selectionStart < 0)
+            int previousStart = textBox._selectionStart;
+            int previousLength = textBox._selectionLength;
+            textBox._selectionStart = Math.Clamp(previousStart, 0, newText.Length);
+            if (previousLength > newText.Length - textBox._selectionStart)
             {
-                textBox._selectionStart = 0;
-            }
-            if (textBox._selectionStart + textBox._selectionLength > newText.Length)
-            {
-                textBox._selectionStart = Math.Min(textBox._selectionStart, newText.Length);
                 textBox._selectionLength = 0;
             }
+            else if (previousLength > 0)
+            {
+                var (start, length) = GraphemeClusters.SnapSelectionRange(newText, textBox._selectionStart, previousLength);
+                if (start != previousStart || length != previousLength)
+                {
+                    bool movingLeft = textBox._caretIndex <= previousStart;
+                    textBox._selectionStart = start;
+                    textBox._selectionLength = length;
+                    textBox._caretIndex = movingLeft ? start : start + length;
+                    textBox._selectionAnchor = movingLeft ? start + length : start;
+                }
+            }
+            bool selectionChanged = textBox._selectionStart != previousStart || textBox._selectionLength != previousLength;
+            if (textBox._horizontalOffset > 0)
+                textBox.EnsureCaretVisible();
 
             // Invalidate spell check
             if (textBox.IsSpellCheckEnabled)
@@ -2688,6 +2760,8 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
                 textBox.CurrentUndoAction,
                 new[] { change });
             textBox.OnTextChanged(eventArgs);
+            if (selectionChanged)
+                textBox.OnSelectionChanged();
         }
     }
 
@@ -2935,6 +3009,8 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
             GetVisualRowsBeforeLogicalLine(lineIndex) * lineHeight - Math.Round(_verticalOffset));
         ImeTextRangeGeometry fragment;
         var aligned = GetMacOSAlignedLayout(text, viewport.Width);
+        if (aligned is null)
+            origin = new Point(origin.X + GetFallbackLineAlignmentOffset(text, viewport.Width, _lineVisualCounts[lineIndex]), origin.Y);
         if (aligned is not null && text.Length > 0 && aligned.Range((uint)column, (uint)Math.Min(length, text.Length - column), out var nativeRange))
             fragment = new ImeTextRangeGeometry(new Rect(origin.X + nativeRange.X, origin.Y + nativeRange.Y,
                 nativeRange.Width, nativeRange.Height), (int)nativeRange.TextPosition, (int)nativeRange.Length);
@@ -2977,21 +3053,10 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
     internal void OnImeCompositionStart()
     {
         _isImeComposing = true;
-        _imeCompositionStart = _caretIndex;
+        // The text input event replaces the selection only when the IME commits.
+        _imeCompositionStart = _selectionLength > 0 ? _selectionStart : _caretIndex;
         _imeCompositionString = string.Empty;
         _imeCompositionCursor = 0;
-
-        // AppKit pre-edit is provisional: cancellation must preserve selected
-        // committed text and must not add a deletion to the undo history.
-        if (OperatingSystem.IsMacOS())
-        {
-            _imeCompositionStart = _selectionLength > 0 ? _selectionStart : _caretIndex;
-        }
-        else if (_selectionLength > 0)
-        {
-            DeleteSelection();
-            _imeCompositionStart = _caretIndex;
-        }
 
         InvalidateVisual();
     }
@@ -3007,6 +3072,7 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
     /// <inheritdoc />
     internal void OnImeCompositionEnd(string? resultString)
     {
+        ImeTextGeometry.ClearCompositionLayout(this);
         _isImeComposing = false;
         _imeCompositionString = string.Empty;
         _imeCompositionCursor = 0;

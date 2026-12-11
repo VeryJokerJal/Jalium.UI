@@ -193,6 +193,13 @@ public sealed class WindowInputDispatcherHoverLifetimeTests
             Assert.True(replacement.IsMouseOver);
             Assert.False(first.IsMouseOver);
             Assert.False(second.IsMouseOver);
+
+            input.UpdateMouseOverState(second, 4);
+
+            Assert.Same(second, input.LastMouseOverElement);
+            Assert.Same(second, UIElement.MouseDirectlyOverElement);
+            Assert.True(second.IsMouseOver);
+            Assert.False(replacement.IsMouseOver);
         }
         finally
         {

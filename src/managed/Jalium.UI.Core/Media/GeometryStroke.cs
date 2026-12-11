@@ -9,8 +9,10 @@ internal static class GeometryStroke
     internal static PathGeometry Widen(PathGeometry path, Pen pen, double tolerance)
     {
         ArgumentNullException.ThrowIfNull(pen);
-        var result = new PathGeometry { FillRule = FillRule.Nonzero };
-        if (!(pen.Thickness > 0) || !double.IsFinite(pen.Thickness)) return result;
+        if (!(pen.Thickness > 0) || !double.IsFinite(pen.Thickness))
+            return new PathGeometry { FillRule = FillRule.Nonzero };
+
+        var polygons = new List<Point[]>();
         var half = pen.Thickness / 2;
         var arcTolerance = Math.Max(1e-6, tolerance);
         var pattern = pen.DashStyle.Dashes.Select(value => value * pen.Thickness).ToArray();
@@ -29,11 +31,10 @@ internal static class GeometryStroke
             else
                 Stroke(run, run.Start ? pen.StartLineCap : pen.DashCap, run.End ? pen.EndLineCap : pen.DashCap);
         }
-        return GeometryBoolean.Outline(result);
+        return GeometryBoolean.OutlineStrokePolygons(polygons);
 
-        void Polygon(IEnumerable<Point> points)
+        void Polygon(Point[] vertices)
         {
-            var vertices = points.ToArray();
             if (vertices.Length < 3) return;
             // Give every piece the same winding before unioning. Translate the
             // area calculation to keep small strokes stable at large offsets.
@@ -42,21 +43,24 @@ internal static class GeometryStroke
             for (var i = 1; i < vertices.Length - 1; i++)
                 area += Cross(Subtract(vertices[i], origin), Subtract(vertices[i + 1], origin));
             if (area == 0) return;
-            if (area < 0) Array.Reverse(vertices);
-            var contour = new PathFigure { StartPoint = vertices[0], IsClosed = true, IsFilled = true };
-            foreach (var point in vertices.Skip(1)) contour.Segments.Add(new LineSegment(point));
-            result.Figures.Add(contour);
+
+            // The intermediate polygons go directly to the union. Only the
+            // resulting outline needs dependency objects for its public figures.
+            if (area < 0)
+                Array.Reverse(vertices);
+            polygons.Add(vertices);
         }
 
         void Sector(Point center, double start, double sweep)
         {
             var step = 2 * Math.Acos(Math.Clamp(1 - arcTolerance / half, -1, 1));
             var count = (int)Math.Clamp(Math.Ceiling(Math.Abs(sweep) / Math.Max(step, 1e-6)), 2, 65536);
-            var points = new List<Point> { center };
+            var points = new Point[count + 2];
+            points[0] = center;
             for (var i = 0; i <= count; i++)
             {
                 var angle = start + sweep * i / count;
-                points.Add(new Point(center.X + half * Math.Cos(angle), center.Y + half * Math.Sin(angle)));
+                points[i + 1] = new Point(center.X + half * Math.Cos(angle), center.Y + half * Math.Sin(angle));
             }
             Polygon(points);
         }

@@ -151,6 +151,19 @@ public sealed class DataObject : ITypedDataObject
         return entry.Data is IJsonData jsonData ? jsonData.Deserialize() : entry.Data;
     }
 
+    // Native clipboard transports must forward the original serialized bytes.
+    // Deserializing and serializing again would discard the caller's JsonTypeInfo.
+    internal bool TryGetSerializedJson(string format, [NotNullWhen(true)] out byte[]? bytes)
+    {
+        if (_data.TryGetValue(format, out var entry) && entry.Data is IJsonData jsonData)
+        {
+            bytes = jsonData.CopyBytes();
+            return true;
+        }
+        bytes = null;
+        return false;
+    }
+
     public bool GetDataPresent(string format) => GetDataPresent(format, autoConvert: true);
 
     public bool GetDataPresent(Type format)
@@ -637,6 +650,7 @@ public sealed class DataObject : ITypedDataObject
     private interface IJsonData
     {
         object Deserialize();
+        byte[] CopyBytes();
     }
 
     private sealed class JsonData<T> : IJsonData
@@ -674,6 +688,8 @@ public sealed class DataObject : ITypedDataObject
                 return new NotSupportedException(exception.Message, exception);
             }
         }
+
+        public byte[] CopyBytes() => (byte[])_jsonBytes.Clone();
     }
 }
 

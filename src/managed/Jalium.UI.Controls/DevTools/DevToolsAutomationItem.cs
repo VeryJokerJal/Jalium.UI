@@ -48,6 +48,7 @@ public class DevToolsAutomationItem : DependencyObject, INotifyPropertyChanged
     {
         PropertyAccessorRegistry.Register(typeof(DevToolsAutomationItem), nameof(DisplayName), item => ((DevToolsAutomationItem)item).DisplayName);
         PropertyAccessorRegistry.Register(typeof(DevToolsAutomationItem), nameof(AutomationName), item => ((DevToolsAutomationItem)item).AutomationName);
+        PropertyAccessorRegistry.Register(typeof(DevToolsAutomationItem), nameof(Icon), item => ((DevToolsAutomationItem)item).Icon);
         PropertyAccessorRegistry.Register(typeof(DevToolsAutomationItem), nameof(Children), item => ((DevToolsAutomationItem)item).Children);
         PropertyAccessorRegistry.Register(typeof(DevToolsAutomationItem), nameof(IsExpanded), item => ((DevToolsAutomationItem)item).IsExpanded);
         PropertyAccessorRegistry.RegisterSetter(typeof(DevToolsAutomationItem), nameof(IsExpanded), (item, value) => ((DevToolsAutomationItem)item).IsExpanded = value is true);
@@ -71,6 +72,22 @@ public class DevToolsAutomationItem : DependencyObject, INotifyPropertyChanged
     public ObservableCollection<DevToolsAutomationProperty> Properties => (ObservableCollection<DevToolsAutomationProperty>)GetValue(PropertiesProperty)!;
     public ObservableCollection<string> Patterns => (ObservableCollection<string>)GetValue(PatternsProperty)!;
     public string DisplayName => PeerName.Length > 0 ? PeerName : ClassName.Length > 0 ? ClassName : "Unnamed peer";
+    public DevToolsIconKind Icon => Role switch
+    {
+        nameof(AutomationControlType.Window) => DevToolsIconKind.Window,
+        nameof(AutomationControlType.Pane) or nameof(AutomationControlType.Group) or
+            nameof(AutomationControlType.DataGrid) or nameof(AutomationControlType.Table) => DevToolsIconKind.Grid,
+        nameof(AutomationControlType.Button) or nameof(AutomationControlType.CheckBox) or
+            nameof(AutomationControlType.RadioButton) => DevToolsIconKind.Focus,
+        nameof(AutomationControlType.Edit) or nameof(AutomationControlType.Text) or
+            nameof(AutomationControlType.Document) => DevToolsIconKind.Text,
+        nameof(AutomationControlType.List) or nameof(AutomationControlType.ListItem) or
+            nameof(AutomationControlType.ComboBox) or nameof(AutomationControlType.Menu) => DevToolsIconKind.List,
+        nameof(AutomationControlType.Tree) or nameof(AutomationControlType.TreeItem) => DevToolsIconKind.Tree,
+        nameof(AutomationControlType.Image) => DevToolsIconKind.Image,
+        nameof(AutomationControlType.Hyperlink) => DevToolsIconKind.Link,
+        _ => DevToolsIconKind.Element,
+    };
     public string AutomationName => DisplayName + (Role.Length > 0 ? " · " + Role : "") + (Note.Length > 0 ? " · " + Note : "");
     public event PropertyChangedEventHandler? PropertyChanged;
     protected override void OnPropertyChanged(DependencyPropertyChangedEventArgs e)
@@ -78,6 +95,7 @@ public class DevToolsAutomationItem : DependencyObject, INotifyPropertyChanged
         base.OnPropertyChanged(e);
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(e.Property.Name));
         if (e.Property == PeerNameProperty || e.Property == ClassNameProperty) PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(DisplayName)));
+        if (e.Property == RoleProperty) PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Icon)));
         if (e.Property == PeerNameProperty || e.Property == ClassNameProperty || e.Property == RoleProperty || e.Property == NoteProperty)
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(AutomationName)));
     }

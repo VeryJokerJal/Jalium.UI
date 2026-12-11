@@ -29,6 +29,51 @@ namespace Jalium.UI.Interop;
 /// </summary>
 internal static partial class SoftwareVectorRasterizer
 {
+    internal sealed class ImageDependencies
+    {
+        private ImageSource? _firstSource;
+        private long _firstGeneration;
+        private Dictionary<ImageSource, long>? _otherSources;
+
+        internal int Count => _firstSource is null ? 0 : 1 + (_otherSources?.Count ?? 0);
+
+        internal void Record(ImageSource source)
+        {
+            // Keep the generation from before the first sample, including a
+            // pending decode. A later sample may already see newly published pixels.
+            if (_firstSource is null)
+            {
+                _firstGeneration = source.ContentGeneration;
+                _firstSource = source;
+            }
+            else if (!ReferenceEquals(_firstSource, source))
+            {
+                (_otherSources ??= new(ReferenceEqualityComparer.Instance)).TryAdd(source, source.ContentGeneration);
+            }
+        }
+
+        internal bool Contains(ImageSource source) =>
+            ReferenceEquals(_firstSource, source) || _otherSources?.ContainsKey(source) == true;
+
+        internal IEnumerable<ImageSource> GetSources()
+        {
+            if (_firstSource is not null) yield return _firstSource;
+            if (_otherSources is not null)
+                foreach (var source in _otherSources.Keys)
+                    yield return source;
+        }
+
+        internal bool MatchesCurrentGenerations()
+        {
+            if (_firstSource is not null && _firstSource.ContentGeneration != _firstGeneration)
+                return false;
+            if (_otherSources is not null)
+                foreach (var (source, generation) in _otherSources)
+                    if (source.ContentGeneration != generation) return false;
+            return true;
+        }
+    }
+
     [ThreadStatic]
     private static int s_vectorImageBrushDepth;
 
@@ -47,8 +92,7 @@ internal static partial class SoftwareVectorRasterizer
     /// geometry and will distort content that relies on viewport whitespace.
     /// </param>
     /// <param name="touchedSources">
-    /// When supplied, receives every <see cref="ImageSource"/> this rasterization read pixels from
-    /// — an <see cref="ImageDrawing"/>'s source, an <see cref="ImageBrush"/>'s source.
+    /// When supplied, records the generation of each image source before its first sample.
     /// </param>
     /// <remarks>
     /// <para><paramref name="touchedSources"/> is what makes the caller's raster cache
@@ -66,7 +110,7 @@ internal static partial class SoftwareVectorRasterizer
         int width,
         int height,
         Rect? sourceBounds = null,
-        ICollection<ImageSource>? touchedSources = null,
+        ImageDependencies? touchedSources = null,
         Size? svgViewportSize = null)
     {
         if (drawing == null || width <= 0 || height <= 0)
@@ -235,7 +279,7 @@ internal static partial class SoftwareVectorRasterizer
         }
         if (brush is GradientBrush) return (PixelPaint?)GradientPaint.TryCreate(brush, ctx, gradientBounds) ?? TransparentPaint.Instance;
         if (brush is not ImageBrush image) return null;
-        if (image.ImageSource is { } source) ctx.TouchedSources?.Add(source);
+        if (image.ImageSource is { } source) ctx.TouchedSources?.Record(source);
         if (!ctx.Matrix.TryInvert(out var inverse)) return null;
         var opacity = Math.Clamp(ctx.Opacity * image.Opacity, 0, 1);
         ImageBrushSampler? sampler;
@@ -447,7 +491,7 @@ internal static partial class SoftwareVectorRasterizer
         // Recorded before any early return: the caller's raster cache has to learn about the
         // dependency even on the frame where nothing could be blitted, because THAT is the frame
         // whose blank output would otherwise be cached forever.
-        ctx.TouchedSources?.Add(imageSource);
+        ctx.TouchedSources?.Record(imageSource);
 
         var rect = drawing.Rect;
         if (rect.IsEmpty || rect.Width <= 0 || rect.Height <= 0) return;
@@ -590,7 +634,7 @@ internal static partial class SoftwareVectorRasterizer
         {
             if (imageBrush.ImageSource is BitmapImage bitmap)
             {
-                ctx.TouchedSources?.Add(bitmap);
+                ctx.TouchedSources?.Record(bitmap);
 
                 // The other half of RC2, and the one the choke-point fix cannot reach: a brush used
                 // as a vector FILL never goes near GetNativeBitmap, so before this line nothing in
@@ -1526,16 +1570,16 @@ internal static partial class SoftwareVectorRasterizer
         /// A reference shared by every derived context rather than a copied value: the whole
         /// drawing tree contributes to ONE set, which is what the cache is keyed against.
         /// </remarks>
-        public readonly ICollection<ImageSource>? TouchedSources;
+        public readonly ImageDependencies? TouchedSources;
 
         public SoftwareRenderContext(byte[] pixels, int width, int height, int stride, Matrix matrix,
-            ICollection<ImageSource>? touchedSources = null)
+            ImageDependencies? touchedSources = null)
             : this(pixels, width, height, stride, matrix, 1.0, null, touchedSources)
         {
         }
 
         private SoftwareRenderContext(byte[] pixels, int width, int height, int stride, Matrix matrix,
-            double opacity, byte[]? clipMask, ICollection<ImageSource>? touchedSources)
+            double opacity, byte[]? clipMask, ImageDependencies? touchedSources)
         {
             Pixels = pixels;
             Width = width;

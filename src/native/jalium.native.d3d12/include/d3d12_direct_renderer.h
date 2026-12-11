@@ -3,6 +3,7 @@
 #include "d3d12_backend.h"
 #include "d3d12_coverage_rect.h"
 #include "d3d12_glyph_atlas.h"
+#include "d3d12_stroke_mesh.h"
 #include "jalium_stencil_path.h"
 #include "jalium_elliptical_clip.h"
 #include "jalium_gradient_sample.h"   // EngineBrushData / SampleBrushGradient (AddText gradients)
@@ -17,6 +18,7 @@ namespace jalium {
 
 class D3D12VelloRenderer;  // forward declaration
 class D3D12RetainedLayer;  // forward declaration (retained GPU layer fast path)
+class D3D12WindowComposition;
 class PathClip;
 struct D3D12PipelineCompilation;
 
@@ -163,12 +165,12 @@ enum class DrawBatchType : uint8_t {
     Bitmap,
     Ellipse,
     Line,
-    PunchRect,      // copy-blend (writes RGBA directly, no alpha blending)
     SnapshotBlit,   // draw captured snapshot region as textured quad
     Triangle,       // flat-shaded triangles for path/polygon fill
     StencilPath,    // stencil-then-cover SVG path fill (see d3d12_path_pipeline)
     LiquidGlass,    // full liquid glass effect (SDF refraction, highlight, shadow)
     CoverageRect,   // analytic coverage boxes and solid ellipse fills
+    StrokeMesh,     // indexed instances of cached dashed geometry
 };
 
 struct DrawBatch {
@@ -194,6 +196,7 @@ struct DrawBatch {
     // per-glyph integer snapping / jitter). Normal text keeps the point PSO (crisp
     // at 1:1). Batches with different smoothText must not coalesce (different PSO).
     bool  smoothText = false;
+    uint32_t strokeMeshIndex = 0;
 };
 
 // ============================================================================
@@ -249,18 +252,6 @@ public:
     // swap-chain buffers. Shared scratch trimming is deferred to the next safe
     // frame boundary.
     void OnLogicalResize(UINT newWidth, UINT newHeight);
-    // During a left/top interactive resize, duplicate the logical frame against
-    // the right/bottom edge of the retained composition buffer. Every queued
-    // frame then has the same physical anchor, independent of its logical size.
-    void SetCompositionResizePlacement(
-        bool anchorRight,
-        bool anchorBottom,
-        UINT surfaceWidth,
-        UINT surfaceHeight,
-        bool logicalFrameUpdated);
-    bool DidRecordCompositionResizePlacement() const {
-        return compositionResizePlacementRecorded_;
-    }
 
     // --- Per-frame lifecycle ---
     bool BeginFrame(UINT frameIndex, UINT width, UINT height, bool clear, float clearR, float clearG, float clearB, float clearA);
@@ -272,7 +263,9 @@ public:
     /// BeginDraw and starve its event-driven loop. With true, the failure
     /// surfaces as JALIUM_ERROR_PRESENT_FAILED; with false the legacy
     /// dropped-frame contract holds (return OK, next frame retries).
-    JaliumResult EndFrame(bool useDirtyRects, const std::vector<D3D12_RECT>& dirtyRects, UINT syncInterval, UINT presentFlags, bool reportTransientPresentFailure);
+    JaliumResult EndFrame(bool useDirtyRects, const std::vector<D3D12_RECT>& dirtyRects,
+                          UINT syncInterval, UINT presentFlags, bool reportTransientPresentFailure, bool& presented,
+                          D3D12WindowComposition* composition);
 
     /// Aborts the current frame without submitting GPU work.
     /// Closes the command list and resets internal state so BeginFrame can be called again.
@@ -352,6 +345,9 @@ public:
     // convert pixel coordinates directly into the final triangle buffer.
     void AddIndexedTrianglesPreTransformed(const void* vertices, uint32_t vertexCount,
         const uint32_t* indices, uint32_t indexCount, float positionScale);
+    bool SupportsStrokeMeshBatches() const { return strokeMeshPSO_.Get() != nullptr; }
+    void AddStrokeMeshInstances(const std::shared_ptr<const D3D12StrokeMesh>& mesh,
+        const std::vector<D3D12StrokeMeshInstance>& instances, float positionScale);
 
     /// Stencil-then-cover path fill (solid color brush). Uses the current
     /// transform stack + dpiScale to project local-space verts into pixels
@@ -892,8 +888,6 @@ private:
     // reference it). readbackFenceEvent_ is a dedicated auto-reset event so
     // FetchBackBufferReadback never races the frame path's fenceEvent_.
     bool RecordBackBufferReadbackCopy();
-    void RestoreCompositionLogicalFrame();
-    bool RecordCompositionResizePlacementCopy();
     bool readbackPending_ = false;
     bool readbackReady_ = false;
     ComPtr<ID3D12Resource> readbackBuffer_;
@@ -1070,22 +1064,8 @@ private:
     ComPtr<ID3D12PipelineState> textPSO_;
     ComPtr<ID3D12PipelineState> textSmoothPSO_;   // deformed text: bilinear atlas sampling
     ComPtr<ID3D12PipelineState> bitmapPSO_;
-    ComPtr<ID3D12PipelineState> copyBlendPSO_;  // SDF rect with copy blend (no alpha blending)
     ComPtr<ID3D12PipelineState> trianglePSO_;  // flat-shaded triangle fill
-
-    // Compiled shaders (cached)
-    ComPtr<ID3DBlob> sdfRectVS_;
-    ComPtr<ID3DBlob> sdfRectPS_;
-    ComPtr<ID3DBlob> coverageRectVS_;
-    ComPtr<ID3DBlob> coverageRectPS_;
-    ComPtr<ID3DBlob> textVS_;
-    ComPtr<ID3DBlob> textPS_;
-    ComPtr<ID3DBlob> textSmoothPS_;   // bilinear variant of the text PS (deformed text)
-    ComPtr<ID3DBlob> bitmapVS_;
-    ComPtr<ID3DBlob> bitmapPS_;
-    ComPtr<ID3DBlob> triangleVS_;
-    ComPtr<ID3DBlob> trianglePS_;
-    ComPtr<ID3DBlob> customEffectVS_;
+    ComPtr<ID3D12PipelineState> strokeMeshPSO_;
 
     // ── Stencil-then-cover path renderer ────────────────────────────────
     // Architecture mirrors docs/reference/pure_d3d12_path_renderer.h, with
@@ -1205,6 +1185,16 @@ private:
     std::vector<GlyphQuadInstance> textInstances_;
     std::vector<BitmapQuadInstance> bitmapInstances_;
     std::vector<TriangleVertex> triangleVertices_;
+    struct StrokeMeshUpload {
+        std::shared_ptr<const D3D12StrokeMesh> mesh;
+        size_t vertexOffset = 0;
+        size_t indexOffset = 0;
+    };
+    std::vector<StrokeMeshUpload> strokeMeshUploads_;
+    std::unordered_map<const D3D12StrokeMesh*, uint32_t> strokeMeshUploadIndices_;
+    std::vector<D3D12StrokeMeshInstance> strokeMeshInstances_;
+    size_t strokeMeshInstanceByteOffset_ = 0;
+    void ClearStrokeMeshDraws();
     void RecordRectBatch(uint32_t startInstance, uint32_t instanceCount, DrawBatchType type);
     void RecordTriangleBatch(uint32_t startVertex, uint32_t vertexCount);
     std::vector<DrawBatch> batches_;
@@ -1282,23 +1272,6 @@ private:
     UINT pendingLogicalResizeWidth_ = 0;
     UINT pendingLogicalResizeHeight_ = 0;
     bool logicalResizePending_ = false;
-    bool compositionAnchorRight_ = false;
-    bool compositionAnchorBottom_ = false;
-    UINT compositionSurfaceWidth_ = 0;
-    UINT compositionSurfaceHeight_ = 0;
-    bool compositionLogicalFrameUpdated_ = false;
-    bool compositionResizePlacementRecorded_ = false;
-    // One shared default-heap copy surface is safe because every use is ordered
-    // on the same D3D12 command queue. It is capacity-sized once and reused
-    // throughout the modal resize instead of reallocating on every WM_SIZE.
-    ComPtr<ID3D12Resource> compositionResizeScratch_;
-    UINT compositionResizeScratchWidth_ = 0;
-    UINT compositionResizeScratchHeight_ = 0;
-    D3D12_RESOURCE_STATES compositionResizeScratchState_ =
-        D3D12_RESOURCE_STATE_COPY_DEST;
-    UINT compositionResizeScratchContentWidth_ = 0;
-    UINT compositionResizeScratchContentHeight_ = 0;
-    bool compositionResizeScratchContentValid_ = false;
     bool inFrame_ = false;
     // [JALIUM-921 diagnostic] True while commandList_ is actually open (recording),
     // tracked independently of inFrame_. inFrame_ is set late in BeginFrame (after

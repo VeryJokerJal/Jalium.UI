@@ -1,6 +1,7 @@
 // Manages the lifecycle of a language server process (spawn, restart, shutdown).
 
 using System.Diagnostics;
+using System.Text.Json.Serialization.Metadata;
 
 namespace Jalium.UI.Controls.Editor.LanguageServer.Client;
 
@@ -40,6 +41,12 @@ public sealed class LanguageServerConfig
     public object? InitializationOptions { get; set; }
 
     /// <summary>
+    /// Optional generated JSON metadata for application-specific initialization
+    /// options and command arguments. Protocol types are provided by Jalium.
+    /// </summary>
+    public IJsonTypeInfoResolver? JsonTypeInfoResolver { get; set; }
+
+    /// <summary>
     /// Whether to auto-restart if the server crashes.
     /// </summary>
     public bool AutoRestart { get; set; } = true;
@@ -58,8 +65,6 @@ public sealed class LanguageServerConfig
 /// <summary>
 /// Manages the lifecycle of a language server child process.
 /// </summary>
-[System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("Constructs JsonRpcConnection which uses System.Text.Json reflection.")]
-[System.Diagnostics.CodeAnalysis.RequiresDynamicCode("Constructs JsonRpcConnection which uses System.Text.Json runtime code generation.")]
 internal sealed class LanguageServerProcess : IAsyncDisposable
 {
     private readonly LanguageServerConfig _config;
@@ -138,7 +143,8 @@ internal sealed class LanguageServerProcess : IAsyncDisposable
 
             _connection = new JsonRpcConnection(
                 _process.StandardOutput.BaseStream,
-                _process.StandardInput.BaseStream);
+                _process.StandardInput.BaseStream,
+                _config.JsonTypeInfoResolver);
 
             return _connection;
         }

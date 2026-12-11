@@ -155,7 +155,28 @@ public static class ThemeManager
     /// Delegate for loading XAML content from a stream.
     /// Set by the Jalium.UI.Xaml assembly via ModuleInitializer to avoid circular dependency.
     /// </summary>
-    public static Func<Stream, string, Assembly, ResourceDictionary?>? XamlLoader { get; set; }
+    private static Func<Stream, string, Assembly, ResourceDictionary?>? _xamlLoader;
+
+    public static Func<Stream, string, Assembly, ResourceDictionary?>? XamlLoader
+    {
+        [RequiresUnreferencedCode("Raw XAML streams require registered runtime element/static-owner types and preserved binding-model members. Use generated theme dictionaries for the metadata-complete framework path.")]
+        get => _xamlLoader;
+        set
+        {
+            _xamlLoader = value;
+            // Preserve the public loader override contract. A custom loader sees
+            // the same empty stream and fixed framework path as before. The XAML
+            // module replaces this adapter with its prebuilt-only implementation.
+            PrebuiltThemeLoader = value == null ? null : (source, assembly) =>
+            {
+                using var stream = new MemoryStream();
+                return value(stream, source, assembly);
+            };
+        }
+    }
+
+    /// <summary>Materializes generated framework dictionaries without a runtime XML fallback.</summary>
+    internal static Func<string, Assembly, ResourceDictionary?>? PrebuiltThemeLoader { get; set; }
 
     /// <summary>
     /// Optional platform-specific resolver for the system accent color.
@@ -211,12 +232,9 @@ public static class ThemeManager
     /// </summary>
     /// <param name="app">The application instance.</param>
     /// <remarks>
-    /// Reflective lookups inside the helper methods (<see cref="EnsureXamlLoaderRegistered"/>,
-    /// <see cref="EnsurePlatformIntegrationLoaded"/>, <see cref="TryRegisterTypeResolver"/>) are
-    /// covered by <see cref="DynamicDependencyAttribute"/> which preserves the targeted types
-    /// for the trimmer.
+    /// The bootstrap helpers use constant assembly-qualified type names and an
+    /// exact public Initialize method lookup, which the trimmer can resolve.
     /// </remarks>
-    [SuppressMessage("Trimming", "IL2026:Public bootstrap cannot itself declare RequiresUnreferencedCode (consumers' Application subclass ctors would need it). Reflective sub-routines are protected by DynamicDependency.", Justification = ".NET AOT bootstrap pattern.")]
     public static void Initialize(Application app)
     {
         ArgumentNullException.ThrowIfNull(app);
@@ -251,7 +269,7 @@ public static class ThemeManager
             return;
         }
 
-        if (XamlLoader == null)
+        if (PrebuiltThemeLoader == null)
         {
             // XamlLoader not registered yet - Jalium.UI.Xaml module initializer hasn't run.
             // This will be retried when the Xaml assembly is first accessed.
@@ -498,25 +516,22 @@ public static class ThemeManager
     /// MergedDictionary lookup.
     /// </para>
     /// </remarks>
-    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "The bootstrap type and loader methods are preserved by EnsureXamlLoaderRegistered's DynamicDependency; standard hosts register the AOT-safe loader directly.")]
     internal static ResourceDictionary LoadControlThemeDictionary(string source)
     {
         EnsureXamlLoaderRegistered();
-        using var stream = new MemoryStream();
-        return XamlLoader?.Invoke(stream, source, ControlsAssembly)
+        return PrebuiltThemeLoader?.Invoke(source, ControlsAssembly)
             ?? throw new InvalidOperationException($"The built-in control theme '{source}' could not be loaded.");
     }
 
     private static ResourceDictionary? LoadGenericTheme()
     {
-        if (XamlLoader == null)
+        if (PrebuiltThemeLoader == null)
         {
             return null;
         }
 
         const string slashPath = "Themes/Generic.jalxaml";
-        using var emptyStream = new MemoryStream();
-        return XamlLoader(emptyStream, slashPath, ControlsAssembly);
+        return PrebuiltThemeLoader(slashPath, ControlsAssembly);
     }
 
     /// <summary>
@@ -1038,43 +1053,22 @@ public static class ThemeManager
     /// deterministic across all hosts (Debug/Release, AOT, hot-reload).
     /// Failure is silent — the framework simply keeps its defaults.
     /// </summary>
-    [DynamicDependency(DynamicallyAccessedMemberTypes.PublicMethods,
-        DesktopBootstrapTypeName, DesktopAssemblyName)]
-    [UnconditionalSuppressMessage("Trimming", "IL2035:UnresolvedAssembly",
-        Justification = "Jalium.UI.Desktop is an optional Windows integration package and is intentionally absent from Linux-only deployments.")]
-    [RequiresUnreferencedCode("Reflectively resolves the desktop bootstrap type and its public Initialize() method via Assembly.GetType. The type is preserved by the DynamicDependency above when the assembly is present.")]
     private static void EnsurePlatformIntegrationLoaded()
     {
         if (SystemAccentResolver != null)
             return;
 
-        Assembly? desktopAssembly = AppDomain.CurrentDomain
-            .GetAssemblies()
-            .FirstOrDefault(a => string.Equals(a.GetName().Name, DesktopAssemblyName, StringComparison.Ordinal));
-
-        if (desktopAssembly == null)
-        {
-            try
-            {
-                desktopAssembly = Assembly.Load(new AssemblyName(DesktopAssemblyName));
-            }
-            catch
-            {
-                // Platform package isn't in the deployment — fine, we keep defaults.
-                return;
-            }
-        }
-
         try
         {
-            var bootstrapType = desktopAssembly.GetType(DesktopBootstrapTypeName, throwOnError: false);
+            var bootstrapType = Type.GetType(DesktopBootstrapTypeName + ", " + DesktopAssemblyName,
+                throwOnError: false);
             var initializeMethod = bootstrapType?.GetMethod(
                 "Initialize",
                 BindingFlags.Public | BindingFlags.Static,
                 binder: null,
                 types: Type.EmptyTypes,
                 modifiers: null);
-            initializeMethod?.Invoke(null, null);
+            initializeMethod?.CreateDelegate<Action>()();
         }
         catch
         {
@@ -1083,50 +1077,25 @@ public static class ThemeManager
         }
     }
 
-    [DynamicDependency(DynamicallyAccessedMemberTypes.PublicMethods | DynamicallyAccessedMemberTypes.NonPublicMethods,
-        ThemeLoaderTypeName, XamlAssemblyName)]
-    [RequiresUnreferencedCode("Reflectively resolves ThemeLoader and its Initialize/LoadResourceDictionaryFromStream/LoadStartupObjectFromUri methods via Assembly.GetType. The type is preserved by the DynamicDependency above.")]
     private static void EnsureXamlLoaderRegistered()
     {
-        if (XamlLoader != null)
+        if (PrebuiltThemeLoader != null)
         {
             return;
         }
 
         try
         {
-            var xamlAssembly = AppDomain.CurrentDomain
-                .GetAssemblies()
-                .FirstOrDefault(a => string.Equals(a.GetName().Name, XamlAssemblyName, StringComparison.Ordinal))
-                ?? Assembly.Load(new AssemblyName(XamlAssemblyName));
-
-            var themeLoaderType = xamlAssembly.GetType(ThemeLoaderTypeName, throwOnError: false);
-            var initializeMethod = themeLoaderType?.GetMethod("Initialize", BindingFlags.Public | BindingFlags.Static);
-            initializeMethod?.Invoke(null, null);
-
-            if (XamlLoader == null && themeLoaderType != null)
-            {
-                var loadMethod = themeLoaderType.GetMethod(
-                    "LoadResourceDictionaryFromStream",
-                    BindingFlags.NonPublic | BindingFlags.Static);
-
-                if (loadMethod != null)
-                {
-                    XamlLoader = loadMethod.CreateDelegate<Func<Stream, string, Assembly, ResourceDictionary?>>();
-                }
-
-                var startupLoaderMethod = themeLoaderType.GetMethod(
-                    "LoadStartupObjectFromUri",
-                    BindingFlags.NonPublic | BindingFlags.Static);
-
-                if (Application.StartupObjectLoader == null && startupLoaderMethod != null)
-                {
-                    Application.StartupObjectLoader =
-                        startupLoaderMethod.CreateDelegate<Func<Application, Uri, object?>>();
-                }
-            }
-
-            TryRegisterTypeResolver(xamlAssembly);
+            // A constant Type.GetType lookup lets the linker retain exactly the
+            // supported bootstrap entry point. That method registers all loader
+            // and type-resolver callbacks directly; no private-method probing or
+            // partial registration is needed if initialization fails.
+            var themeLoaderType = Type.GetType(ThemeLoaderTypeName + ", " + XamlAssemblyName,
+                throwOnError: false);
+            var initializeMethod = themeLoaderType?.GetMethod("Initialize",
+                BindingFlags.Public | BindingFlags.Static, binder: null,
+                types: Type.EmptyTypes, modifiers: null);
+            initializeMethod?.CreateDelegate<Action>()();
         }
         catch (Exception)
         {
@@ -1191,35 +1160,6 @@ public static class ThemeManager
             return;
 
         CurrentTheme = variant;
-    }
-
-    [DynamicDependency(DynamicallyAccessedMemberTypes.NonPublicProperties, typeof(global::Jalium.UI.TypeResolver))]
-    [DynamicDependency(DynamicallyAccessedMemberTypes.PublicMethods, "Jalium.UI.Markup.XamlTypeRegistry", XamlAssemblyName)]
-    [RequiresUnreferencedCode("Reflectively resolves TypeResolver and XamlTypeRegistry members via Assembly.GetType. Both types are preserved by the DynamicDependency above.")]
-    private static void TryRegisterTypeResolver(Assembly xamlAssembly)
-    {
-        try
-        {
-            var typeResolverType = typeof(Application).Assembly.GetType("Jalium.UI.TypeResolver", throwOnError: false);
-            var resolveTypeByNameProperty = typeResolverType?.GetProperty(
-                "ResolveTypeByName",
-                BindingFlags.NonPublic | BindingFlags.Static);
-            var xamlTypeRegistryType = xamlAssembly.GetType("Jalium.UI.Markup.XamlTypeRegistry", throwOnError: false);
-            var getTypeMethod = xamlTypeRegistryType?.GetMethod("GetType", BindingFlags.Public | BindingFlags.Static);
-
-            if (resolveTypeByNameProperty == null || getTypeMethod == null)
-                return;
-
-            var existingResolver = resolveTypeByNameProperty.GetValue(null);
-            if (existingResolver != null)
-                return;
-
-            var resolver = getTypeMethod.CreateDelegate<Func<string, Type?>>();
-            resolveTypeByNameProperty.SetValue(null, resolver);
-        }
-        catch (Exception)
-        {
-        }
     }
 
     private static Color GetCommandForeground(Color accent, bool darkTheme)

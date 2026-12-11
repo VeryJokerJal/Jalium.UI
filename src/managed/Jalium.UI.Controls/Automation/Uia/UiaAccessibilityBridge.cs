@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.Marshalling;
 using Jalium.UI.Automation;
+using Jalium.UI.Media;
 
 namespace Jalium.UI.Controls.Automation.Uia;
 
@@ -46,11 +47,12 @@ internal static unsafe class UiaComInterop
 /// Inspect, a translation/OCR tool such as Qwen/Tongyi) can never crash the process.
 /// </para>
 /// </remarks>
-internal static class UiaAccessibilityBridge
+internal static partial class UiaAccessibilityBridge
 {
     private static readonly ConditionalWeakTable<AutomationPeer, AutomationPeerProvider> s_providers = new();
     private static readonly object s_windowProvidersGate = new();
     private static readonly Dictionary<nint, HashSet<AutomationPeerProvider>> s_windowProviders = new();
+    private static readonly Dictionary<nint, AutomationPeerProvider> s_windowRoots = new();
     private static readonly bool s_raiseNativeEvents = IsEnvironmentEnabled("JALIUM_UIA_RAISE_EVENTS", defaultValue: true);
 
     /// <summary>
@@ -89,11 +91,19 @@ internal static class UiaAccessibilityBridge
 
     internal static AutomationPeerProvider GetOrCreateProvider(AutomationPeer peer, nint hwnd)
     {
-        var provider = s_providers.GetValue(peer, p => new AutomationPeerProvider(p, hwnd));
+        var provider = s_providers.TryGetValue(peer, out var existing)
+            ? existing
+            : CreateProvider(peer, hwnd);
         provider.EnsureHwnd(hwnd);
         TrackProviderForWindow(provider);
         return provider;
     }
+
+    private static AutomationPeerProvider CreateProvider(AutomationPeer peer, nint hwnd)
+        => s_providers.GetValue(peer, key => new AutomationPeerProvider(key, hwnd)
+        {
+            VisualOwner = FindVisualOwner(key)
+        });
 
     internal static bool TryGetProvider(AutomationPeer peer, out AutomationPeerProvider? provider)
     {
@@ -132,13 +142,15 @@ internal static class UiaAccessibilityBridge
 
         lock (s_windowProvidersGate)
         {
+            if (provider.IsDisconnecting) return;
             if (!s_windowProviders.TryGetValue(hwnd, out var providers))
             {
                 providers = [];
                 s_windowProviders.Add(hwnd, providers);
             }
 
-            providers.Add(provider);
+            if (providers.Add(provider))
+                TrackVisualOwner(provider);
         }
     }
 
@@ -155,8 +167,11 @@ internal static class UiaAccessibilityBridge
         HashSet<AutomationPeerProvider>? providers;
         lock (s_windowProvidersGate)
         {
+            s_windowRoots.Remove(hwnd);
             if (!s_windowProviders.Remove(hwnd, out providers))
                 return;
+            foreach (var provider in providers)
+                UntrackVisualOwner(provider);
         }
 
         foreach (var provider in providers)
@@ -179,6 +194,9 @@ internal static class UiaAccessibilityBridge
         {
             var pProvider = provider.GetOrCreateProviderPointer();
             if (pProvider == nint.Zero) return nint.Zero;
+
+            lock (s_windowProvidersGate)
+                s_windowRoots[hwnd] = provider;
 
             var result = UiaNativeMethods.UiaReturnRawElementProvider(hwnd, wParam, lParam, pProvider);
             AutomationPeer.EventSink ??= new UiaAutomationEventSink();
@@ -426,6 +444,9 @@ internal static class UiaAccessibilityBridge
 
 internal sealed class UiaAutomationEventSink : IAutomationEventSink
 {
+    public void OnVisualRemoved(Visual visual, Visual previousParent)
+        => UiaAccessibilityBridge.QueueDetachedVisual(visual, previousParent);
+
     public void OnAutomationEventRaised(AutomationPeer peer, AutomationEvents eventId)
         => UiaAccessibilityBridge.RaiseAutomationEvent(peer, eventId);
 

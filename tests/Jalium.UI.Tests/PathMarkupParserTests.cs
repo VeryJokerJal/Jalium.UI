@@ -42,6 +42,28 @@ public class PathMarkupParserTests
     }
 
     [Fact]
+    public void ParsedLinesRetainTheirLocalPointsAndDefaultStrokeAfterFreezing()
+    {
+        var geometry = PathMarkupParser.Parse("M0,0 H3 V5 L7,11");
+        geometry.Freeze();
+        var clone = geometry.Clone();
+        var endpoints = new[] { new Point(3, 0), new Point(3, 5), new Point(7, 11) };
+
+        for (int i = 0; i < endpoints.Length; i++)
+        {
+            var line = Assert.IsType<LineSegment>(geometry.Figures[0].Segments[i]);
+            var clonedLine = Assert.IsType<LineSegment>(clone.Figures[0].Segments[i]);
+            Assert.True(line.IsFrozen);
+            Assert.True(line.IsStroked);
+            Assert.Equal(endpoints[i], line.Point);
+            Assert.Same(DependencyProperty.UnsetValue, line.ReadLocalValue(PathSegment.IsStrokedProperty));
+            Assert.Equal(endpoints[i], Assert.IsType<Point>(line.ReadLocalValue(LineSegment.PointProperty)));
+            Assert.Equal(endpoints[i], clonedLine.Point);
+            Assert.False(clonedLine.IsFrozen);
+        }
+    }
+
+    [Fact]
     public void Parse_MoveAndLine_Relative()
     {
         var fig = SingleFigure("m1,2 l3,4");

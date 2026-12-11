@@ -1,14 +1,16 @@
-using System.Reflection;
 using Jalium.UI.Controls;
 using Jalium.UI.Media;
 using Jalium.UI.Styling;
 
 namespace Jalium.UI.Tests;
 
-public class CssTimePickerBoxTests
+public class CssTimePickerBoxTests : IDisposable
 {
+    public CssTimePickerBoxTests() => ScrollBarTemplateTestHelper.Register();
+    public void Dispose() => ScrollBarTemplateTestHelper.Reset();
+
     [Fact]
-    public void CssBackground_UsesContentBoxAndIncludesHeader()
+    public void CssBackground_UsesInputContentBoxBelowHeader()
     {
         var picker = DirectPicker();
         picker.Header = "A";
@@ -21,8 +23,12 @@ public class CssTimePickerBoxTests
         CssBorderRadiusTests.Layout(picker, 80, 80);
 
         var pixels = CssBorderRadiusTests.Pixels(picker, 80, 80);
-        Assert.Equal((byte)0, Channel(pixels, 10, 30, 3));
-        Assert.Equal((byte)255, Channel(pixels, 30, 15, 0));
+        var input = Assert.IsType<Border>(picker.FindName("PART_InputBorder"));
+        var header = Assert.IsType<ContentPresenter>(picker.FindName("PART_Header"));
+        var inputTop = ((Point)input.TransformToAncestor(picker)).Y;
+        Assert.True(inputTop >= header.ActualHeight);
+        Assert.Equal((byte)0, Channel(pixels, 10, (int)inputTop + 15, 3));
+        Assert.Equal((byte)255, Channel(pixels, 30, (int)inputTop + 15, 0));
         Assert.True(Channel(pixels, 50, 63, 2) > 100);
         Assert.True(Channel(pixels, 65, 63, 1) > 100);
     }
@@ -42,7 +48,7 @@ public class CssTimePickerBoxTests
     }
 
     [Fact]
-    public void CssEdges_InsetHeaderAndClockButton()
+    public void CssEdges_InsetClockGlyphWithoutMovingHeaderIntoInput()
     {
         var picker = DirectPicker();
         picker.Header = "A";
@@ -50,15 +56,16 @@ public class CssTimePickerBoxTests
         Css.SetStyle(picker, "border:8px solid transparent;padding:4px");
         CssBorderRadiusTests.Layout(picker, 80, 80);
 
-        var drawing = new TextOriginContext();
-        picker.Render(drawing);
-        var header = Assert.Single(drawing.Texts, entry => entry.Text == "A");
-        Assert.Equal(new Point(12, 12), header.Origin);
-        var button = ButtonRect(picker);
-        Assert.Equal(36, button.X);
-        Assert.Equal(32, button.Width);
-        Assert.True(button.Y > 12);
-        Assert.True(button.Bottom <= 68);
+        var header = Assert.IsType<ContentPresenter>(picker.FindName("PART_Header"));
+        Assert.Equal(new Point(0, 0), (Point)header.TransformToAncestor(picker));
+        var input = Assert.IsType<Border>(picker.FindName("PART_InputBorder"));
+        Assert.Equal(new Thickness(8), input.BorderThickness);
+        Assert.Equal(new Thickness(4), input.Padding);
+        var glyph = ClockRect(picker);
+        Assert.Equal(48, glyph.X);
+        Assert.Equal(16, glyph.Width);
+        Assert.True(glyph.Y >= ((Point)input.TransformToAncestor(picker)).Y + 12);
+        Assert.True(glyph.Bottom <= 68);
     }
 
     [Fact]
@@ -83,30 +90,32 @@ public class CssTimePickerBoxTests
     public void RemovingCssEdges_RestoresNativeClockButtonPosition()
     {
         var picker = DirectPicker();
+        CssBorderRadiusTests.Layout(picker, 80, 60);
+        var original = ClockRect(picker);
         Css.SetStyle(picker, "border:8px solid transparent;padding:4px");
         CssBorderRadiusTests.Layout(picker, 80, 60);
-        picker.Render(new TextOriginContext());
-        Assert.Equal(36, ButtonRect(picker).X);
+        Assert.Equal(48, ClockRect(picker).X);
 
         Css.SetStyle(picker, string.Empty);
         CssBorderRadiusTests.Layout(picker, 80, 60);
-        picker.Render(new TextOriginContext());
-        Assert.Equal(48, ButtonRect(picker).X);
-        Assert.Equal(0, ButtonRect(picker).Y);
+        Assert.Equal(original, ClockRect(picker));
     }
 
     private static TimePicker DirectPicker() => new()
     {
         Foreground = Brushes.Transparent,
         PlaceholderText = string.Empty,
+        MinWidth = 0,
+        MinHeight = 0,
+        CornerRadius = new CornerRadius(0),
     };
 
-    private static Rect ButtonRect(TimePicker picker)
+    private static Rect ClockRect(TimePicker picker)
     {
-        var field = typeof(TimePicker).GetField("_dropdownButtonRect",
-            BindingFlags.Instance | BindingFlags.NonPublic);
-        Assert.NotNull(field);
-        return Assert.IsType<Rect>(field!.GetValue(picker));
+        var input = Assert.IsType<Border>(picker.FindName("PART_InputBorder"));
+        var grid = Assert.IsType<Grid>(input.Child);
+        var glyph = Assert.Single(grid.Children.OfType<Jalium.UI.Shapes.Path>());
+        return new Rect((Point)glyph.TransformToAncestor(picker), glyph.RenderSize);
     }
 
     private sealed class TextOriginContext : DrawingContextAdapter

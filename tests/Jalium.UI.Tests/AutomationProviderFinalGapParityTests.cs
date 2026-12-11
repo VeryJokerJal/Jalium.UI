@@ -155,7 +155,9 @@ public sealed class AutomationProviderFinalGapParityTests
         Assert.Single(table.GetColumnHeaders());
         Assert.Single(table.GetRowHeaders());
 
-        AutomationPeer rowPeer = Assert.Single(peer.GetChildren());
+        var children = peer.GetChildren();
+        AutomationPeer rowPeer = Assert.Single(children.OfType<DataGridItemAutomationPeer>());
+        Assert.Single(children.Where(child => child.GetAutomationControlType() == AutomationControlType.HeaderItem));
         var selectionItem = Assert.IsAssignableFrom<Raw.ISelectionItemProvider>(
             rowPeer.GetPattern(PatternInterface.SelectionItem));
         Assert.True(selectionItem.IsSelected);

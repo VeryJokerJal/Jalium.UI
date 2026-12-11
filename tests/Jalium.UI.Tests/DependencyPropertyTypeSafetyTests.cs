@@ -138,6 +138,23 @@ public sealed class DependencyPropertyTypeSafetyTests
     }
 
     [Fact]
+    public void NullableProperty_DefaultReadsDoNotAllocate()
+    {
+        var target = new TypeSafeTarget();
+        var property = TypeSafeTarget.NullableCountProperty;
+        Assert.Null(target.GetValue(property));
+
+        object? value = null;
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 10_000; i++)
+            value = target.GetValue(property);
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Null(value);
+        Assert.Equal(0L, allocated);
+    }
+
+    [Fact]
     public void TransitionProperty_DefaultCollection_IsTypeSafeAndPerElement()
     {
         Assert.Null(UIElement.TransitionPropertyProperty.DefaultMetadata.DefaultValue);

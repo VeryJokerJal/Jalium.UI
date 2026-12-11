@@ -1180,7 +1180,7 @@ public class DependencyObject : DispatcherObject
         ArgumentNullException.ThrowIfNull(dp);
 
         if (_optionalState?.Bindings?.ContainsKey(dp) == true)
-            ClearValueCore(dp);
+            ClearValueCore(dp, clearBinding: true);
     }
 
     // Replacing an expression keeps its last target value until the new
@@ -1308,14 +1308,21 @@ public class DependencyObject : DispatcherObject
         ClearValueCore(dp);
     }
 
-    private void ClearValueCore(DependencyProperty dp, bool replaceResourceReference = true)
+    private void ClearValueCore(DependencyProperty dp, bool replaceResourceReference = true, bool clearBinding = false)
     {
         CheckSealedAccess();
         if (replaceResourceReference) ClearLocalResourceReference(dp);
         var bindingLayer = _optionalState?.Bindings?.GetValueOrDefault(dp)?.TargetValueLayer;
-        DetachBinding(dp);
-        if (bindingLayer is { } layer)
-            ClearLayerValue(dp, layer, allowAutoTransition: false);
+        // ClearValue removes the local slot, including a local expression.
+        // A template/style expression belongs to its own lower-precedence
+        // layer and must become visible again after a local override is cleared.
+        // ClearBinding explicitly removes that expression and its layer too.
+        if (clearBinding || bindingLayer is null)
+        {
+            DetachBinding(dp);
+            if (bindingLayer is { } layer)
+                ClearLayerValue(dp, layer, allowAutoTransition: false);
+        }
         MutateValue(
             dp,
             ValueMutation.ForClearLocal(),

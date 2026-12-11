@@ -16,6 +16,7 @@ public sealed class DevToolsPropertyGroupTemplateTests
     public void CategoryRowsCountAlternationAndPaletteAreTemplateOwned()
     {
         using var source = new Models(); var group = new DevToolsPropertyGroup { Category = DevToolsPropertyCategory.Layout, ItemsSource = source.Items };
+        Assert.Null(group.ItemContainerGenerator.ContainerFromIndex(0));
         Layout(group); var rows = Rows(group); Assert.Equal(3, rows.Length);
         Assert.Equal(HorizontalAlignment.Stretch, group.HorizontalContentAlignment);
         Assert.Equal(source.Items, rows.Select(row => row.Model)); Assert.Equal(new[] { false, true, false }, rows.Select(row => row.IsAlternate));

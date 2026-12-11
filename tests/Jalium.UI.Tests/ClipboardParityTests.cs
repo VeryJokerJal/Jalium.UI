@@ -32,6 +32,7 @@ public sealed class ClipboardParityTests
         AssertMethod(nameof(Clipboard.SetAudio), typeof(void), typeof(Stream));
         AssertMethod(nameof(Clipboard.SetData), typeof(void), typeof(string), typeof(object));
         AssertGenericMethod(nameof(Clipboard.SetDataAsJson), typeof(void), parameterCount: 2);
+        AssertGenericMethod(nameof(Clipboard.SetDataAsJson), typeof(void), parameterCount: 3);
         AssertMethod(nameof(Clipboard.SetDataObject), typeof(void), typeof(object));
 
         var copyOverload = AssertMethod(
@@ -45,8 +46,17 @@ public sealed class ClipboardParityTests
         AssertMethod(nameof(Clipboard.SetImage), typeof(void), typeof(BitmapSource));
         AssertMethod(nameof(Clipboard.SetText), typeof(void), typeof(string));
         AssertMethod(nameof(Clipboard.SetText), typeof(void), typeof(string), typeof(TextDataFormat));
-        Assert.Equal(2, typeof(Clipboard).GetMethods(BindingFlags.Public | BindingFlags.Static)
-            .Count(method => method.Name == nameof(Clipboard.TryGetData) && method.IsGenericMethodDefinition));
+        var typedReaders = typeof(Clipboard).GetMethods(BindingFlags.Public | BindingFlags.Static)
+            .Where(method => method.Name == nameof(Clipboard.TryGetData) && method.IsGenericMethodDefinition).ToArray();
+        Assert.Equal(3, typedReaders.Length);
+        var metadataReader = Assert.Single(typedReaders.Where(method =>
+            method.GetParameters() is { Length: 3 } parameters &&
+            parameters[1].ParameterType.IsGenericType &&
+            parameters[1].ParameterType.GetGenericTypeDefinition() ==
+                typeof(System.Text.Json.Serialization.Metadata.JsonTypeInfo<>)));
+        Assert.Equal(typeof(bool), metadataReader.ReturnType);
+        Assert.Equal(typeof(string), metadataReader.GetParameters()[0].ParameterType);
+        Assert.True(metadataReader.GetParameters()[2].IsOut);
 
         Assert.Null(typeof(Clipboard).Assembly.GetType(
             "Jalium.UI.Controls.Clipboard", throwOnError: false));

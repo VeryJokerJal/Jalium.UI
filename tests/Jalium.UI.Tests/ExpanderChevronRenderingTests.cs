@@ -100,9 +100,10 @@ public sealed class ExpanderChevronRenderingTests
         using var window = new HiddenNativeWindow(ChevronFixture.Size, ChevronFixture.Size);
         using var context = new RenderContext(backend, GpuPreference.Auto, engine);
         using var target = context.CreateRenderTarget(window.Hwnd, ChevronFixture.Size, ChevronFixture.Size);
+        Assert.Equal(engine, target.RenderingEngine);
         target.SetDpi(96, 96);
 
-        foreach (var angle in new[] { 0d, 45d, 90d })
+        foreach (var angle in new[] { 0d, 30d, 45d, 60d, 90d })
         {
             fixture.Arrow.RenderTransformOrigin = new Point(0.5, 0.5);
             fixture.Arrow.RenderTransform = new RotateTransform(angle);

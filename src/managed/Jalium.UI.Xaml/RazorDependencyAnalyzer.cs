@@ -37,7 +37,7 @@ internal static class RazorExpressionAnalyzer
         if (RazorExpressionRegistry.TryGetMetadata(expression, out var metadata))
         {
             var rootsFromMetadata = metadata.Dependencies
-                .Select(RazorCSharpDependencyAnalyzer.GetRootIdentifier)
+                .Select(RazorDependencyPath.GetRootIdentifier)
                 .Where(static id => !string.IsNullOrWhiteSpace(id))
                 .Distinct(StringComparer.Ordinal)
                 .ToArray();

@@ -24,10 +24,17 @@ public sealed class DevToolsLayoutProfilerTemplateTests
         Assert.False(view.HasStats); Assert.False(view.HasInvalidations);
         Assert.Equal(Visibility.Visible, Part<TextBlock>(view, "PART_StatsEmpty").Visibility);
         Assert.Equal(Visibility.Collapsed, Part<ListBox>(view, "PART_StatsList").Visibility);
-        Assert.Equal("Start recording", Part<DevToolsActionButton>(view, "PART_RecordButton").Label);
+        var recordButton = Part<DevToolsActionButton>(view, "PART_RecordButton");
+        Assert.Equal("Start recording", recordButton.Label);
+        Assert.Equal(DevToolsIconKind.Record, Part<DevToolsIcon>(recordButton, "PART_VectorIcon").Kind);
+        Assert.Equal(DevToolsIconKind.Reset, Part<DevToolsActionButton>(view, "PART_ResetButton").IconKind);
+        Assert.Equal(DevToolsIconKind.StackTrace, Part<DevToolsActionButton>(view, "PART_StackButton").IconKind);
+        Assert.Equal(DevToolsIconKind.Sort, Part<DevToolsActionButton>(view, "PART_SortButton").IconKind);
         view.IsRecording = true; view.IsStackCaptureEnabled = true; view.FooterText = "+4 more elements tracked";
         view.SortMode = DevToolsLayoutSortMode.Arrange;
-        Assert.Equal("Stop recording", Part<DevToolsActionButton>(view, "PART_RecordButton").Label);
+        Assert.Equal("Stop recording", recordButton.Label);
+        Assert.Equal(DevToolsIconKind.Stop, Part<DevToolsIcon>(recordButton, "PART_VectorIcon").Kind);
+        Assert.Equal(DevToolsButtonVariant.Danger, recordButton.Variant);
         Assert.Equal("REC", Part<DevToolsTag>(view, "PART_RecordingTag").Text);
         Assert.True(Part<DevToolsActionButton>(view, "PART_StackButton").IsActive);
         Assert.Equal("Sort: Arrange µs", Part<DevToolsActionButton>(view, "PART_SortButton").Label);
@@ -36,7 +43,9 @@ public sealed class DevToolsLayoutProfilerTemplateTests
         Assert.Equal("Sort: Invalidations", Part<DevToolsActionButton>(view, "PART_SortButton").Label);
         view.SortMode = DevToolsLayoutSortMode.Measure; view.IsRecording = false; view.FooterText = "";
         Assert.Equal("Sort: Measure µs", Part<DevToolsActionButton>(view, "PART_SortButton").Label);
-        Assert.Equal("Start recording", Part<DevToolsActionButton>(view, "PART_RecordButton").Label);
+        Assert.Equal("Start recording", recordButton.Label);
+        Assert.Equal(DevToolsIconKind.Record, Part<DevToolsIcon>(recordButton, "PART_VectorIcon").Kind);
+        Assert.Equal(DevToolsButtonVariant.Primary, recordButton.Variant);
         Assert.Equal(Visibility.Collapsed, Part<TextBlock>(view, "PART_Footer").Visibility);
         Assert.Throws<ArgumentException>(() => view.SortMode = (DevToolsLayoutSortMode)100);
     }
@@ -97,7 +106,14 @@ public sealed class DevToolsLayoutProfilerTemplateTests
         var view = new DevToolsLayoutProfiler { StatsSource = source, RevealCommand = new RelayCommand(value => revealed = value) };
         Layout(view, width);
         var list = Part<ListBox>(view, "PART_StatsList");
-        Assert.True(list.ActualWidth > width - 80, $"The ranking list should fill its card: {list.ActualWidth} / {width}");
+        var panes = Assert.Single(Descendants<DevToolsCaptureGrid>(view));
+        Assert.Equal(width >= 860 ? 2 : 1, panes.Columns);
+        var ranking = Assert.IsType<DevToolsSurface>(panes.Children[0]);
+        var timeline = Assert.IsType<DevToolsSurface>(panes.Children[1]);
+        var rankingEnd = ranking.TranslatePoint(new Point(ranking.ActualWidth, ranking.ActualHeight), panes);
+        var timelineStart = timeline.TranslatePoint(new Point(), panes);
+        Assert.True(panes.Columns == 2 ? timelineStart.X >= rankingEnd.X : timelineStart.Y >= rankingEnd.Y);
+        Assert.InRange(list.ActualWidth, ranking.ActualWidth - 40, ranking.ActualWidth);
         var container = Assert.IsType<ListBoxItem>(list.ItemContainerGenerator.ContainerFromIndex(0));
         var reveal = Descendants<DevToolsActionButton>(container).Single(b => b.Label == "Reveal");
         var origin = reveal.TransformToAncestor(view);
@@ -129,7 +145,9 @@ public sealed class DevToolsLayoutProfilerTemplateTests
         var view = new DevToolsLayoutProfiler { InvalidationSource = source, InvalidationCount = 512 };
         Layout(view);
         var list = Part<ListBox>(view, "PART_InvalidationList");
-        Assert.True(list.ActualWidth > view.ActualWidth - 80);
+        var panes = Assert.Single(Descendants<DevToolsCaptureGrid>(view));
+        var timeline = Assert.IsType<DevToolsSurface>(panes.Children[1]);
+        Assert.InRange(list.ActualWidth, timeline.ActualWidth - 40, timeline.ActualWidth);
         Assert.Equal("512", Part<DevToolsTag>(view, "PART_InvalidationCount").Text);
         var realized = Enumerable.Range(0, 120).Select(list.ItemContainerGenerator.ContainerFromIndex).OfType<ListBoxItem>().ToArray();
         Assert.InRange(realized.Length, 1, 90);

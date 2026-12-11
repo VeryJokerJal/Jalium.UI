@@ -29,7 +29,7 @@ namespace Jalium.UI.Tests;
 /// thumbnail-resolution data for a full-resolution asset, silently.</para>
 /// </remarks>
 [Collection("Application")]
-public sealed class ImageIntrinsicSizeTests
+public sealed class ImageIntrinsicSizeTests : ImageDecoderTestBase
 {
     /// <summary>
     /// The intrinsic size is the canonical decode size and does not move as the bucket climbs.

@@ -2,6 +2,12 @@
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                     xmlns:dev="clr-namespace:Jalium.UI.Controls.DevTools"
                     xmlns:automation="clr-namespace:Jalium.UI.Automation">
+    <Style x:Key="DevTools.StatValue" TargetType="dev:DevToolsTag">
+        <Setter Property="Margin" Value="0,2,0,0" /><Setter Property="HorizontalAlignment" Value="Left" />
+        <Setter Property="Template"><ControlTemplate TargetType="dev:DevToolsTag">
+            <TextBlock Text="{TemplateBinding Text}" Style="{StaticResource DevTools.MonoText}" Foreground="{TemplateBinding Foreground}" FontSize="17" FontWeight="SemiBold" />
+        </ControlTemplate></Setter>
+    </Style>
     <Style x:Key="DevTools.ResourceItem" TargetType="ListBoxItem" BasedOn="{StaticResource DevTools.DiagnosticsItem}">
         <Setter Property="automation:AutomationProperties.Name" Value="{Binding AutomationName}" />
     </Style>
@@ -86,7 +92,7 @@
         <Setter Property="Template"><ControlTemplate TargetType="dev:DevToolsResourcesView">
             <Grid Background="{TemplateBinding Background}">
                 <VisualStateManager.VisualStateGroups>
-                    <VisualStateGroup x:Name="DataStates"><VisualState x:Name="RowsAvailable" /><VisualState x:Name="RowsEmpty"><VisualState.Setters><Setter TargetName="PART_ResourceList" Property="Visibility" Value="Collapsed" /><Setter TargetName="PART_Empty" Property="Visibility" Value="Visible" /></VisualState.Setters></VisualState></VisualStateGroup>
+                    <VisualStateGroup x:Name="DataStates"><VisualState x:Name="RowsAvailable" /><VisualState x:Name="RowsEmpty"><VisualState.Setters><Setter TargetName="PART_ResourceList" Property="Visibility" Value="Collapsed" /><Setter TargetName="PART_EmptyPrompt" Property="Visibility" Value="Visible" /><Setter TargetName="PART_Empty" Property="Visibility" Value="Visible" /></VisualState.Setters></VisualState></VisualStateGroup>
                     <VisualStateGroup x:Name="FilterStates"><VisualState x:Name="AllKeys" /><VisualState x:Name="Filtered"><VisualState.Setters><Setter TargetName="PART_Empty" Property="Text" Value="No matching keys." /></VisualState.Setters></VisualState></VisualStateGroup>
                     <VisualStateGroup x:Name="LayoutStates"><VisualState x:Name="Wide" /><VisualState x:Name="Compact"><VisualState.Setters>
                         <Setter TargetName="PART_FilterTextBox" Property="Grid.ColumnSpan" Value="2" /><Setter TargetName="PART_Actions" Property="Grid.Row" Value="1" /><Setter TargetName="PART_Actions" Property="Grid.Column" Value="0" /><Setter TargetName="PART_Actions" Property="Grid.ColumnSpan" Value="2" /><Setter TargetName="PART_Actions" Property="Margin" Value="0,4,0,0" />
@@ -99,22 +105,39 @@
                         <Grid><Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                             <TextBox Name="PART_FilterTextBox" Text="{Binding FilterText, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource DevTools.TextInput}" PlaceholderText="Filter keys…" MinWidth="0" Margin="0,0,6,0" automation:AutomationProperties.Name="Filter resource keys" />
                             <StackPanel Name="PART_Actions" Grid.Column="1" Orientation="Horizontal">
-                                <dev:DevToolsActionButton Name="PART_WinnersOnly" Label="Winners only" Icon="✓" IsToggle="True" IsActive="{TemplateBinding IsWinnersOnly}" Command="{TemplateBinding ToggleWinnersOnlyCommand}" />
-                                <dev:DevToolsActionButton Name="PART_Refresh" Label="Refresh" Icon="↻" Command="{TemplateBinding RefreshCommand}" CommandParameter="{TemplateBinding FilterText}" />
+                                <dev:DevToolsActionButton Name="PART_WinnersOnly" Label="Winners only" IconKind="Filter" IsToggle="True" IsActive="{TemplateBinding IsWinnersOnly}" Command="{TemplateBinding ToggleWinnersOnlyCommand}" />
+                                <dev:DevToolsActionButton Name="PART_Refresh" Label="Refresh" IconKind="Refresh" Command="{TemplateBinding RefreshCommand}" CommandParameter="{TemplateBinding FilterText}" />
                             </StackPanel>
                         </Grid>
-                        <WrapPanel Grid.Row="1" Margin="0,6,0,0">
-                            <TextBlock Text="Scopes" Style="{StaticResource DevTools.Eyebrow}" Margin="0,0,6,0" /><dev:DevToolsTag Name="PART_ScopeCount" Text="{Binding ScopeCount, RelativeSource={RelativeSource TemplatedParent}}" Foreground="{DynamicResource DevTools.Info}" Margin="0,0,12,0" />
-                            <TextBlock Text="Entries" Style="{StaticResource DevTools.Eyebrow}" Margin="0,0,6,0" /><dev:DevToolsTag Name="PART_KeyCount" Text="{Binding DeclarationCount, RelativeSource={RelativeSource TemplatedParent}}" Margin="0,0,12,0" />
-                            <TextBlock Text="Resolved" Style="{StaticResource DevTools.Eyebrow}" Margin="0,0,6,0" /><dev:DevToolsTag Name="PART_WinnerCount" Text="{Binding WinnerCount, RelativeSource={RelativeSource TemplatedParent}}" Foreground="{DynamicResource DevTools.Success}" />
-                        </WrapPanel>
+                        <UniformGrid Grid.Row="1" Columns="3" ColumnSpacing="6" Margin="0,9,0,0">
+                            <Border Background="{DynamicResource DevTools.SurfaceAlt}" BorderBrush="{DynamicResource DevTools.BorderSubtle}" BorderThickness="1" CornerRadius="5" Padding="7,5">
+                                <StackPanel>
+                                    <TextBlock Text="Scopes" Style="{StaticResource DevTools.MutedText}" FontSize="11" TextTrimming="CharacterEllipsis" />
+                                    <dev:DevToolsTag Name="PART_ScopeCount" Text="{Binding ScopeCount, RelativeSource={RelativeSource TemplatedParent}}" Style="{StaticResource DevTools.StatValue}" Foreground="{DynamicResource DevTools.Info}" />
+                                </StackPanel>
+                            </Border>
+                            <Border Background="{DynamicResource DevTools.SurfaceAlt}" BorderBrush="{DynamicResource DevTools.BorderSubtle}" BorderThickness="1" CornerRadius="5" Padding="7,5">
+                                <StackPanel>
+                                    <TextBlock Text="Declarations" Style="{StaticResource DevTools.MutedText}" FontSize="11" TextTrimming="CharacterEllipsis" />
+                                    <dev:DevToolsTag Name="PART_KeyCount" Text="{Binding DeclarationCount, RelativeSource={RelativeSource TemplatedParent}}" Style="{StaticResource DevTools.StatValue}" Foreground="{DynamicResource DevTools.TextPrimary}" />
+                                </StackPanel>
+                            </Border>
+                            <Border Background="{DynamicResource DevTools.SurfaceAlt}" BorderBrush="{DynamicResource DevTools.BorderSubtle}" BorderThickness="1" CornerRadius="5" Padding="7,5">
+                                <StackPanel>
+                                    <TextBlock Text="Resolved" Style="{StaticResource DevTools.MutedText}" FontSize="11" TextTrimming="CharacterEllipsis" />
+                                    <dev:DevToolsTag Name="PART_WinnerCount" Text="{Binding WinnerCount, RelativeSource={RelativeSource TemplatedParent}}" Style="{StaticResource DevTools.StatValue}" Foreground="{DynamicResource DevTools.Success}" />
+                                </StackPanel>
+                            </Border>
+                        </UniformGrid>
                     </Grid>
                 </dev:DevToolsSurface>
-                <dev:DevToolsSurface Grid.Row="1" Margin="8" Padding="12,8,12,12" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
+                <dev:DevToolsSurface Grid.Row="1" Margin="12" Padding="14,12" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
                     <Grid><Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
-                        <TextBlock Text="RESOURCE CHAIN" Style="{StaticResource DevTools.Eyebrow}" Margin="0,0,0,8" />
+                        <TextBlock Text="Resource resolution chain" Style="{StaticResource DevTools.PaneTitle}" Margin="0,0,0,8" />
                         <ListBox Name="PART_ResourceList" Grid.Row="1" Style="{StaticResource DevTools.ResourceList}" ItemsSource="{TemplateBinding ItemsSource}" ItemTemplate="{TemplateBinding ItemTemplate}" automation:AutomationProperties.Name="Resource resolution chain" />
-                        <TextBlock Name="PART_Empty" Grid.Row="1" Text="No resources." Style="{StaticResource DevTools.MutedText}" Foreground="{DynamicResource DevTools.TextSecondary}" TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" Margin="12" Visibility="Collapsed" />
+                        <ContentControl Name="PART_EmptyPrompt" Grid.Row="1" Style="{StaticResource DevTools.EmptyMessage}" Tag="{x:Static dev:DevToolsIconKind.Folder}" Visibility="Collapsed">
+                            <TextBlock Name="PART_Empty" Text="No resources." Style="{StaticResource DevTools.MutedText}" Foreground="{DynamicResource DevTools.TextSecondary}" TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" Visibility="Collapsed" />
+                        </ContentControl>
                     </Grid>
                 </dev:DevToolsSurface>
             </Grid>

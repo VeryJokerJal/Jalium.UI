@@ -86,6 +86,22 @@ public class TextBoxThemeTests
     [Fact]
     public void TextBoxBase_EditingMenuUsesThePublicThemeTemplate()
     {
+        // Clipboard access in a real editing menu requires an STA dispatcher.
+        Exception? failure = null;
+        var thread = new Thread(() =>
+        {
+            try { VerifyEditingMenuTheme(); }
+            catch (Exception ex) { failure = ex; }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(30)), "Editing menu STA thread did not complete.");
+        if (failure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+    }
+
+    private static void VerifyEditingMenuTheme()
+    {
         ResetApplicationState();
         var app = new Application();
         var nativeMenu = Jalium.UI.Controls.Platform.PlatformTextContextMenus.Show;

@@ -70,7 +70,21 @@ public partial class Application : Jalium.UI.Threading.DispatcherObject, IQueryA
     /// <summary>
     /// Framework-internal startup object loader registered by Jalium.UI.Xaml.
     /// </summary>
-    internal static Func<Application, Uri, object?>? StartupObjectLoader { get; set; }
+    internal const string XamlUriReflectionContract = "Generated component URIs use registered constructors and typed initializers. Embedded runtime XAML requires registered element/static-owner types (XamlTypeRegistry.RegisterType or RegisterType<T>) and preserved binding-model members.";
+    private static Func<Application?, Uri, object?>? _startupObjectLoader;
+    internal static Func<Application?, Uri, object?>? StartupObjectLoader
+    {
+        [RequiresUnreferencedCode(XamlUriReflectionContract)]
+        get => _startupObjectLoader;
+        set
+        {
+            _startupObjectLoader = value;
+            GeneratedStartupObjectLoader = null;
+        }
+    }
+
+    /// <summary>Generated URI lookup only; null means that the runtime fallback is needed.</summary>
+    internal static Func<Application?, Uri, object?>? GeneratedStartupObjectLoader { get; set; }
 
     /// <summary>
     /// Gets the current application instance.
@@ -201,7 +215,12 @@ public partial class Application : Jalium.UI.Threading.DispatcherObject, IQueryA
     /// Gets or sets the startup URI used to load the initial window or visual root.
     /// Supports relative paths and pack-style paths (e.g. /Assembly;component/Path/File.xaml).
     /// </summary>
-    public Uri? StartupUri { get; set; }
+    public Uri? StartupUri
+    {
+        get;
+        [RequiresUnreferencedCode(XamlUriReflectionContract)]
+        set;
+    }
 
     /// <summary>
     /// Gets or sets the shutdown mode of the application.
@@ -977,6 +996,7 @@ public partial class Application : Jalium.UI.Threading.DispatcherObject, IQueryA
         if (Volatile.Read(ref _hostedStartState) == 0)
             throw new InvalidOperationException("The application has not been started.");
 
+        StartupDiagnostics.Mark("Application.MessageLoopEntering", blocksUiThread: true);
         if (PlatformFactory.IsWindows)
         {
             // Input-first Win32 pump owned by the dispatcher (see
@@ -1157,6 +1177,7 @@ public partial class Application : Jalium.UI.Threading.DispatcherObject, IQueryA
     /// <remarks>
     /// Internal for tests so startup behavior can be validated without entering the message loop.
     /// </remarks>
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Replays the URI accepted by the RequiresUnreferencedCode StartupUri setter. Generated URIs first use the separate typed callback; only an unregistered URI reaches the documented runtime-XAML fallback.")]
     internal Window? ResolveStartupWindow()
     {
         if (MainWindow != null)
@@ -1165,13 +1186,14 @@ public partial class Application : Jalium.UI.Threading.DispatcherObject, IQueryA
         if (StartupUri == null)
             return null;
 
-        if (StartupObjectLoader == null)
+        var startupObject = GeneratedStartupObjectLoader?.Invoke(this, StartupUri);
+        if (startupObject == null && StartupObjectLoader == null)
         {
             throw new InvalidOperationException(
                 $"StartupUri '{StartupUri.OriginalString}' cannot be resolved because no startup loader is registered.");
         }
 
-        var startupObject = StartupObjectLoader(this, StartupUri);
+        startupObject ??= StartupObjectLoader!(this, StartupUri);
         if (startupObject == null)
         {
             throw new InvalidOperationException(
@@ -1376,12 +1398,37 @@ public partial class Application : Jalium.UI.Threading.DispatcherObject, IQueryA
     /// Runtime hook installed by Jalium.UI.Xaml for loading XAML into an existing object.
     /// It keeps the Controls assembly independent of the XAML runtime assembly.
     /// </summary>
-    internal static Action<object, Uri>? ComponentLoader { get; set; }
+    private static Action<object, Uri>? _componentLoader;
+    internal static Action<object, Uri>? ComponentLoader
+    {
+        [RequiresUnreferencedCode(XamlUriReflectionContract)]
+        get => _componentLoader;
+        set
+        {
+            _componentLoader = value;
+            GeneratedComponentLoader = null;
+        }
+    }
+
+    /// <summary>Initializes a generated component; false selects the runtime fallback.</summary>
+    internal static Func<object, Uri, bool>? GeneratedComponentLoader { get; set; }
 
     /// <summary>
     /// Runtime hook installed by Jalium.UI.Xaml for materializing a XAML root object.
     /// </summary>
-    internal static Func<Uri, object?>? ComponentObjectLoader { get; set; }
+    private static Func<Uri, object?>? _componentObjectLoader;
+    internal static Func<Uri, object?>? ComponentObjectLoader
+    {
+        [RequiresUnreferencedCode(XamlUriReflectionContract)]
+        get => _componentObjectLoader;
+        set
+        {
+            _componentObjectLoader = value;
+            GeneratedComponentObjectLoader = null;
+        }
+    }
+
+    internal static Func<Uri, object?>? GeneratedComponentObjectLoader { get; set; }
 
     /// <summary>
     /// Occurs when navigation to a fragment is requested anywhere in the application.
@@ -1523,10 +1570,14 @@ public partial class Application : Jalium.UI.Threading.DispatcherObject, IQueryA
     /// <summary>
     /// Loads XAML into an existing component instance.
     /// </summary>
+    [RequiresUnreferencedCode(XamlUriReflectionContract)]
     public static void LoadComponent(object component, Uri resourceLocator)
     {
         ArgumentNullException.ThrowIfNull(component);
         ValidateComponentUri(resourceLocator);
+
+        if (GeneratedComponentLoader?.Invoke(component, resourceLocator) == true)
+            return;
 
         var loader = ComponentLoader;
         if (loader == null)
@@ -1541,11 +1592,13 @@ public partial class Application : Jalium.UI.Threading.DispatcherObject, IQueryA
     /// <summary>
     /// Loads and returns the root object declared by a XAML resource.
     /// </summary>
+    [RequiresUnreferencedCode(XamlUriReflectionContract)]
     public static object LoadComponent(Uri resourceLocator)
     {
         ValidateComponentUri(resourceLocator);
 
-        var loaded = ComponentObjectLoader?.Invoke(resourceLocator);
+        var loaded = GeneratedComponentObjectLoader?.Invoke(resourceLocator)
+            ?? ComponentObjectLoader?.Invoke(resourceLocator);
         if (loaded == null && Current != null && StartupObjectLoader != null)
         {
             loaded = StartupObjectLoader(Current, resourceLocator);

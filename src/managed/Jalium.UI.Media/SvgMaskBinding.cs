@@ -23,7 +23,7 @@ internal sealed record SvgMaskBinding(SvgParser.MaskDefinition? Definition, Rect
     private sealed class Scope(HashSet<XElement> active, XElement element) : IDisposable
     { public void Dispose() => active.Remove(element); }
 
-    internal byte[]? Rasterize(Rect bounds, int width, int height, ICollection<ImageSource>? sources = null)
+    internal byte[]? Rasterize(Rect bounds, int width, int height, SoftwareVectorRasterizer.ImageDependencies? sources = null)
     {
         using var scope = Enter(); if (scope is null) return null;
         var drawing = Definition!.Resolve(ObjectBounds, Viewport);

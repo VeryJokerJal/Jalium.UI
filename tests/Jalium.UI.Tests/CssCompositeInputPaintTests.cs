@@ -122,6 +122,28 @@ public sealed class CssCompositeInputPaintTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void SoftwareCaretHitsRetainSpaceAdvancesAndCompleteGraphemes(bool hosted)
+    {
+        using var context = RenderContext.GetOrCreateCurrent(RenderBackend.Software);
+        var (root, control, _) = Scene(false, hosted);
+        var input = Assert.IsType<AutoCompleteBox>(control);
+        input.Text = "A e\u0301 😀";
+        Layout(root);
+        var beforeSpace = input.GetRectFromCharacterIndex(1);
+        var afterSpace = input.GetRectFromCharacterIndex(2);
+        Assert.True(afterSpace.X > beforeSpace.X);
+        foreach (int boundary in GraphemeClusters.GetBoundaries(input.Text))
+        {
+            var caret = input.GetRectFromCharacterIndex(boundary);
+            Assert.True(((IImeSupport)input).TryGetImeCharacterIndex(
+                new Point(caret.X + .01, caret.Y + caret.Height / 2), false, out var index));
+            Assert.Equal(boundary, index);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void ScrollingKeepsTheCaretInsideTheActualTextViewport(bool number)
     {
         using var context = RenderContext.GetOrCreateCurrent(RenderBackend.Software);

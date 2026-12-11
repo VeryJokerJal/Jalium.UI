@@ -620,8 +620,15 @@ int D3D12InkLayerBitmap::DispatchBrush(
 
 void* D3D12Backend::CreateInkLayerBitmap(uint32_t width, uint32_t height)
 {
-    if (!device_ || !commandQueue_) return nullptr;
-    auto* bitmap = new D3D12InkLayerBitmap(device_.Get(), commandQueue_.Get());
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12CommandQueue> queue;
+    {
+        std::lock_guard<std::mutex> lock(initializationMutex_);
+        if (!initialized_.load(std::memory_order_acquire)) return nullptr;
+        device = device_;
+        queue = commandQueue_;
+    }
+    auto* bitmap = new D3D12InkLayerBitmap(device.Get(), queue.Get());
     if (!bitmap->Initialize(width, height))
     {
         delete bitmap;
@@ -649,8 +656,14 @@ void D3D12Backend::ClearInkLayerBitmap(void* bitmap, float r, float g, float b, 
 
 void* D3D12Backend::CreateBrushShader(const char* shaderKey, const char* brushMainHlsl, int32_t blendMode)
 {
-    if (!device_ || !brushMainHlsl) return nullptr;
-    auto* pipeline = D3D12InkLayerBitmap::SharedPipeline(device_.Get());
+    if (!brushMainHlsl) return nullptr;
+    ComPtr<ID3D12Device> device;
+    {
+        std::lock_guard<std::mutex> lock(initializationMutex_);
+        if (!initialized_.load(std::memory_order_acquire)) return nullptr;
+        device = device_;
+    }
+    auto* pipeline = D3D12InkLayerBitmap::SharedPipeline(device.Get());
     if (!pipeline) return nullptr;
     auto shader = pipeline->CreateBrushShader(
         shaderKey, brushMainHlsl, (BrushBlendMode)blendMode);

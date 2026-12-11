@@ -85,6 +85,7 @@ internal sealed partial class FlowDocumentPresentation : FrameworkElement, IDisp
     private Brush? _defaultForeground;
     private Color? _defaultForegroundColor;
     private double _defaultForegroundOpacity;
+    private readonly List<ForegroundObserver> _foregroundAncestors = [];
 
     // Editors resolve theme fallback outside the document. Borrow that ink for
     // private projections without writing a local value into the source nodes.
@@ -130,6 +131,7 @@ internal sealed partial class FlowDocumentPresentation : FrameworkElement, IDisp
         _document = document;
         _selection = document is null ? null : new(document.ContentStart, document.ContentStart);
         if (document is not null && _observe) _subscription = new(this, document);
+        ObserveForegroundAncestors();
         DocumentChanged();
     }
 
@@ -313,6 +315,7 @@ internal sealed partial class FlowDocumentPresentation : FrameworkElement, IDisp
     internal void EnsureDocumentLayout(double width)
     {
         if (_document is not { } document) return;
+        ObserveForegroundAncestors();
         var dpi = VisualTreeHelper.GetDpi(VisualTreeHelper.GetRoot(this) as Visual ?? this).DpiScaleY;
         if (_observe && _observedDpi != dpi)
         {
@@ -600,6 +603,77 @@ internal sealed partial class FlowDocumentPresentation : FrameworkElement, IDisp
     protected override Visual? GetVisualChild(int index) => _documentCssRoot is not null && index == 0 ? DocumentCssSurface : index >= 0 && index < _paragraphs.Count && _documentCssRoot is null
         ? _paragraphs[index].Text : _documentCssRoot is null && index >= _paragraphs.Count && index < VisualChildrenCount
             ? PlainDocumentMarker(index - _paragraphs.Count) : throw new ArgumentOutOfRangeException(nameof(index));
+
+    protected internal override void OnVisualParentChanged(DependencyObject? oldParent)
+    {
+        base.OnVisualParentChanged(oldParent);
+        ObserveForegroundAncestors();
+    }
+
+    private void ObserveForegroundAncestors()
+    {
+        if (_document is null)
+        {
+            StopObservingForegroundAncestors();
+            return;
+        }
+        // A page may be formatted before the viewer attaches its visual. Track
+        // the effective inheritance chain after attach and before layout, using
+        // one weak observer per ancestor of the presentation, never per Run.
+        var ancestor = FrameworkParent;
+        var index = 0;
+        while (ancestor is not null && index < _foregroundAncestors.Count &&
+               _foregroundAncestors[index].IsSource(ancestor))
+        {
+            ancestor = ancestor.FrameworkParent;
+            index++;
+        }
+        if (ancestor is null && index == _foregroundAncestors.Count) return;
+        StopObservingForegroundAncestors();
+        for (ancestor = FrameworkParent; ancestor is not null; ancestor = ancestor.FrameworkParent)
+            _foregroundAncestors.Add(new ForegroundObserver(this, ancestor));
+        RefreshInheritedForeground();
+    }
+
+    private void StopObservingForegroundAncestors()
+    {
+        foreach (var observer in _foregroundAncestors) observer.Detach();
+        _foregroundAncestors.Clear();
+    }
+
+    private void RefreshInheritedForeground()
+    {
+        foreach (var paragraph in _paragraphs)
+            paragraph.Text.RefreshDocumentForeground(_defaultForeground);
+        foreach (var run in _documentContentsRuns)
+            run.Owner.RefreshDocumentForeground(_defaultForeground ?? GetValue(TextElement.ForegroundProperty) as Brush);
+        InvalidateVisual();
+    }
+
+    private sealed class ForegroundObserver
+    {
+        private readonly WeakReference<FlowDocumentPresentation> _target;
+        private readonly WeakReference<DependencyObject> _source;
+
+        internal ForegroundObserver(FlowDocumentPresentation target, DependencyObject source)
+        {
+            _target = new(target);
+            _source = new(source);
+            source.PropertyChangedInternal += Changed;
+        }
+
+        internal bool IsSource(DependencyObject source) => _source.TryGetTarget(out var current) && ReferenceEquals(current, source);
+        internal void Detach()
+        {
+            if (_source.TryGetTarget(out var source)) source.PropertyChangedInternal -= Changed;
+        }
+
+        private void Changed(DependencyProperty property, object? oldValue, object? newValue)
+        {
+            if (!_target.TryGetTarget(out var target)) { Detach(); return; }
+            if (property == TextElement.ForegroundProperty) target.RefreshInheritedForeground();
+        }
+    }
 
     protected override Size MeasureOverride(Size availableSize)
     {
@@ -1089,6 +1163,7 @@ internal sealed partial class FlowDocumentPresentation : FrameworkElement, IDisp
 
     public void Dispose()
     {
+        StopObservingForegroundAncestors();
         _subscription?.Dispose();
         _subscription = null;
         ClearDocumentMarkers();
