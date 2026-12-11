@@ -24,9 +24,10 @@ internal sealed partial class WindowInputDispatcher
         bool SamePress() => _mousePressEpoch == press && Mouse.PressEpoch == globalPress;
         if (nativeMouse && !completed && _mousePressEpoch == press)
         {
+            void RecordFailure(Exception error) => failure ??= error;
             void Notify(Action action)
             {
-                try { action(); } catch (Exception error) { failure ??= error; }
+                try { action(); } catch (Exception error) { RecordFailure(error); }
             }
             Action? cancel = null;
             bool stillHasToken = _pointerSessionTokens.TryGetValue(MousePointerId, out long currentToken);
@@ -52,7 +53,7 @@ internal sealed partial class WindowInputDispatcher
                 if (capture is not null && SameCapture())
                     Notify(() => HandleNativeCaptureChangedIfCurrent(0, _host.Self.Handle, SameCapture));
             }
-            ClearDetachedPressedChain(pressed, _mousePressedChain, _keyboardPressedChain, error => failure ??= error);
+            ClearDetachedPressedChain(pressed, _mousePressedChain, _keyboardPressedChain, RecordFailure);
             if (cancel is not null) Notify(cancel);
         }
         if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();

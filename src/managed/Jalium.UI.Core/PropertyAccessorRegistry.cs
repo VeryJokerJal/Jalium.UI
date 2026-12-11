@@ -21,7 +21,7 @@ namespace Jalium.UI;
 public static class PropertyAccessorRegistry
 {
     private static readonly ConcurrentDictionary<(Type, string), Func<object, object?>> Accessors = new();
-    private static readonly ConcurrentDictionary<(Type, string), Action<object, object?>> Setters = new();
+    private static readonly ConcurrentDictionary<(Type, string), (Action<object, object?> Setter, Type? PropertyType)> Setters = new();
 
     /// <summary>
     /// Registers a direct property accessor for a type+property combination.
@@ -39,7 +39,30 @@ public static class PropertyAccessorRegistry
     public static void RegisterSetter(Type type, string propertyName, Action<object, object?> setter)
     {
         if (type != null && !string.IsNullOrWhiteSpace(propertyName) && setter != null)
-            Setters[(type, propertyName)] = setter;
+            Setters[(type, propertyName)] = (setter, null);
+    }
+
+    /// <summary>Registers a setter with its target type, enabling conversion and writeback without property metadata.</summary>
+    public static void RegisterSetter(Type type, string propertyName, Type propertyType, Action<object, object?> setter)
+    {
+        ArgumentNullException.ThrowIfNull(type);
+        ArgumentException.ThrowIfNullOrWhiteSpace(propertyName);
+        ArgumentNullException.ThrowIfNull(propertyType);
+        ArgumentNullException.ThrowIfNull(setter);
+        Setters[(type, propertyName)] = (setter, propertyType);
+    }
+
+    internal static bool TryGetSetter(Type type, string propertyName, out Action<object, object?>? setter, out Type? propertyType)
+    {
+        if (Setters.TryGetValue((type, propertyName), out var entry))
+        {
+            setter = entry.Setter;
+            propertyType = entry.PropertyType;
+            return true;
+        }
+        setter = null;
+        propertyType = null;
+        return false;
     }
 
     /// <summary>
@@ -104,9 +127,9 @@ public static class PropertyAccessorRegistry
     public static bool TryWriteProperty(object source, string propertyName, object? value)
     {
         var type = source.GetType();
-        if (Setters.TryGetValue((type, propertyName), out var setter))
+        if (TryGetSetter(type, propertyName, out var setter, out _))
         {
-            setter(source, value);
+            setter!(source, value);
             return true;
         }
 

@@ -410,6 +410,8 @@
 
             <!-- Legacy Jalium aliases -->
             <SolidColorBrush x:Key="TextPrimary" Color="#F5F5F7" />
+            <SolidColorBrush x:Key="DebugHudForeground" Color="#C88C919B" />
+            <SolidColorBrush x:Key="MediaStatusForeground" Color="#FFC8C8C8" />
             <SolidColorBrush x:Key="TextSecondary" Color="#D1D1D6" />
             <SolidColorBrush x:Key="TextTertiary" Color="#AEAEB2" />
             <SolidColorBrush x:Key="TextDisabled" Color="#636366" />
@@ -571,6 +573,7 @@
             <SolidColorBrush x:Key="MenuBarItemBackgroundPressed" Color="#48484A" />
             <SolidColorBrush x:Key="MenuFlyoutPresenterBackground" Color="#2C2C2E" />
             <SolidColorBrush x:Key="MenuFlyoutPresenterBorderBrush" Color="#48484A" />
+            <SolidColorBrush x:Key="MenuFlyoutItemForeground" Color="#F5F5F7" />
             <SolidColorBrush x:Key="MenuFlyoutItemBackgroundHover" Color="#3A3A3C" />
             <SolidColorBrush x:Key="MenuFlyoutItemBackgroundPressed" Color="#48484A" />
 
@@ -988,6 +991,8 @@
 
             <!-- Legacy Jalium aliases -->
             <SolidColorBrush x:Key="TextPrimary" Color="#1D1D1F" />
+            <SolidColorBrush x:Key="DebugHudForeground" Color="#C88C919B" />
+            <SolidColorBrush x:Key="MediaStatusForeground" Color="#FFC8C8C8" />
             <SolidColorBrush x:Key="TextSecondary" Color="#6E6E73" />
             <SolidColorBrush x:Key="TextTertiary" Color="#86868B" />
             <SolidColorBrush x:Key="TextDisabled" Color="#AEAEB2" />
@@ -1144,6 +1149,7 @@
             <SolidColorBrush x:Key="MenuBarItemBackgroundPressed" Color="#E8E8ED" />
             <SolidColorBrush x:Key="MenuFlyoutPresenterBackground" Color="#FFFFFF" />
             <SolidColorBrush x:Key="MenuFlyoutPresenterBorderBrush" Color="#D2D2D7" />
+            <SolidColorBrush x:Key="MenuFlyoutItemForeground" Color="#1D1D1F" />
             <SolidColorBrush x:Key="MenuFlyoutItemBackgroundHover" Color="#F5F5F7" />
             <SolidColorBrush x:Key="MenuFlyoutItemBackgroundPressed" Color="#E8E8ED" />
 
@@ -1189,6 +1195,8 @@
             <SolidColorBrush x:Key="ControlOnImageFillColorTertiaryBrush" Color="#FF000000" />
             <SolidColorBrush x:Key="ControlOnImageFillColorDisabledBrush" Color="#FF000000" />
             <SolidColorBrush x:Key="TextPrimary" Color="#FFFFFFFF" />
+            <SolidColorBrush x:Key="DebugHudForeground" Color="#FFFFFFFF" />
+            <SolidColorBrush x:Key="MediaStatusForeground" Color="#FFFFFFFF" />
             <SolidColorBrush x:Key="TextSecondary" Color="#FFFFFFFF" />
             <SolidColorBrush x:Key="TextDisabled" Color="#FF7F7F7F" />
             <SolidColorBrush x:Key="ControlBackground" Color="#FF000000" />
@@ -1462,11 +1470,19 @@
             <SolidColorBrush x:Key="MenuBarItemBackgroundPressed" Color="#FF7F7F7F" />
             <SolidColorBrush x:Key="MenuFlyoutPresenterBackground" Color="#FF000000" />
             <SolidColorBrush x:Key="MenuFlyoutPresenterBorderBrush" Color="#FFFFFFFF" />
+            <SolidColorBrush x:Key="MenuFlyoutItemForeground" Color="#FFFFFFFF" />
             <SolidColorBrush x:Key="MenuFlyoutItemBackgroundHover" Color="#FF7F7F7F" />
             <SolidColorBrush x:Key="MenuFlyoutItemBackgroundPressed" Color="#FF7F7F7F" />
             <SolidColorBrush x:Key="SwipeItemBackground" Color="#FFFFFF00" />
             <SolidColorBrush x:Key="SwipeItemDestructiveBackground" Color="#FFFFFF00" />
             <!-- High-contrast editor and terminal palette -->
+            <SolidColorBrush x:Key="HexEditorOffsetForeground" Color="#FF00FFFF" />
+            <SolidColorBrush x:Key="HexEditorHexForeground" Color="#FFFFFFFF" />
+            <SolidColorBrush x:Key="HexEditorAsciiForeground" Color="#FFFFFF00" />
+            <SolidColorBrush x:Key="HexEditorModifiedByteBrush" Color="#FFFFFF00" />
+            <SolidColorBrush x:Key="HexEditorSelectionBrush" Color="#FFFFFF00" />
+            <SolidColorBrush x:Key="HexEditorGutterBackground" Color="#FF000000" />
+            <SolidColorBrush x:Key="HexEditorColumnSeparatorBrush" Color="#FFFFFFFF" />
             <SolidColorBrush x:Key="EditorSyntaxPlainText" Color="#FFFFFFFF" />
             <SolidColorBrush x:Key="EditorSyntaxKeyword" Color="#FFFFFF00" />
             <SolidColorBrush x:Key="EditorSyntaxControlKeyword" Color="#FFFFFF00" />

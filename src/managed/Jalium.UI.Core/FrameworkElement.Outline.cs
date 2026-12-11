@@ -84,22 +84,33 @@ public partial class FrameworkElement
     private volatile int _outlineDirtyPadding;
     internal volatile int CssTableInkPadding;
 
-    private Pen? _cachedOutlinePen;
-    private Brush? _cachedOutlinePenBrush;
-    private double _cachedOutlinePenThickness;
-    private OutlineStyle _cachedOutlinePenStyle;
-    private PathGeometry? _cachedOutlineGeometry;
-    private Rect _cachedOutlineGeometryRect;
-    private CornerRadius _cachedOutlineGeometryRadius;
-    private PathGeometry? _cachedOutlineGeometryAlternate;
-    private Rect _cachedOutlineGeometryAlternateRect;
-    private CornerRadius _cachedOutlineGeometryAlternateRadius;
-    private CssRoundedRectangleGeometry? _cachedCssOutlineGeometry;
-    private Rect _cachedCssOutlineGeometryRect;
-    private CssUsedBorderRadii _cachedCssOutlineGeometryRadii;
-    private CssRoundedRectangleGeometry? _cachedCssOutlineGeometryAlternate;
-    private Rect _cachedCssOutlineGeometryAlternateRect;
-    private CssUsedBorderRadii _cachedCssOutlineGeometryAlternateRadii;
+    private OutlineRenderCache? _outlineRenderCache;
+
+    private sealed class OutlineRenderCache
+    {
+        internal Pen? Pen;
+        internal Brush? PenBrush;
+        internal double PenThickness;
+        internal OutlineStyle PenStyle;
+        internal PathGeometry? Geometry;
+        internal Rect GeometryRect;
+        internal CornerRadius GeometryRadius;
+        internal PathGeometry? AlternateGeometry;
+        internal Rect AlternateGeometryRect;
+        internal CornerRadius AlternateGeometryRadius;
+        internal CssRoundedRectangleGeometry? CssGeometry;
+        internal Rect CssGeometryRect;
+        internal CssUsedBorderRadii CssGeometryRadii;
+        internal CssRoundedRectangleGeometry? AlternateCssGeometry;
+        internal Rect AlternateCssGeometryRect;
+        internal CssUsedBorderRadii AlternateCssGeometryRadii;
+        internal OutlineReliefGeometry? ReliefGeometry;
+        internal OutlineReliefGeometry? ReliefImageGeometry;
+        internal ImageBrush? ReliefImageBrush;
+        internal OutlineStyle ReliefImageStyle;
+        internal Color ReliefImageColor;
+        internal double ReliefImageOpacity;
+    }
 
     private static DashStyle? s_outlineDotStyle;
 
@@ -127,11 +138,12 @@ public partial class FrameworkElement
             element._outlineDirtyPadding = Math.Max(element._outlineDirtyPadding, padding);
         }
 
-        if (ReferenceEquals(e.Property, OutlineBrushProperty) ||
+        if (element._outlineRenderCache is { } cache &&
+            (ReferenceEquals(e.Property, OutlineBrushProperty) ||
             ReferenceEquals(e.Property, OutlineThicknessProperty) ||
-            ReferenceEquals(e.Property, OutlineStyleProperty))
+            ReferenceEquals(e.Property, OutlineStyleProperty)))
         {
-            element._cachedOutlinePen = null;
+            cache.Pen = null;
         }
 
         element.InvalidateVisual();
@@ -139,6 +151,9 @@ public partial class FrameworkElement
 
     internal override void RenderOutlineCore(DrawingContext drawingContext)
     {
+        if (!_hasOutline)
+            return;
+
         if (CssTableLayout.DecorationBox(this) is not { } grid) { RenderOutlineBox(drawingContext, RenderSize); return; }
         drawingContext.PushTransform(new TranslateTransform(grid.X, grid.Y));
         try { RenderOutlineBox(drawingContext, grid.Size); }
@@ -204,11 +219,12 @@ public partial class FrameworkElement
             return;
         }
 
-        var pen = GetOrCreateOutlinePen(brush, thickness, style);
+        var cache = _outlineRenderCache ??= new OutlineRenderCache();
+        var pen = GetOrCreateOutlinePen(cache, brush, thickness, style);
         if (CssBorderRadiusProperties.Get(this) is { } cssRadius)
         {
             var used = ExpandCssOutlineRadii(cssRadius.Resolve(size), expand, rect.Size);
-            var geometry = GetOrCreateCssOutlineGeometry(rect, used);
+            var geometry = GetOrCreateCssOutlineGeometry(cache, rect, used);
             // Both solid and dashed CSS outlines go through the same two-axis path. The native
             // rounded-rect stroke only accepts a single radius per corner and would silently turn
             // an ellipse back into the public CornerRadius's horizontal projection.
@@ -231,7 +247,7 @@ public partial class FrameworkElement
         {
             // The native per-corner rounded-rect stroke ignores Pen.DashStyle; dashed
             // strokes must go through the geometry path's managed dashed stroking.
-            var geometry = GetOrCreateOutlineGeometry(rect, outer);
+            var geometry = GetOrCreateOutlineGeometry(cache, rect, outer);
             drawingContext.DrawGeometry(null, pen, geometry);
         }
     }
@@ -248,12 +264,12 @@ public partial class FrameworkElement
             .Normalize(outlineSize);
     }
 
-    private Pen GetOrCreateOutlinePen(Brush brush, double thickness, OutlineStyle style)
+    private static Pen GetOrCreateOutlinePen(OutlineRenderCache cache, Brush brush, double thickness, OutlineStyle style)
     {
-        if (_cachedOutlinePen is { } cached &&
-            ReferenceEquals(_cachedOutlinePenBrush, brush) &&
-            _cachedOutlinePenThickness == thickness &&
-            _cachedOutlinePenStyle == style)
+        if (cache.Pen is { } cached &&
+            ReferenceEquals(cache.PenBrush, brush) &&
+            cache.PenThickness == thickness &&
+            cache.PenStyle == style)
         {
             return cached;
         }
@@ -271,10 +287,10 @@ public partial class FrameworkElement
                 break;
         }
 
-        _cachedOutlinePen = pen;
-        _cachedOutlinePenBrush = brush;
-        _cachedOutlinePenThickness = thickness;
-        _cachedOutlinePenStyle = style;
+        cache.Pen = pen;
+        cache.PenBrush = brush;
+        cache.PenThickness = thickness;
+        cache.PenStyle = style;
         return pen;
     }
 
@@ -291,17 +307,17 @@ public partial class FrameworkElement
         return style;
     }
 
-    private PathGeometry GetOrCreateOutlineGeometry(Rect rect, CornerRadius cornerRadius)
+    private static PathGeometry GetOrCreateOutlineGeometry(OutlineRenderCache cache, Rect rect, CornerRadius cornerRadius)
     {
-        if (_cachedOutlineGeometry is { } cached &&
-            _cachedOutlineGeometryRect == rect &&
-            _cachedOutlineGeometryRadius == cornerRadius)
+        if (cache.Geometry is { } cached &&
+            cache.GeometryRect == rect &&
+            cache.GeometryRadius == cornerRadius)
         {
             return cached;
         }
-        if (_cachedOutlineGeometryAlternate is { } alternate &&
-            _cachedOutlineGeometryAlternateRect == rect &&
-            _cachedOutlineGeometryAlternateRadius == cornerRadius)
+        if (cache.AlternateGeometry is { } alternate &&
+            cache.AlternateGeometryRect == rect &&
+            cache.AlternateGeometryRadius == cornerRadius)
         {
             return alternate;
         }
@@ -312,39 +328,39 @@ public partial class FrameworkElement
             geometry.Freeze();
         }
 
-        _cachedOutlineGeometryAlternate = _cachedOutlineGeometry;
-        _cachedOutlineGeometryAlternateRect = _cachedOutlineGeometryRect;
-        _cachedOutlineGeometryAlternateRadius = _cachedOutlineGeometryRadius;
-        _cachedOutlineGeometry = geometry;
-        _cachedOutlineGeometryRect = rect;
-        _cachedOutlineGeometryRadius = cornerRadius;
+        cache.AlternateGeometry = cache.Geometry;
+        cache.AlternateGeometryRect = cache.GeometryRect;
+        cache.AlternateGeometryRadius = cache.GeometryRadius;
+        cache.Geometry = geometry;
+        cache.GeometryRect = rect;
+        cache.GeometryRadius = cornerRadius;
         return geometry;
     }
 
-    private CssRoundedRectangleGeometry GetOrCreateCssOutlineGeometry(
-        Rect rect, CssUsedBorderRadii radii)
+    private static CssRoundedRectangleGeometry GetOrCreateCssOutlineGeometry(
+        OutlineRenderCache cache, Rect rect, CssUsedBorderRadii radii)
     {
-        if (_cachedCssOutlineGeometry is { } cached &&
-            _cachedCssOutlineGeometryRect == rect &&
-            _cachedCssOutlineGeometryRadii == radii)
+        if (cache.CssGeometry is { } cached &&
+            cache.CssGeometryRect == rect &&
+            cache.CssGeometryRadii == radii)
         {
             return cached;
         }
-        if (_cachedCssOutlineGeometryAlternate is { } alternate &&
-            _cachedCssOutlineGeometryAlternateRect == rect &&
-            _cachedCssOutlineGeometryAlternateRadii == radii)
+        if (cache.AlternateCssGeometry is { } alternate &&
+            cache.AlternateCssGeometryRect == rect &&
+            cache.AlternateCssGeometryRadii == radii)
         {
             return alternate;
         }
 
         var geometry = new CssRoundedRectangleGeometry(rect, radii);
         if (geometry.CanFreeze) geometry.Freeze();
-        _cachedCssOutlineGeometryAlternate = _cachedCssOutlineGeometry;
-        _cachedCssOutlineGeometryAlternateRect = _cachedCssOutlineGeometryRect;
-        _cachedCssOutlineGeometryAlternateRadii = _cachedCssOutlineGeometryRadii;
-        _cachedCssOutlineGeometry = geometry;
-        _cachedCssOutlineGeometryRect = rect;
-        _cachedCssOutlineGeometryRadii = radii;
+        cache.AlternateCssGeometry = cache.CssGeometry;
+        cache.AlternateCssGeometryRect = cache.CssGeometryRect;
+        cache.AlternateCssGeometryRadii = cache.CssGeometryRadii;
+        cache.CssGeometry = geometry;
+        cache.CssGeometryRect = rect;
+        cache.CssGeometryRadii = radii;
         return geometry;
     }
 }

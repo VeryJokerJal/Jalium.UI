@@ -76,6 +76,7 @@ public class Frame : ContentControl
     public Uri? Source
     {
         get => (Uri?)GetValue(SourceProperty);
+        [RequiresUnreferencedCode(Application.XamlUriReflectionContract)]
         set => SetValue(SourceProperty, value);
     }
 
@@ -133,6 +134,7 @@ public class Frame : ContentControl
         set => _navigationService.ContentLoader = value;
     }
 
+    [RequiresUnreferencedCode(Application.XamlUriReflectionContract)]
     public bool Navigate(Uri source)
     {
         ArgumentNullException.ThrowIfNull(source);
@@ -142,6 +144,7 @@ public class Frame : ContentControl
             sandboxExternalContent: SandboxExternalContent);
     }
 
+    [RequiresUnreferencedCode(Application.XamlUriReflectionContract)]
     public bool Navigate(Uri source, object? extraData)
     {
         ArgumentNullException.ThrowIfNull(source);
@@ -251,6 +254,7 @@ public class Frame : ContentControl
         UpdateNavigationState();
     }
 
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Dependency-property callback implementing the RequiresUnreferencedCode Source setter contract. Runtime XAML assignments carry the same metadata contract; existing typed page/object navigation does not enter this path.")]
     private static void OnSourceChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         var frame = (Frame)d;

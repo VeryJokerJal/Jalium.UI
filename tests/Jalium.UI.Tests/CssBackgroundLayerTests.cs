@@ -454,7 +454,8 @@ public sealed class CssBackgroundLayerTests
         Assert.True(Css.Supports("background-clip", "padding-box, border-box"));
         Assert.True(Css.Supports("background", "url('tile.png') padding-box content-box"));
         Assert.False(Css.Supports("background-origin", "border-box padding-box"));
-        Assert.False(Css.Supports("background-clip", "text"));
+        Assert.True(Css.Supports("background-clip", "text"));
+        Assert.False(Css.Supports("background-clip", "invalid-box"));
         Assert.False(Css.Supports("background", "url('tile.png') border-box padding-box content-box"));
 
         var border = new Border();
@@ -732,8 +733,13 @@ public sealed class CssBackgroundLayerTests
             {
                 TabStripBackground = Brushes.Transparent,
                 TabStripBorderBrush = Brushes.Transparent,
+                TabStripHeight = 0,
             },
         };
+        if (type != "ScrollViewer")
+            control.Resources.MergedDictionaries.Add(MenuFlyoutTemplateTestHelper.Themes.Value);
+        control.BorderBrush = null;
+        control.CornerRadius = new CornerRadius(0);
         control.BorderThickness = new Thickness(2);
         control.Padding = new Thickness(3);
         Css.SetStyle(control, "background-color:blue;background-clip:content-box");
@@ -744,6 +750,7 @@ public sealed class CssBackgroundLayerTests
         Assert.Equal((byte)255, Channel(pixels, 40, 10, 10, 0));
 
         control.Padding = new Thickness(10);
+        CssBorderRadiusTests.Layout(control, 40, 40);
         pixels = CssBorderRadiusTests.Pixels(control, 40, 40);
         Assert.Equal((byte)0, Channel(pixels, 40, 10, 10, 3));
         Assert.Equal((byte)255, Channel(pixels, 40, 15, 15, 0));

@@ -197,6 +197,7 @@ public sealed class CssImageContentTests
     public void ReplacementRefreshesCachedAutomationChildrenAndRestoresTheirOriginalIdentity()
     {
         var child=new TextBlock{Text="子级名称"};var root=new StackPanel();root.Children.Add(child);Layout(root);
+        Jalium.UI.Automation.AutomationProperties.SetAutomationId(root,"replacement-container");
         var peer=root.GetAutomationPeer()!;var childPeer=Assert.Single(peer.GetChildren());Assert.Equal("子级名称",childPeer.GetName());
         Css.SetStyle(root,"content:linear-gradient(green,green) / '容器图片';width:80px;height:30px;");Layout(root);
         Assert.Empty(peer.GetChildren());Assert.Equal("容器图片",peer.GetName());Assert.True(childPeer.IsOffscreen());
@@ -215,11 +216,32 @@ public sealed class CssImageContentTests
             _=>new Grid(),
         };
         if(owner is Grid grid)grid.Children.Add(child);
+        Jalium.UI.Automation.AutomationProperties.SetAutomationId(owner,"replacement-container");
         Layout(owner);var peer=owner.GetAutomationPeer()!;Assert.NotEmpty(peer.GetChildren());
         Css.SetStyle(owner,"content:linear-gradient(green,green) / '图片内容';width:80px;height:30px;border:2px solid blue;padding:3px;");Layout(owner);
         Assert.False(child.IsVisible);Assert.Empty(peer.GetChildren());Assert.Equal("图片内容",peer.GetName());Assert.Equal(Colors.Green,Sample(owner));
         Css.SetStyle(owner,"content:normal;");Layout(owner);Assert.True(child.IsVisible);Assert.NotEmpty(peer.GetChildren());
         Assert.Same(owner,VisualTreeHelper.GetParent(child));Assert.Equal("原来的内容",child.Text);
+    }
+
+    [Fact]
+    public void AnonymousReplacementAcquiresSemanticsAndRefreshesItsCachedAncestor()
+    {
+        var child=new TextBlock{Text="original child"};
+        var owner=new Border{Child=child};
+        var root=new ContentControl{Content=owner};Layout(root);
+        var rootPeer=root.GetAutomationPeer()!;
+        var childPeer=child.GetAutomationPeer()!;
+        Assert.False(owner.GetAutomationPeer()?.IsControlElement()??false);
+        rootPeer.GetChildren();
+        Css.SetStyle(owner,"content:linear-gradient(green,green) / 'replacement';width:80px;height:30px;");Layout(root);
+        var replacementPeer=Assert.IsAssignableFrom<Jalium.UI.Automation.Peers.AutomationPeer>(owner.GetAutomationPeer());
+        Assert.True(replacementPeer.IsControlElement());Assert.True(replacementPeer.IsContentElement());
+        Assert.Equal("replacement",replacementPeer.GetName());Assert.Empty(replacementPeer.GetChildren());
+        Assert.Same(replacementPeer,Assert.Single(rootPeer.GetChildren()));Assert.True(childPeer.IsOffscreen());
+        Css.SetStyle(owner,"content:normal;");Layout(root);
+        Assert.Same(replacementPeer,owner.GetAutomationPeer());Assert.False(replacementPeer.IsControlElement());
+        Assert.Same(childPeer,Assert.Single(replacementPeer.GetChildren()));Assert.False(childPeer.IsOffscreen());
     }
 
     [Fact]

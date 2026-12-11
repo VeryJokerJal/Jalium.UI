@@ -138,7 +138,7 @@ public static class PathMarkupParser
                     var pt = ctx.ReadPoint();
                     if (isRelative) pt = new Point(currentPoint.X + pt.X, currentPoint.Y + pt.Y);
                     EnsureOpenFigure(ref currentFigure, ref subpathStart, geometry, currentPoint);
-                    currentFigure!.Segments.Add(new LineSegment { Point = pt });
+                    currentFigure!.Segments.Add(LineSegment.FromPathMarkup(pt));
                     currentPoint = pt;
                     break;
                 }
@@ -148,7 +148,7 @@ public static class PathMarkupParser
                     if (isRelative) x += currentPoint.X;
                     EnsureOpenFigure(ref currentFigure, ref subpathStart, geometry, currentPoint);
                     currentPoint = new Point(x, currentPoint.Y);
-                    currentFigure!.Segments.Add(new LineSegment { Point = currentPoint });
+                    currentFigure!.Segments.Add(LineSegment.FromPathMarkup(currentPoint));
                     break;
                 }
                 case 'V': // Vertical LineTo
@@ -157,7 +157,7 @@ public static class PathMarkupParser
                     if (isRelative) y += currentPoint.Y;
                     EnsureOpenFigure(ref currentFigure, ref subpathStart, geometry, currentPoint);
                     currentPoint = new Point(currentPoint.X, y);
-                    currentFigure!.Segments.Add(new LineSegment { Point = currentPoint });
+                    currentFigure!.Segments.Add(LineSegment.FromPathMarkup(currentPoint));
                     break;
                 }
                 case 'C': // Cubic Bézier

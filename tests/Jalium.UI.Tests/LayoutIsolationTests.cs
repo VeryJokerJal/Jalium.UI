@@ -76,8 +76,9 @@ public sealed class LayoutIsolationTests
 
     private static void Invoke(object layoutManager, string method, UIElement element)
         => layoutManager.GetType()
-            .GetMethod(method, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!
-            .Invoke(layoutManager, [element]);
+            .GetMethod(method, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                null, method == "InvalidateArrange" ? [typeof(UIElement), typeof(bool)] : [typeof(UIElement)], null)!
+            .Invoke(layoutManager, method == "InvalidateArrange" ? [element, false] : [element]);
 
     private static bool IsQueued(object layoutManager, string field, UIElement element)
     {
@@ -193,7 +194,10 @@ public sealed class LayoutIsolationTests
     [Fact]
     public void ScrollViewerOwnedBars_AreIsolated_TemplateBarsAreNot()
     {
+        ScrollBarTemplateTestHelper.Register();
         var viewer = new ScrollViewer { Content = new Border { Height = 50 } };
+        viewer.Measure(new Size(200, 200));
+        viewer.Arrange(new Rect(0, 0, 200, 200));
         var bar = (ScrollBar)typeof(ScrollViewer)
             .GetField("_verticalScrollBar", BindingFlags.Instance | BindingFlags.NonPublic)!
             .GetValue(viewer)!;
@@ -212,6 +216,7 @@ public sealed class LayoutIsolationTests
     [Fact]
     public void TogglingAnOwnedBarsVisibility_LeavesTheViewerItselfValid()
     {
+        ScrollBarTemplateTestHelper.Register();
         // End to end: flipping an Auto bar used to invalidate the viewer (and from
         // there every ancestor), buying a whole extra measure+arrange round for a
         // change that moves nothing outside the viewer.

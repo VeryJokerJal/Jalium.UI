@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-namespace Jalium.UI.Css.Tooling;
+namespace Jalium.UI.Tooling;
 
 public static class CssSourceMap
 {

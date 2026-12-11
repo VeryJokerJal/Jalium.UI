@@ -314,12 +314,14 @@ public class AutoCompleteBox : TextBox
         };
     }
 
-    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075:UnrecognizedReflectionPattern",
-        Justification = "TextMemberPath is a consumer-provided binding path; applications must preserve the referenced item properties under trimming.")]
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026:RequiresUnreferencedCode",
+        Justification = "TextMemberPath prefers PropertyAccessorRegistry registrations and retains its reflection fallback for unregistered runtime item types.")]
     private string GetItemText(object item)
     {
         if (string.IsNullOrEmpty(TextMemberPath)) return item.ToString() ?? string.Empty;
-        return item.GetType().GetProperty(TextMemberPath)?.GetValue(item)?.ToString() ?? item.ToString() ?? string.Empty;
+        return PropertyAccessorRegistry.TryReadProperty(item, TextMemberPath, out var value) && value != null
+            ? value.ToString() ?? item.ToString() ?? string.Empty
+            : item.ToString() ?? string.Empty;
     }
 
     private void CompleteFirstMatch()

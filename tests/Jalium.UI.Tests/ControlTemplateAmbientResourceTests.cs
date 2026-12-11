@@ -26,6 +26,34 @@ public sealed class ControlTemplateAmbientResourceTests
         """)!;
 
     [Fact]
+    public void RepeatedTemplateLoadsResolveResourcesAndNamesForEachControl()
+    {
+        var dictionary = (ResourceDictionary)XamlReader.Parse("""
+            <ResourceDictionary xmlns="http://schemas.jalium.ui/2024" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+                <SolidColorBrush x:Key="Accent" Color="#FF112233" />
+                <ControlTemplate x:Key="Preview" TargetType="Button">
+                    <Border x:Name="PART_Chrome" Background="{StaticResource Accent}" />
+                </ControlTemplate>
+            </ResourceDictionary>
+            """)!;
+        var template = (ControlTemplate)dictionary["Preview"]!;
+        var original = dictionary["Accent"];
+        var first = new Button { Template = template };
+        first.ApplyTemplate();
+        var firstChrome = Assert.IsType<Border>(template.FindName("PART_Chrome", first));
+
+        var updated = new SolidColorBrush(Color.FromRgb(153, 136, 119));
+        dictionary["Accent"] = updated;
+        var second = new Button { Template = template };
+        second.ApplyTemplate();
+        var secondChrome = Assert.IsType<Border>(template.FindName("PART_Chrome", second));
+
+        Assert.NotSame(firstChrome, secondChrome);
+        Assert.Same(original, firstChrome.Background);
+        Assert.Same(updated, secondChrome.Background);
+    }
+
+    [Fact]
     public void TemplateLocalResourcesOverrideTheDeclaringDictionary()
     {
         var dictionary = (ResourceDictionary)XamlReader.Parse("""

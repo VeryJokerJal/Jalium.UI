@@ -54,6 +54,9 @@ public sealed class Path : Shape
     /// <summary>The stretch matrix computed during Arrange.</summary>
     private Matrix _stretchMatrix = Matrix.Identity;
     private bool _hasStretchMatrix;
+    private Matrix _bakedSourceTransform;
+    private uint _bakedSourceRevision;
+    private uint _bakedOutputRevision;
 
     #endregion
 
@@ -134,13 +137,22 @@ public sealed class Path : Shape
 
         var cx = geomBounds.X;
         var cy = geomBounds.Y;
-        _stretchMatrix = new Matrix(
+        var stretchMatrix = new Matrix(
             xScale, 0,
             0, yScale,
             cx - cx * xScale + dX,
             cy - cy * yScale + dY);
+        if (!_hasStretchMatrix || stretchMatrix != _stretchMatrix ||
+            (_renderedGeometry is { } rendered && !ReferenceEquals(rendered, _definingGeometry) &&
+                (rendered.IsFrozen || rendered.RenderRevision != _bakedOutputRevision ||
+                    _definingGeometry.RenderRevision != _bakedSourceRevision ||
+                    (_definingGeometry.Transform?.Value ?? Matrix.Identity) != _bakedSourceTransform)))
+        {
+            _renderedGeometry = null;
+        }
+
+        _stretchMatrix = stretchMatrix;
         _hasStretchMatrix = true;
-        _renderedGeometry = null;
 
         // Return finalSize (WPF-aligned). The stretch matrix above already centers the
         // geometry inside the finalSize box, so RenderSize must match that box for
@@ -245,17 +257,18 @@ public sealed class Path : Shape
             return;
         }
 
-        var existingTransform = _definingGeometry.Transform;
-        Matrix bake = _stretchMatrix;
-        if (existingTransform != null && !existingTransform.Value.IsIdentity)
-        {
-            // Preserve an explicit Geometry.Transform set on the source by
-            // pre-multiplying it into the bake: raw -> existing -> stretch.
-            bake = Matrix.Multiply(existingTransform.Value, _stretchMatrix);
-        }
+        var sourceTransform = _definingGeometry.Transform?.Value ?? Matrix.Identity;
+        // Preserve the source transform order: raw -> existing -> stretch.
+        Matrix bake = sourceTransform.IsIdentity
+            ? _stretchMatrix
+            : Matrix.Multiply(sourceTransform, _stretchMatrix);
 
-        _renderedGeometry = ClonePathGeometry(_definingGeometry, bake);
-        _renderedGeometry.Transform = null;
+        var rendered = ClonePathGeometry(_definingGeometry, bake);
+        rendered.EnableBakedSnapshotReuse();
+        _bakedSourceTransform = sourceTransform;
+        _bakedSourceRevision = _definingGeometry.RenderRevision;
+        _bakedOutputRevision = rendered.RenderRevision;
+        _renderedGeometry = rendered;
     }
 
     /// <inheritdoc />

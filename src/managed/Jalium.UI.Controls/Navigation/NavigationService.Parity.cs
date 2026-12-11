@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using Jalium.UI.Controls;
 
 namespace Jalium.UI.Navigation;
@@ -62,6 +63,7 @@ public sealed class NavigationService
     public Uri? Source
     {
         get => _currentSource;
+        [RequiresUnreferencedCode(Application.XamlUriReflectionContract)]
         set
         {
             if (value != null && value != _currentSource)
@@ -81,8 +83,10 @@ public sealed class NavigationService
 
     public IEnumerable<JournalEntry> ForwardStack => _forwardStack;
 
+    [RequiresUnreferencedCode(Application.XamlUriReflectionContract)]
     public bool Navigate(Uri source) => Navigate(source, null);
 
+    [RequiresUnreferencedCode(Application.XamlUriReflectionContract)]
     public bool Navigate(Uri source, object? extraData)
         => Navigate(source, extraData, sandboxExternalContent: false);
 
@@ -93,6 +97,7 @@ public sealed class NavigationService
     /// Sandboxing is consumed by platform navigation hosts. The managed journal keeps
     /// the value at this boundary so callers can use the WPF-compatible overload.
     /// </remarks>
+    [RequiresUnreferencedCode(Application.XamlUriReflectionContract)]
     public bool Navigate(Uri source, object? extraData, bool sandboxExternalContent)
     {
         ArgumentNullException.ThrowIfNull(source);
@@ -407,6 +412,7 @@ public sealed class NavigationService
         return entry;
     }
 
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "URI loading and replay consume values accepted by the RequiresUnreferencedCode Navigate(Uri)/Source inputs or JournalEntry.Source/deserialization contract. Object navigation never calls this loader; generated URIs first use the typed callback.")]
     private object? LoadContent(Uri? source)
     {
         if (source == null)
@@ -425,9 +431,9 @@ public sealed class NavigationService
         }
 
         var application = Application.Current;
-        return application != null && Application.StartupObjectLoader != null
-            ? Application.StartupObjectLoader(application, source)
-            : null;
+        if (application == null) return null;
+        return Application.GeneratedStartupObjectLoader?.Invoke(application, source)
+            ?? Application.StartupObjectLoader?.Invoke(application, source);
     }
 
     private void RaiseProgressAndFragment(Uri? source)

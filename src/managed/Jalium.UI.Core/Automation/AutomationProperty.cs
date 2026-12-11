@@ -1,4 +1,5 @@
 using Jalium.UI.Automation.Peers;
+using Jalium.UI.Media;
 
 namespace Jalium.UI.Automation;
 
@@ -52,6 +53,7 @@ internal interface IAutomationEventSink
     void OnAutomationEventRaised(AutomationPeer peer, AutomationEvents eventId);
     void OnPropertyChangedRaised(AutomationPeer peer, AutomationProperty property, object? oldValue, object? newValue);
     void OnFocusChanged(AutomationPeer peer);
+    void OnVisualRemoved(Visual visual, Visual previousParent) { }
 
     void OnAsyncContentLoadedRaised(AutomationPeer peer, AsyncContentLoadedEventArgs args) =>
         OnAutomationEventRaised(peer, AutomationEvents.AsyncContentLoaded);

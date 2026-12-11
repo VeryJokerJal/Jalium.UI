@@ -24,6 +24,7 @@ internal sealed partial class PopupWindow : Decorator, IWindowHost, ILayoutManag
     private IPlatformWindow? _platformWindow;
     private readonly Window _parentWindow;
     private RenderTarget? _renderTarget;
+    private long _successfulPresentCount;
     private RenderTargetDrawingContext? _drawingContext;
     private readonly LayoutManager _layoutManager = new();
     private readonly Dispatcher _dispatcher;
@@ -121,6 +122,10 @@ internal sealed partial class PopupWindow : Decorator, IWindowHost, ILayoutManag
     LayoutManager ILayoutManagerHost.LayoutManager => _layoutManager;
 
     internal nint Handle => _hwnd;
+
+    internal RenderTarget? RenderTarget => _renderTarget;
+
+    internal long SuccessfulPresentCount => Interlocked.Read(ref _successfulPresentCount);
 
     /// <summary>
     /// 拥有此外飞弹窗的顶层 <see cref="Window"/>。
@@ -462,8 +467,7 @@ internal sealed partial class PopupWindow : Decorator, IWindowHost, ILayoutManag
             return;
         }
 
-        _drawingContext?.ClearCache();
-        _drawingContext = null;
+        ReleaseDrawingContextBeforeRenderTargetDisposal();
         _renderTarget?.Dispose();
         _renderTarget = null;
 
@@ -492,6 +496,30 @@ internal sealed partial class PopupWindow : Decorator, IWindowHost, ILayoutManag
         // Match D2D DPI to the parent monitor scale.
         var dpi = (float)(_parentWindow.DpiScale * 96.0);
         _renderTarget.SetDpi(dpi, dpi);
+    }
+
+    private void ReleaseDrawingContextBeforeRenderTargetDisposal()
+    {
+        var drawingContext = _drawingContext;
+        _drawingContext = null;
+        if (drawingContext == null)
+        {
+            return;
+        }
+
+        try
+        {
+            drawingContext.DrainPendingRetainedLayers();
+        }
+        finally
+        {
+            // A cache clear does not detach ImageSource's static eviction and
+            // raster-change handlers. Close the pooled drawing context while
+            // its target is still alive, then release all native resources;
+            // cached brushes and text formats also own backend lifetime pins.
+            drawingContext.Close();
+            drawingContext.ClearCache();
+        }
     }
 
     private void ProcessRender(int generation)
@@ -614,6 +642,7 @@ internal sealed partial class PopupWindow : Decorator, IWindowHost, ILayoutManag
 
                 renderTarget.EndDraw();
                 drawSessionActive = false;
+                Interlocked.Increment(ref _successfulPresentCount);
                 Jalium.UI.Diagnostics.HoverTrace.Bump(Jalium.UI.Diagnostics.HoverTrace.POP_PRESENT);
                 _renderRecoveryAttempts = 0;
             }
@@ -752,10 +781,7 @@ internal sealed partial class PopupWindow : Decorator, IWindowHost, ILayoutManag
             // target before it is replaced (mirrors Window's device-lost
             // recovery; stale handles would otherwise reach the new device).
             Visual.ReleaseRetainedLayersRecursive(this);
-            _drawingContext?.DrainPendingRetainedLayers();
-
-            _drawingContext?.ClearCache();
-            _drawingContext = null;
+            ReleaseDrawingContextBeforeRenderTargetDisposal();
 
             bool forceReplaceContext = exception.Result == JaliumResult.DeviceLost ||
                 string.Equals(exception.Stage, "Create", StringComparison.OrdinalIgnoreCase);
@@ -2851,8 +2877,7 @@ internal sealed partial class PopupWindow : Decorator, IWindowHost, ILayoutManag
 
         lock (_renderLifecycleGate)
         {
-            _drawingContext?.ClearBitmapCache();
-            _drawingContext = null;
+            ReleaseDrawingContextBeforeRenderTargetDisposal();
 
             if (_renderTarget != null)
             {

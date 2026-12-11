@@ -297,6 +297,7 @@ using System.Runtime.CompilerServices;
 [assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.ContentDialogPlacement))]
 [assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.ContentDialogResult))]
 [assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.ContentPresenter))]
+[assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.RetainedContentPresenter))]
 [assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.ContextMenu))]
 [assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.ContextMenuService))]
 [assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.Control))]
@@ -1447,6 +1448,8 @@ using System.Runtime.CompilerServices;
 
 [assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.DevTools.DevToolsButtonVariant))]
 [assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.DevTools.DevToolsActionButton))]
+[assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.DevTools.DevToolsIcon))]
+[assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.DevTools.DevToolsIconKind))]
 [assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.DevTools.DevToolsSegmentedSelector))]
 [assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.DevTools.DevToolsSegmentItem))]
 [assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.DevTools.DevToolsSurfaceKind))]

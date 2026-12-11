@@ -1,4 +1,6 @@
 using Jalium.UI.Interop;
+using Jalium.UI.Media;
+using Jalium.UI.Media.Rendering;
 
 namespace Jalium.UI.Tests;
 
@@ -89,6 +91,63 @@ public sealed class D3D12RetainedLayerParityTests
 
         Assert.True(maxDiff <= tolerance,
             $"{scenario}: maxDiff={maxDiff}, diffPixels~={diffCount / 4}");
+    }
+
+    [RequiresWindowsBackendFact(RenderBackend.D3D12)]
+    public void RectangleClips_ReplayWithIdenticalPixels()
+    {
+        using var window = new HiddenNativeWindow(Width, Height);
+        using var context = new RenderContext(RenderBackend.D3D12, GpuPreference.Auto, RenderingEngine.Impeller);
+        var outer = new RectangleGeometry(new Rect(20.25, 24.5, 96.5, 84.25));
+        var inner = new RectangleGeometry(new Rect(46.5, 40.75, 38, 38));
+        var empty = new RectangleGeometry(Rect.Empty);
+        var fill = new Rect(0, 0, 160, 160);
+        var recorder = new DrawingRecorder();
+        recorder.BindWholeFrame();
+        Draw(recorder);
+        var drawing = recorder.Commit();
+        try
+        {
+            var direct = ReadPixels(Draw);
+            Assert.Equal(255, direct[(55 * Width + 73) * 4 + 2]);
+            Assert.Equal(0, direct[(5 * Width + 5) * 4 + 2]);
+            AssertBuffersClose(direct, ReadPixels(dc => DrawingReplayer.Replay(drawing, dc)),
+                tolerance: 0, scenario: "Recorded rectangle clip");
+        }
+        finally
+        {
+            drawing.Release();
+        }
+
+        void Draw(DrawingContext dc)
+        {
+            ((IOffsetDrawingContext)dc).Offset = new Point(8.5, 12.25);
+            dc.PushTransform(new ScaleTransform(1.25, 0.875));
+            dc.PushClip(outer);
+            dc.DrawRectangle(Brushes.Red, null, fill);
+            dc.PushClip(inner);
+            dc.DrawRectangle(Brushes.White, null, fill);
+            dc.Pop();
+            dc.PushClip(empty);
+            dc.DrawRectangle(Brushes.Blue, null, fill);
+            dc.Pop();
+            dc.Pop();
+            dc.Pop();
+        }
+
+        byte[] ReadPixels(Action<DrawingContext> emit)
+        {
+            using var target = context.CreateRenderTarget(window.Hwnd, Width, Height);
+            using var dc = new RenderTargetDrawingContext(target, context);
+            Assert.True(target.TryBeginDraw());
+            target.Clear(0, 0, 0);
+            emit(dc);
+            Assert.Equal(JaliumResult.Ok, target.RequestReadback());
+            Assert.Equal(JaliumResult.Ok, target.TryEndDraw());
+            var pixels = new byte[Width * Height * 4];
+            Assert.Equal(JaliumResult.Ok, target.FetchReadback(pixels, Width * 4u, out _, out _));
+            return pixels;
+        }
     }
 
     [RequiresBackendFact(RenderBackend.D3D12)]

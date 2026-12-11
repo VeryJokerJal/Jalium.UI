@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using Jalium.UI.Documents;
+using Jalium.UI.Interop;
 using Jalium.UI.Media;
 using Jalium.UI.Media.Imaging;
 using Jalium.UI.Styling;
@@ -226,9 +227,9 @@ internal static class CssMaskPainter
                 }
 
                 var binding = svg is null ? null : new SvgMaskBinding(svg.Definition, outer, outer.Size, mode);
-                var dependencies = new HashSet<ImageSource>(ReferenceEqualityComparer.Instance);
+                var dependencies = binding is null ? null : new SoftwareVectorRasterizer.ImageDependencies();
                 var svgPixels = binding?.Rasterize(bounds, width, height, dependencies);
-                svg?.Observe(dependencies);
+                if (dependencies is { Count: > 0 }) svg!.Observe(dependencies.GetSources());
                 var halfX = bounds.Width / width / 4; var halfY = bounds.Height / height / 4;
                 for (var y = 0; y < height; y++)
                 for (var x = 0; x < width; x++)

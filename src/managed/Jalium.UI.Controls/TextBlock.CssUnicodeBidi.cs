@@ -550,8 +550,10 @@ public partial class TextBlock
         }
     }
 
-    private static bool NeedsBidiParagraph(string text)
+    internal static bool NeedsBidiParagraph(string text)
     {
+        if (Ascii.IsValid(text)) return false;
+
         foreach (var rune in text.EnumerateRunes())
         {
             int value = rune.Value;

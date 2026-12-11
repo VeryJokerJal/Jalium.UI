@@ -271,8 +271,11 @@ public static class IconRendering
         }
 
         // 3. Raw glyph string (PUA codepoint or character)
+        // An explicit zero is the computed text size, not a request to fit a
+        // glyph to the icon slot. Semantic/vector icons use their own bounds.
+        if (!double.IsFinite(defaultFontSize) || defaultFontSize <= 0)
+            return;
         var font = defaultFontFamily ?? s_defaultFontFamily;
-        var fontSize = defaultFontSize > 0 ? defaultFontSize : Math.Min(targetRect.Width, targetRect.Height);
-        DrawGlyph(dc, trimmed, font, fontSize, targetRect, foreground);
+        DrawGlyph(dc, trimmed, font, defaultFontSize, targetRect, foreground);
     }
 }

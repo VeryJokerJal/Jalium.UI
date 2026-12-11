@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using Jalium.UI.Interop;
 using Xunit.Abstractions;
 
 namespace Jalium.UI.Tests.DeviceLost;
@@ -445,7 +446,12 @@ public sealed class DeviceRemovalInjectionTests
 
         if (exitCode == 2)
         {
-            _output.WriteLine($"SKIP: harness reported no usable D3D12 device — '{scenario}' needs a real GPU.");
+            var requestedBackend = backend == "vulkan" ? RenderBackend.Vulkan : RenderBackend.D3D12;
+            Assert.False(
+                BackendAvailabilityProbe.IsAvailable(requestedBackend, out _),
+                $"harness '{scenario}' reported unavailable {requestedBackend}, but that backend is available " +
+                $"to the test host. The child process must execute the requested backend. Harness: {exe}\n{all}");
+            _output.WriteLine($"SKIP: harness reported no usable {requestedBackend} device — '{scenario}' needs a real GPU.");
             return;
         }
 

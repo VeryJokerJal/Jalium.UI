@@ -17,6 +17,31 @@ namespace {
     bool       g_comInitialized   = false;
     bool       g_mfStarted        = false;
     uint32_t   g_supportedCodecs  = 0;
+
+    class ScopedComInitialization {
+    public:
+        ScopedComInitialization()
+            : result_(CoInitializeEx(nullptr, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE))
+        {
+        }
+
+        ~ScopedComInitialization()
+        {
+            if (result_ == S_OK || result_ == S_FALSE) CoUninitialize();
+        }
+
+        bool IsAvailable() const
+        {
+            // An existing STA is also usable; do not change or release its apartment.
+            return result_ == S_OK || result_ == S_FALSE || result_ == RPC_E_CHANGED_MODE;
+        }
+
+        ScopedComInitialization(const ScopedComInitialization&) = delete;
+        ScopedComInitialization& operator=(const ScopedComInitialization&) = delete;
+
+    private:
+        HRESULT result_;
+    };
 }
 
 jalium_media_status_t Initialize()
@@ -45,12 +70,6 @@ jalium_media_status_t Initialize()
         return JALIUM_MEDIA_E_PLATFORM;
     }
     g_mfStarted = true;
-
-    g_supportedCodecs = ProbeSupportedCodecs();
-    if (g_supportedCodecs == 0) {
-        // No decoders found — at minimum H.264 should always be present on Win10+.
-        g_supportedCodecs = JALIUM_CODEC_H264;
-    }
 
     // Register the MF-backed AAC decoder into the cross-platform audio dispatch
     // table. Memory-based AAC is deferred — pass nullptr so that path keeps
@@ -97,6 +116,25 @@ bool IsInitialized()
 uint32_t GetSupportedVideoCodecs()
 {
     std::lock_guard<std::mutex> lock(g_initMutex);
+    if (g_initCount == 0) {
+        return 0;
+    }
+
+    // Images and audio need media initialization without enumerating video
+    // decoders. Discover capabilities only when requested, once per initialized
+    // lifetime. The H.264 fallback makes zero an unambiguous "not probed" value.
+    if (g_supportedCodecs == 0) {
+        // The first query may run on a different thread from Initialize(). MFT
+        // activation objects require COM on this thread, even when MF is started.
+        ScopedComInitialization com;
+        if (!com.IsAvailable()) return 0; // Leave the cache empty so a later query can retry.
+
+        g_supportedCodecs = ProbeSupportedCodecs();
+        if (g_supportedCodecs == 0) {
+            // No decoders found — at minimum H.264 should always be present on Win10+.
+            g_supportedCodecs = JALIUM_CODEC_H264;
+        }
+    }
     return g_supportedCodecs;
 }
 

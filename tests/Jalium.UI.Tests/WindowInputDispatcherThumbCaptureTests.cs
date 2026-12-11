@@ -76,9 +76,11 @@ public sealed class WindowInputDispatcherThumbCaptureTests
         second.AddHandler(UIElement.PreviewMouseWheelEvent, new MouseWheelEventHandler((_, e) => cancelled = e));
         routing.Cancel();
         Assert.Equal(MouseWheelPhase.Cancelled, cancelled?.Phase);
-        Assert.Same(first, routing.ResolveTarget(first, root, MouseWheelPhase.Changed, MouseWheelPhase.None));
+        Assert.Null(routing.ResolveTarget(first, root, MouseWheelPhase.Changed, MouseWheelPhase.None));
+        Assert.Same(first, routing.ResolveTarget(first, root, MouseWheelPhase.Began, MouseWheelPhase.None));
         root.Children.Remove(first);
-        Assert.Same(second, routing.ResolveTarget(second, root, MouseWheelPhase.Changed, MouseWheelPhase.None));
+        Assert.Same(root, routing.ResolveTarget(second, root, MouseWheelPhase.Changed, MouseWheelPhase.None));
+        Assert.Same(second, routing.ResolveTarget(second, root, MouseWheelPhase.Began, MouseWheelPhase.None));
     }
 
     [Fact]

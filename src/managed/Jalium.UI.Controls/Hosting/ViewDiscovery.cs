@@ -257,7 +257,7 @@ internal static class ViewDiscovery
             "JIT assemblies that were built without the Jalium source generator.")]
     private static IEnumerable<Type> GetExportedTypesSafe(Assembly assembly)
     {
-        if (AotTypeRegistry.TryGetTypes(assembly, out var generatedTypes))
+        if (AotTypeRegistry.TryGetCompleteTypes(assembly, out var generatedTypes))
         {
             return generatedTypes.Where(static type => type.IsVisible);
         }

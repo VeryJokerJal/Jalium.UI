@@ -95,6 +95,12 @@ public sealed class SymbolTypeHelper
         return null;
     }
 
+    internal bool HasImplicitConversion(ITypeSymbol source, ITypeSymbol destination)
+        => _compilation.ClassifyCommonConversion(source, destination).IsImplicit;
+
+    internal bool IsAccessibleFromGeneratedAssembly(ISymbol symbol)
+        => _compilation.IsSymbolAccessibleWithin(symbol, _compilation.Assembly);
+
     /// <summary>
     /// Returns the qualified global-prefixed name for a symbol so the SG can drop it into
     /// generated source verbatim. Falls back to <c>System.Object</c> when the symbol is

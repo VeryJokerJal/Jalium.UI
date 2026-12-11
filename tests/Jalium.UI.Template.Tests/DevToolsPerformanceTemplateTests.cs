@@ -138,7 +138,7 @@ public sealed class DevToolsPerformanceTemplateTests
         Layout(row, 800, 80); Assert.Equal(1, Grid.GetColumnSpan(Part<TextBlock>(row, "PART_Name"))); Assert.Equal(0, Grid.GetRow(Part<TextBlock>(row, "PART_Calls")));
         row.IsHeader = true; Assert.Equal("API", Part<TextBlock>(row, "PART_Name").Text); Assert.Equal("CALLS", Part<TextBlock>(row, "PART_Calls").Text);
         row.IsHeader = false; Assert.Equal(item.Name, Part<TextBlock>(row, "PART_Name").Text);
-        item.Tone = DevToolsPerformanceTone.Accent; Assert.Equal(Color.FromRgb(0xFF, 0xB2, 0x2E), Assert.IsType<SolidColorBrush>(Part<TextBlock>(row, "PART_Total").Foreground).Color);
+        item.Tone = DevToolsPerformanceTone.Accent; Assert.Same(row.TryFindResource("DevTools.Accent"), Part<TextBlock>(row, "PART_Total").Foreground);
         Assert.Contains(item.Name, row.GetAutomationPeer()!.GetName());
     }
 

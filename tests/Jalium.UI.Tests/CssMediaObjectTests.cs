@@ -48,9 +48,8 @@ public sealed class CssMediaObjectTests
         CssBorderRadiusTests.Layout(media, 100, 100);
         Assert.Equal(new Rect(-70, 10, 160, 80), DrawnRect(media));
         Assert.Contains(Commands(media), static command =>
-            command.Kind == DrawCommandKind.PushClip &&
-            command.A is RectangleGeometry geometry &&
-            geometry.Bounds == new Rect(10, 10, 80, 80));
+            command.Kind == DrawCommandKind.PushRectangleClip &&
+            command.RectangleClipBounds == new Rect(10, 10, 80, 80));
         Assert.Equal((160, 80), DecoderTarget(media, new Size(100, 100)));
     }
 

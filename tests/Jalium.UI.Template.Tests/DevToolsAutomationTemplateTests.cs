@@ -95,7 +95,21 @@ public sealed class DevToolsAutomationTemplateTests
         Assert.Contains(Descendants<DevToolsAutomationPeerRow>(tree), row => ReferenceEquals(row.Item, leaf));
         Assert.Same(leaf, view.SelectedItem);
         var rootContainer = Assert.IsType<TreeViewItem>(tree.ItemContainerGenerator.ContainerFromIndex(0));
+        var childContainer = Assert.Single(Descendants<TreeViewItem>(rootContainer), row => ReferenceEquals(row.Header, child));
+        var leafContainer = Assert.Single(Descendants<TreeViewItem>(childContainer), row => ReferenceEquals(row.Header, leaf));
+        var inspectorRow = new DevToolsTreeItem { Level = 1, Content = "Inspector element" };
+        Layout(inspectorRow, 400, 28);
+        Assert.Equal(inspectorRow.IndentWidth, childContainer.IndentWidth);
+        Assert.Equal(inspectorRow.MinHeight, Part<Border>(childContainer, "PART_HeaderBorder").ActualHeight);
+        Assert.Same(Part<Border>(inspectorRow, "PART_Selection").Style, Part<Border>(leafContainer, "PART_Selection").Style);
+        Assert.Equal(Visibility.Visible, Part<Border>(leafContainer, "PART_Selection").Visibility);
+        Assert.Equal(Visibility.Collapsed, Part<Border>(leafContainer, "PART_ExpanderBorder").Visibility);
         rootContainer.IsSelected = true; Assert.Same(root, view.SelectedItem); Assert.False(leaf.IsSelected);
+        var chevron = Part<DevToolsIcon>(rootContainer, "PART_Chevron");
+        Assert.Equal(DevToolsIconKind.ChevronDown, chevron.Kind);
+        rootContainer.IsExpanded = false;
+        Assert.Equal(DevToolsIconKind.ChevronRight, chevron.Kind);
+        rootContainer.IsExpanded = true;
         var oldTemplate = view.Template; view.Template = EmptyTemplate(); Layout(view);
         tree.RaiseEvent(new RoutedPropertyChangedEventArgs<object?>(root, leaf, TreeView.SelectedItemChangedEvent));
         Assert.Same(root, view.SelectedItem); Assert.Null(tree.ItemsSource);
@@ -109,6 +123,11 @@ public sealed class DevToolsAutomationTemplateTests
     {
         var item = Node("Initial"); var row = new DevToolsAutomationPeerRow { Item = item }; Layout(row, 380, 70);
         item.PeerName = "Updated"; Assert.Equal("Updated", Part<TextBlock>(row, "PART_Name").Text);
+        var icon = Part<DevToolsIcon>(row, "PART_NodeIcon");
+        Assert.Equal(DevToolsIconKind.Focus, icon.Kind);
+        item.Role = "Image";
+        Assert.Equal("Image", Part<TextBlock>(row, "PART_Role").Text);
+        Assert.Equal(DevToolsIconKind.Image, icon.Kind);
         var peer = UIElementAutomationPeer.CreatePeerForElement(row)!; Assert.Contains("Updated", peer.GetName());
         AutomationProperties.SetName(row, "Explicit peer"); Assert.Equal("Explicit peer", peer.GetName());
         item.IsIssue = true; Assert.Equal(Color.FromRgb(0xED, 0xA6, 0x3C), Assert.IsType<SolidColorBrush>(Part<TextBlock>(row, "PART_Name").Foreground).Color);

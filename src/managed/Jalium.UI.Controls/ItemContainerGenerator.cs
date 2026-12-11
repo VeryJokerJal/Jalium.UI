@@ -18,8 +18,6 @@ public sealed class ItemContainerGenerator : IRecyclingItemContainerGenerator
     private readonly LogicalItemAccessor _itemAccessor;
     private readonly ReadOnlyCollection<object> _items;
     private readonly Dictionary<int, ItemContainerMap> _realizedItems = new();
-
-    internal bool HasRealizedContainers => _realizedItems.Count != 0;
     private readonly Dictionary<DependencyObject, int> _containerToIndex = new(ReferenceEqualityComparer.Instance);
     private readonly ContainerRecyclePool _recyclePool = new();
     private readonly HashSet<DependencyObject> _poolEntriesWithPreservedContent =
@@ -97,11 +95,21 @@ public sealed class ItemContainerGenerator : IRecyclingItemContainerGenerator
     /// </summary>
     public DependencyObject? ContainerFromIndex(int index)
     {
-        return _host.Items.GetOccurrenceAt(index) is { } row ? ContainerFromOccurrence(row) : null;
+        return _host.Items.GetExistingOccurrenceAt(index) is { } row ? ContainerFromOccurrence(row) : null;
     }
 
-    internal DependencyObject? ContainerFromOccurrence(ItemOccurrence row) => row.IsAlive
-        ? _realizedItems.Values.Where(map => ReferenceEquals(map.Occurrence, row)).Select(map => map.Container).FirstOrDefault() : null;
+    internal DependencyObject? ContainerFromOccurrence(ItemOccurrence row)
+    {
+        if (!row.IsAlive) return null;
+        if (_realizedItems.TryGetValue(row.Index, out var map) && ReferenceEquals(map.Occurrence, row))
+            return map.Container;
+
+        // An item change can move the occurrence before the generator receives
+        // its change notification and updates the realized index keys.
+        foreach (var candidate in _realizedItems.Values)
+            if (ReferenceEquals(candidate.Occurrence, row)) return candidate.Container;
+        return null;
+    }
 
     /// <summary>
     /// Returns the container for the specified item.
@@ -116,7 +124,9 @@ public sealed class ItemContainerGenerator : IRecyclingItemContainerGenerator
             }
         }
 
-        return _realizedItems.Values.Where(map => map.Occurrence?.IsAlive == true && Equals(map.Item, item)).Select(map => map.Container).FirstOrDefault();
+        foreach (var map in _realizedItems.Values)
+            if (map.Occurrence?.IsAlive == true && Equals(map.Item, item)) return map.Container;
+        return null;
     }
 
     /// <summary>
@@ -474,6 +484,8 @@ public sealed class ItemContainerGenerator : IRecyclingItemContainerGenerator
         return GetSortedRealizedIndices();
     }
 
+    internal bool HasRealizedContainers => _realizedItems.Count != 0;
+
     #endregion
 
     #region Internal - Collection Change Handling
@@ -524,18 +536,22 @@ public sealed class ItemContainerGenerator : IRecyclingItemContainerGenerator
         // receive the position relative to the pre-mutation state.
         var position = GeneratorPositionFromIndex(index);
 
-        var keys = _realizedItems.Keys.Where(k => k >= index).OrderByDescending(k => k).ToArray();
-        foreach (var key in keys)
+        var keys = GetSortedRealizedIndices();
+        if (keys.Count > 0 && keys[^1] >= index)
         {
-            var map = _realizedItems[key];
-            _realizedItems.Remove(key);
-            var newIndex = key + count;
-            map.ItemIndex = newIndex;
-            _realizedItems[newIndex] = map;
-            _containerToIndex[map.Container] = newIndex;
+            for (int i = keys.Count - 1; i >= 0 && keys[i] >= index; i--)
+            {
+                int key = keys[i];
+                var map = _realizedItems[key];
+                _realizedItems.Remove(key);
+                var newIndex = key + count;
+                map.ItemIndex = newIndex;
+                _realizedItems[newIndex] = map;
+                _containerToIndex[map.Container] = newIndex;
+            }
+            MarkSortedCacheDirty();
         }
 
-        MarkSortedCacheDirty();
         ItemsChanged?.Invoke(this, new ItemsChangedEventArgs(
             NotifyCollectionChangedAction.Add, position, count, 0, index));
     }

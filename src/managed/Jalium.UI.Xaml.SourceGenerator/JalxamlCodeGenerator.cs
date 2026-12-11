@@ -26,7 +26,7 @@ internal static class JalxamlCodeGenerator
     /// VALUE-EXPRESSION Razor (<c>@(expr)</c> / <c>@identifier</c>) is lowered in-place by
     /// the per-attribute / per-text-node emitters and does NOT bail here.
     /// </summary>
-    public static string? TryEmitInitializeBody(JalxamlParseResult result, SymbolTypeHelper? symbols, XmlnsTypeResolver? xmlnsResolver = null, string? componentUri = null)
+    public static string? TryEmitInitializeBody(JalxamlParseResult result, SymbolTypeHelper? symbols, XmlnsTypeResolver? xmlnsResolver = null, string? componentUri = null, ICollection<ISymbol>? reflectedMembers = null)
     {
         if (result.Root == null || result.HasStructuralRazor)
         {
@@ -55,7 +55,7 @@ internal static class JalxamlCodeGenerator
         var sb = new StringBuilder();
         var counter = new IndexCounter();
         var namedAlready = new HashSet<string>(StringComparer.Ordinal);
-        var ctx = new EmitContext(symbols, result.RootPrefixMappings, xmlnsResolver);
+        var ctx = new EmitContext(symbols, result.RootPrefixMappings, xmlnsResolver, reflectedMembers: reflectedMembers);
 
         // Open: cast `this` to the strongly-typed root, begin a build context.
         var baseUri = componentUri is null ? "null"
@@ -830,7 +830,8 @@ internal static class JalxamlCodeGenerator
                 dictionaryContext.RootPrefixes,
                 dictionaryContext.XmlnsResolver,
                 ownerExpression: "__owner",
-                contextExpression: contextVariable)
+                contextExpression: contextVariable,
+                reflectedMembers: dictionaryContext.ReflectedMembers)
             {
                 DeferredStyles = plan,
             };
@@ -918,18 +919,91 @@ internal static class JalxamlCodeGenerator
         /// <summary>C# expression naming the active build context in emitted code.</summary>
         public string ContextExpression { get; }
 
+        // Only members used by an emitted runtime fallback belong here. Direct
+        // setters already root their code and must not expose unrelated annotated
+        // setters (such as ItemsPanelTemplate.PanelType) to reflection.
+        public ICollection<ISymbol> ReflectedMembers { get; }
+
         public EmitContext(
             SymbolTypeHelper? symbols,
             IReadOnlyDictionary<string, string>? rootPrefixes = null,
             XmlnsTypeResolver? xmlnsResolver = null,
             string ownerExpression = "this",
-            string contextExpression = "__ctx")
+            string contextExpression = "__ctx",
+            ICollection<ISymbol>? reflectedMembers = null)
         {
             Symbols = symbols;
             RootPrefixes = rootPrefixes ?? new Dictionary<string, string>(StringComparer.Ordinal);
             XmlnsResolver = xmlnsResolver;
             OwnerExpression = ownerExpression;
             ContextExpression = contextExpression;
+            ReflectedMembers = reflectedMembers ?? new List<ISymbol>();
+        }
+
+        public void PreserveProperty(INamedTypeSymbol? owner, string propertyName, bool collection = false)
+        {
+            if (owner == null || Symbols?.ResolveProperty(owner, propertyName) is not { } property)
+                return;
+            ReflectedMembers.Add(property);
+
+            var valueType = property.Type;
+            if (valueType is INamedTypeSymbol { OriginalDefinition.SpecialType: SpecialType.System_Nullable_T } nullable)
+                valueType = nullable.TypeArguments[0];
+            if (valueType.TypeKind == TypeKind.Enum)
+            {
+                // Runtime literal conversion parses enum names rather than their
+                // numeric values. Preserve those exact named constants as well.
+                foreach (var field in valueType.GetMembers().OfType<IFieldSymbol>())
+                    if (field.HasConstantValue) ReflectedMembers.Add(field);
+            }
+
+            if (collection && property.Type is INamedTypeSymbol collectionType &&
+                !collectionType.AllInterfaces.Any(type => type.ToDisplayString() is "System.Collections.IList" or "System.Collections.IDictionary"))
+            {
+                for (var current = collectionType; current != null; current = current.BaseType)
+                    foreach (var add in current.GetMembers("Add").OfType<IMethodSymbol>())
+                        if (!add.IsStatic && add.DeclaredAccessibility == Accessibility.Public && add.Parameters.Length == 1)
+                            ReflectedMembers.Add(add);
+            }
+        }
+
+        public void PreserveAttachedProperty(INamedTypeSymbol? owner, string propertyName)
+        {
+            for (var current = owner; current != null; current = current.BaseType)
+            {
+                foreach (var member in current.GetMembers("Set" + propertyName).OfType<IMethodSymbol>())
+                    if (member.IsStatic && member.DeclaredAccessibility == Accessibility.Public && member.Parameters.Length == 2)
+                        ReflectedMembers.Add(member);
+                foreach (var field in current.GetMembers(propertyName + "Property").OfType<IFieldSymbol>())
+                    if (field.IsStatic && field.DeclaredAccessibility == Accessibility.Public)
+                        ReflectedMembers.Add(field);
+            }
+        }
+
+        public void PreserveContentProperty(INamedTypeSymbol? owner)
+        {
+            if (owner == null) return;
+            if (ResolveContentPropertyName(owner) is { } name)
+                PreserveProperty(owner, name, collection: true);
+            // TextBlock's text-node path intentionally uses Text rather than Inlines.
+            for (var current = owner; current != null; current = current.BaseType)
+                if (current.ToDisplayString() == "Jalium.UI.Controls.TextBlock")
+                {
+                    PreserveProperty(current, "Text");
+                    break;
+                }
+        }
+
+        public void PreserveImplicitResourceKey(INamedTypeSymbol? owner)
+        {
+            for (var current = owner; current != null; current = current.BaseType)
+                foreach (var attribute in current.GetAttributes())
+                    if (attribute.AttributeClass?.Name == "DictionaryKeyPropertyAttribute" &&
+                        attribute.ConstructorArguments.FirstOrDefault().Value is string name)
+                    {
+                        PreserveProperty(owner, name);
+                        return;
+                    }
         }
 
         public INamedTypeSymbol? ResolveType(string fullMetadataName)
@@ -998,7 +1072,8 @@ internal static class JalxamlCodeGenerator
         JalxamlParseResult result,
         SymbolTypeHelper? symbols,
         XmlnsTypeResolver? xmlnsResolver = null,
-        bool deferFrameworkThemeStyles = false)
+        bool deferFrameworkThemeStyles = false,
+        ICollection<ISymbol>? reflectedMembers = null)
     {
         if (result.Root == null || result.HasStructuralRazor)
             return null;
@@ -1014,7 +1089,7 @@ internal static class JalxamlCodeGenerator
         var sb = new StringBuilder();
         var counter = new IndexCounter();
         var namedAlready = new HashSet<string>(StringComparer.Ordinal);
-        var ctx = new EmitContext(symbols, result.RootPrefixMappings, xmlnsResolver, ownerExpression: "__target");
+        var ctx = new EmitContext(symbols, result.RootPrefixMappings, xmlnsResolver, ownerExpression: "__target", reflectedMembers: reflectedMembers);
         if (deferFrameworkThemeStyles)
         {
             ctx.DeferredStyles = CreateDeferredStylePlan(result.Root, ctx);
@@ -1210,6 +1285,7 @@ internal static class JalxamlCodeGenerator
                 continue;
             if (attr.LocalName == "Class")
                 continue; // x:Class is handled at compile time, not at runtime.
+            if (attr.LocalName == "Name") ctx.PreserveProperty(elementSymbol, "Name");
             sb.AppendLine($"{pad}global::Jalium.UI.Markup.XamlBuilder.ApplyXDirective({varName}, \"{attr.LocalName}\", {EscapeStringLiteral(attr.Value)}, {ctx.ContextExpression});");
         }
 
@@ -1220,6 +1296,7 @@ internal static class JalxamlCodeGenerator
                 attr.LocalName == "Name" &&
                 string.IsNullOrEmpty(attr.Prefix))
             {
+                ctx.PreserveProperty(elementSymbol, "Name");
                 sb.AppendLine($"{pad}global::Jalium.UI.Markup.XamlBuilder.ApplyXDirective({varName}, \"Name\", {EscapeStringLiteral(attr.Value)}, {ctx.ContextExpression});");
             }
         }
@@ -1294,7 +1371,7 @@ internal static class JalxamlCodeGenerator
                 if (ctx.DeferredStyles?.TryGetLiteralBrush(child, out var literalBrush) == true)
                 {
                     sb.AppendLine(
-                        $"{pad}{varName}.AddDeferredLiteralSolidColorBrush({literalBrush.Key.Expression}, 0x{literalBrush.Argb:X8}u);");
+                        $"{pad}global::Jalium.UI.Markup.XamlBuilder.AddDeferredLiteralSolidColorBrush({varName}, {literalBrush.Key.Expression}, 0x{literalBrush.Argb:X8}u);");
                     continue;
                 }
 
@@ -1318,6 +1395,7 @@ internal static class JalxamlCodeGenerator
         // reassignment the dictionary entry would still be the default Color (0,0,0,0).
         if (!isTemplate && !string.IsNullOrEmpty(node.TextContent))
         {
+            ctx.PreserveContentProperty(elementSymbol);
             // Razor text-content fast path: TextBlock "Count: @Items.Count" → SetContentRazorBinding.
             if (RazorExpressionLowering.TryLowerAttributeValue(node.TextContent!, out var contentExpr, out var contentDeps))
             {
@@ -1397,7 +1475,7 @@ internal static class JalxamlCodeGenerator
         sb.AppendLine($"{innerPad}try");
         sb.AppendLine($"{innerPad}{{");
         var templateContext = new EmitContext(ctx.Symbols, ctx.RootPrefixes, ctx.XmlnsResolver,
-            ownerExpression: ctx.OwnerExpression, contextExpression: context)
+            ownerExpression: ctx.OwnerExpression, contextExpression: context, reflectedMembers: ctx.ReflectedMembers)
         {
             DeferredStyles = ctx.DeferredStyles,
         };
@@ -1638,6 +1716,7 @@ internal static class JalxamlCodeGenerator
         // away from the reflection-heavy RazorExpressionAnalyzer in the hot path.
         if (RazorExpressionLowering.TryLowerAttributeValue(attr.Value, out var razorExpr, out var razorDeps))
         {
+            ctx.PreserveProperty(elementSymbol, attr.LocalName);
             sb.AppendLine($"{pad}global::Jalium.UI.Markup.XamlBuilder.SetRazorBinding({varName}, \"{attr.LocalName}\", {EscapeStringLiteral(razorExpr!)}, {RazorExpressionLowering.EmitDependencyArray(razorDeps!)}, {ctx.ContextExpression});");
             return;
         }
@@ -1682,13 +1761,16 @@ internal static class JalxamlCodeGenerator
             switch (extKind)
             {
                 case SimpleMarkupKind.StaticResource:
+                    ctx.PreserveProperty(elementSymbol, attr.LocalName);
                     sb.AppendLine($"{pad}global::Jalium.UI.Markup.XamlBuilder.SetStaticResource({varName}, \"{attr.LocalName}\", {EscapeStringLiteral(extKey!)}, {ctx.ContextExpression});");
                     return;
                 case SimpleMarkupKind.ThemeResource:
                 case SimpleMarkupKind.DynamicResource:
+                    ctx.PreserveProperty(elementSymbol, attr.LocalName);
                     sb.AppendLine($"{pad}global::Jalium.UI.Markup.XamlBuilder.SetDynamicResource({varName}, \"{attr.LocalName}\", {EscapeStringLiteral(extKey!)}, {ctx.ContextExpression});");
                     return;
                 case SimpleMarkupKind.TemplateBinding:
+                    ctx.PreserveProperty(elementSymbol, attr.LocalName);
                     sb.AppendLine($"{pad}global::Jalium.UI.Markup.XamlBuilder.SetTemplateBinding({varName}, \"{attr.LocalName}\", {EscapeStringLiteral(extKey!)}, {ctx.ContextExpression});");
                     return;
                 case SimpleMarkupKind.XNull:
@@ -1707,6 +1789,7 @@ internal static class JalxamlCodeGenerator
         if (!isSetterValueAttribute &&
             BindingMarkupLowering.TryLower(attr.Value, out var bindPath, out var bindNames, out var bindValues))
         {
+            ctx.PreserveProperty(elementSymbol, attr.LocalName);
             var pathExpr = bindPath == null ? "null" : EscapeStringLiteral(bindPath);
             sb.AppendLine(
                 $"{pad}global::Jalium.UI.Markup.XamlBuilder.SetCompiledBinding({varName}, \"{attr.LocalName}\", {pathExpr}, {EmitStringArray(bindNames)}, {EmitStringArray(bindValues)}, {ctx.ContextExpression});");
@@ -1718,6 +1801,16 @@ internal static class JalxamlCodeGenerator
             var property = ctx.Symbols.ResolveProperty(elementSymbol, attr.LocalName);
             if (property != null && !property.IsReadOnly && property.SetMethod != null && property.SetMethod.DeclaredAccessibility == Accessibility.Public)
             {
+                // A statically resolved x:Static is a real member access, not a
+                // string that requires the member's reflection metadata to survive.
+                // Keep Setter.Value's existing deferred evaluation semantics.
+                if (!isSetterValueAttribute &&
+                    TryResolveStaticMember(attr.Value, ctx, property.Type, out var staticExpression))
+                {
+                    sb.AppendLine($"{pad}{varName}.{attr.LocalName} = {staticExpression};");
+                    return;
+                }
+
                 // Type-typed properties and DataTemplate.DataType can both carry an XML
                 // type token. Resolve the prefix at compile time so we can emit a typed
                 // `typeof(...)` literal.
@@ -1764,7 +1857,56 @@ internal static class JalxamlCodeGenerator
         var castType = elementSymbol != null
             ? SymbolTypeHelper.ToGlobalName(elementSymbol)
             : "global::System.Object";
+        ctx.PreserveProperty(elementSymbol, attr.LocalName);
         sb.AppendLine($"{pad}{varName} = ({castType})global::Jalium.UI.Markup.XamlBuilder.SetProperty({varName}, \"{attr.LocalName}\", {EscapeStringLiteral(attr.Value)}, {ctx.ContextExpression});");
+    }
+
+    private static bool TryResolveStaticMember(string value, EmitContext ctx, ITypeSymbol targetType,
+        out string expression)
+    {
+        expression = string.Empty;
+        var text = value.Trim();
+        const string prefix = "{x:Static ";
+        if (!text.StartsWith(prefix, StringComparison.Ordinal) || !text.EndsWith("}", StringComparison.Ordinal) ||
+            ctx.Symbols == null)
+            return false;
+
+        var member = text.Substring(prefix.Length, text.Length - prefix.Length - 1).Trim();
+        if (member.StartsWith("Member=", StringComparison.OrdinalIgnoreCase))
+            member = member.Substring("Member=".Length).Trim();
+        var dot = member.LastIndexOf('.');
+        if (dot <= 0 || dot == member.Length - 1 ||
+            !ctx.TryResolvePrefixedType(member.Substring(0, dot), out var ownerName))
+            return false;
+
+        var memberName = member.Substring(dot + 1);
+        var owner = ctx.ResolveType(ownerName.Replace("global::", string.Empty));
+        // A public member on an inaccessible owner cannot appear in generated C#.
+        if (owner == null || !ctx.Symbols.IsAccessibleFromGeneratedAssembly(owner))
+            return false;
+
+        for (var current = owner; current != null; current = current.BaseType)
+        {
+            foreach (var symbol in current.GetMembers(memberName))
+            {
+                if (!symbol.IsStatic || symbol.DeclaredAccessibility != Accessibility.Public ||
+                    !ctx.Symbols.IsAccessibleFromGeneratedAssembly(symbol))
+                    continue;
+                var memberType = symbol switch
+                {
+                    IFieldSymbol field => field.Type,
+                    IPropertySymbol p when p.GetMethod is { DeclaredAccessibility: Accessibility.Public } getter &&
+                        !p.IsIndexer && ctx.Symbols.IsAccessibleFromGeneratedAssembly(getter) => p.Type,
+                    _ => null
+                };
+                if (memberType != null && ctx.Symbols.HasImplicitConversion(memberType, targetType))
+                {
+                    expression = $"{ownerName}.{memberName}";
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private enum SimpleMarkupKind
@@ -1943,6 +2085,7 @@ internal static class JalxamlCodeGenerator
                 return;
             }
 
+            ctx.PreserveAttachedProperty(ownerSymbol, prop);
             sb.AppendLine(
                 $"{pad}global::Jalium.UI.Markup.XamlBuilder.SetCompiledAttachedBinding({targetVar}, \"{owner}\", \"{prop}\", {pathExpr}, {EmitStringArray(bindNames)}, {EmitStringArray(bindValues)}, {ctx.ContextExpression}, {EscapeStringLiteral(ownerNamespace)});");
             return;
@@ -1976,6 +2119,7 @@ internal static class JalxamlCodeGenerator
         }
 
         // Generic path: forward to the runtime which resolves the owner type and converter.
+        ctx.PreserveAttachedProperty(ownerSymbol, prop);
         sb.AppendLine(
             $"{pad}global::Jalium.UI.Markup.XamlBuilder.SetAttachedProperty({targetVar}, \"{owner}\", \"{prop}\", {EscapeStringLiteral(value)}, {ctx.ContextExpression}, {EscapeStringLiteral(ownerNamespace)});");
     }
@@ -2112,6 +2256,7 @@ internal static class JalxamlCodeGenerator
         // child, populate it, then route to ApplyPropertyElementChild on the parent. The
         // runtime decides between collection-add / dictionary-insert / single-value set
         // based on the parent's declared property type.
+        ctx.PreserveProperty(parentSymbol, pe.PropertyName, collection: true);
         for (var i = 0; i < pe.Children.Count; i++)
         {
             var child = pe.Children[i];
@@ -2266,6 +2411,8 @@ internal static class JalxamlCodeGenerator
         if (parentNode != null &&
             parentNode.ResolvedClrTypeName == "Jalium.UI.ResourceDictionary")
         {
+            if (resourceKey == null && childNode.ResolvedClrTypeName is { } childType)
+                ctx.PreserveImplicitResourceKey(ctx.ResolveType(childType));
             sb.AppendLine($"{innerPad}global::Jalium.UI.Markup.XamlBuilder.AddChild({parentVar}, {childVar}, {ctx.ContextExpression}, {keyExpr});");
             return;
         }
@@ -2342,6 +2489,8 @@ internal static class JalxamlCodeGenerator
         }
 
         // Fallback: runtime AddChild walks ContentPropertyAttribute on the parent type.
+        if (parentNode?.ResolvedClrTypeName is { } parentType)
+            ctx.PreserveContentProperty(ctx.ResolveType(parentType));
         sb.AppendLine($"{innerPad}global::Jalium.UI.Markup.XamlBuilder.AddChild({parentVar}, {childVar}, {ctx.ContextExpression}, {keyExpr});");
     }
 

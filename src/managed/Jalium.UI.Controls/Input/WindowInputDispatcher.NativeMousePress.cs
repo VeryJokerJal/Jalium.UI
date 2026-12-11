@@ -18,9 +18,10 @@ internal sealed partial class WindowInputDispatcher
         catch (Exception error) { failure = error; }
         if (nativeMouse && !completed && _mousePressEpoch == press)
         {
+            void RecordFailure(Exception error) => failure ??= error;
             void Notify(Action action)
             {
-                try { action(); } catch (Exception error) { failure ??= error; }
+                try { action(); } catch (Exception error) { RecordFailure(error); }
             }
             bool SamePress() => _mousePressEpoch == press && Mouse.PressEpoch == globalPress;
             // Detach old ownership before notifications can install a successor.
@@ -33,7 +34,7 @@ internal sealed partial class WindowInputDispatcher
             Action? cancel = null;
             Notify(() => cancel = PrepareNativeMouseDragCompletion(inputLifetime: SamePress));
             var pressed = DetachPressedChain(_mousePressedChain);
-            ClearDetachedPressedChain(pressed, _mousePressedChain, _keyboardPressedChain, error => failure ??= error);
+            ClearDetachedPressedChain(pressed, _mousePressedChain, _keyboardPressedChain, RecordFailure);
             if (cancel is not null) Notify(cancel);
         }
         if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();

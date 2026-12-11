@@ -106,6 +106,17 @@ public sealed class DevToolsDetailsTemplateTests
         var editor = Assert.IsType<TextBox>(view.FindName("PART_Editor")); Assert.True(editor.IsReadOnly); Assert.True(editor.AcceptsReturn); Assert.Equal(view.Text,editor.Text);
         Assert.Equal(VerticalAlignment.Top,editor.VerticalContentAlignment); Assert.Equal(HorizontalAlignment.Left,editor.HorizontalContentAlignment);
         Assert.Equal("XAML",AutomationProperties.GetName(editor));
+        Assert.True(view.CopyCommand.CanExecute(null));
+        var wrap = Assert.IsType<DevToolsActionButton>(view.FindName("PART_Wrap"));
+        var scroll = Assert.IsType<ScrollViewer>(view.FindName("PART_CodeScroll"));
+        wrap.PerformClick();
+        Assert.Equal(TextWrapping.Wrap, editor.TextWrapping);
+        Assert.Equal(ScrollBarVisibility.Disabled, scroll.HorizontalScrollBarVisibility);
+        wrap.PerformClick();
+        Assert.Equal(TextWrapping.NoWrap, editor.TextWrapping);
+        Assert.Equal(ScrollBarVisibility.Auto, scroll.HorizontalScrollBarVisibility);
+        view.Text = string.Empty;
+        Assert.False(view.CopyCommand.CanExecute(null));
         var original = view.Template; var blank = new ControlTemplate(typeof(DevToolsXamlView)); blank.SetVisualTree(() => new Border()); view.Template = blank; view.ApplyTemplate();
         view.Text = "<Grid />"; Assert.NotEqual(view.Text,editor.Text); view.Template = original; Layout(view,200);
         Assert.Equal(view.Text,Assert.IsType<TextBox>(view.FindName("PART_Editor")).Text);

@@ -1,11 +1,13 @@
+using Jalium.UI.Controls.Platform;
 using Jalium.UI.Media.Imaging;
+using Jalium.UI.Media.Native;
 
 namespace Jalium.UI.Tests;
 
 // BitmapImage.SetDecoder installs a PROCESS-GLOBAL decoder, so every test class that injects one
 // must be serialized against the others or a decoder swap lands mid-decode in an unrelated test.
 [Collection("Application")]
-public sealed class BitmapDeferredDecodeTests
+public sealed class BitmapDeferredDecodeTests : ImageDecoderTestBase
 {
     private sealed class DelayedDecoder : INativeImageDecoder
     {
@@ -106,6 +108,86 @@ public sealed class BitmapDeferredDecodeTests
         finally
         {
             File.Delete(filePath);
+        }
+    }
+
+    [Theory]
+    [InlineData(260, 52, 512, 103)]
+    [InlineData(640, 128, 640, 128)]
+    public async Task DeferredNativeDecodeMatchesManagedResampling(
+        int requestedWidth, int requestedHeight, int displayWidth, int displayHeight)
+    {
+        const int width = 640;
+        const int height = 128;
+        var pixels = new byte[width * height * 4];
+        for (int y = 0; y < height; y++)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                int offset = (y * width + x) * 4;
+                pixels[offset] = (byte)x;
+                pixels[offset + 1] = (byte)y;
+                pixels[offset + 2] = 0x80;
+                pixels[offset + 3] = 0xFF;
+            }
+        }
+
+        byte[] encoded = ClipboardPlatform.EncodePng(width, height, width * 4, pixels);
+        var decoder = new NativeImageDecoder();
+        var expected = BitmapPixelResampler.ResampleTo(decoder.Decode(encoded), displayWidth, displayHeight);
+        var previous = BitmapImage.ResolveDecoder();
+        BitmapImage.SetDecoder(decoder);
+        try
+        {
+            using var file = new TempImageFile();
+            await File.WriteAllBytesAsync(file.Path, encoded);
+            using var bitmap = file.CreateDeferredImage();
+            await bitmap.RequestDecodeAsync(requestedWidth, requestedHeight, cover: false)
+                .WaitAsync(ImagePipelineTestHarness.DecodeTimeout);
+
+            Assert.Equal(width, bitmap.PixelWidth);
+            Assert.Equal(height, bitmap.PixelHeight);
+            Assert.True(bitmap.TryGetPixelSnapshot(out var snapshot));
+            Assert.NotNull(snapshot);
+            Assert.Equal((expected.Width, expected.Height, expected.Stride, expected.Format),
+                (snapshot.Width, snapshot.Height, snapshot.Stride, snapshot.Format));
+            Assert.True(expected.Pixels.Span.SequenceEqual(snapshot.Pixels));
+        }
+        finally
+        {
+            BitmapImage.SetDecoder(previous);
+        }
+    }
+
+    [Fact]
+    public async Task DeferredSnapshotPreservesPixelsWhenDecoderReusesItsBuffer()
+    {
+        var previous = BitmapImage.ResolveDecoder();
+        byte[]? decoderPixels = null;
+        var decoder = new RecordingImageDecoder
+        {
+            NaturalWidth = 16,
+            NaturalHeight = 8,
+            OnPixelsDecoded = buffer => decoderPixels = buffer,
+        };
+        BitmapImage.SetDecoder(decoder);
+        try
+        {
+            using var file = new TempImageFile();
+            using var bitmap = new BitmapImage(file.Uri);
+            await bitmap.RequestDecodeAsync(16, 8, cover: false).WaitAsync(ImagePipelineTestHarness.DecodeTimeout);
+
+            Assert.True(bitmap.TryGetPixelSnapshot(out var snapshot));
+            Assert.NotNull(snapshot);
+            Assert.Equal(16, snapshot.Width);
+            Assert.Equal(decoder.Fill, snapshot.Pixels[0]);
+            Assert.NotNull(decoderPixels);
+            decoderPixels[0] = 0xA5;
+            Assert.Equal(decoder.Fill, snapshot.Pixels[0]);
+        }
+        finally
+        {
+            BitmapImage.SetDecoder(previous);
         }
     }
 

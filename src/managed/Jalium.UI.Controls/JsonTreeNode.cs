@@ -29,6 +29,17 @@ public enum JsonNodeType
 /// </summary>
 public class JsonTreeNode : INotifyPropertyChanged
 {
+    static JsonTreeNode()
+    {
+        // JsonTreeViewer creates this two-way binding in code. Framework model
+        // types are not bulk-rooted by the application XAML metadata catalog,
+        // so the expansion path must not depend on reflected CLR accessors.
+        PropertyAccessorRegistry.Register(typeof(JsonTreeNode), nameof(IsExpanded),
+            source => ((JsonTreeNode)source).IsExpanded);
+        PropertyAccessorRegistry.RegisterSetter(typeof(JsonTreeNode), nameof(IsExpanded), typeof(bool),
+            (source, value) => ((JsonTreeNode)source).IsExpanded = (bool)value!);
+    }
+
     private string? _key;
     private object? _value;
     private JsonNodeType _nodeType;

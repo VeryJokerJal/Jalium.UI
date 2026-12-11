@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Collections.Specialized;
 using Jalium.UI;
 using Jalium.UI.Controls;
 using Jalium.UI.Controls.DevTools;
@@ -77,10 +78,10 @@ public class DevToolsWindowTests
             view.Measure(new Size(420, 400)); view.Arrange(new Rect(0, 0, 420, 400)); view.UpdateLayout();
             var tree = Assert.IsType<TreeView>(view.FindName("PART_PeerTree"));
             var root = Assert.IsAssignableFrom<TreeViewItem>(tree.ItemContainerGenerator.ContainerFromIndex(0));
-            Assert.Equal(Color.FromRgb(0xDD, 0xE2, 0xE9), Assert.IsType<SolidColorBrush>(root.Foreground).Color);
+            Assert.Equal(Color.FromRgb(0xF1, 0xF2, 0xFA), Assert.IsType<SolidColorBrush>(root.Foreground).Color);
             Assert.NotEmpty(root.Items);
             Assert.All(root.Items.OfType<TreeViewItem>(), child =>
-                Assert.Equal(Color.FromRgb(0xDD, 0xE2, 0xE9), Assert.IsType<SolidColorBrush>(child.Foreground).Color));
+                Assert.Equal(Color.FromRgb(0xF1, 0xF2, 0xFA), Assert.IsType<SolidColorBrush>(child.Foreground).Color));
         }
         finally { devTools.CloseDevTools(); ResetApplicationState(); }
     }
@@ -324,7 +325,7 @@ public class DevToolsWindowTests
         }
     }
     [Fact]
-    public void DevToolsWindow_ShouldGroupDependencyPropertiesByCategory()
+    public void InspectorPublishesDetailsOnceAndCreatesPropertyEditorsOnDemand()
     {
         ResetApplicationState();
         var app = new Application();
@@ -334,7 +335,8 @@ public class DevToolsWindowTests
             var button = new Button
             {
                 Name = "CategorizedButton",
-                Content = "Inspect me"
+                Content = "Inspect me",
+                Template = new ControlTemplate(typeof(Button)),
             };
 
             var host = new Window
@@ -346,9 +348,15 @@ public class DevToolsWindowTests
             var devTools = new DevToolsWindow(host);
             try
             {
+                var propertiesPanel = GetPrivateField<DevToolsDetailsList>(devTools, "_propertiesPanel");
+                var updates = new List<NotifyCollectionChangedAction>();
+                ((INotifyCollectionChanged)propertiesPanel.Items).CollectionChanged += (_, args) => updates.Add(args.Action);
                 InvokePrivate(devTools, "UpdatePropertiesPanel", button);
 
-                var propertiesPanel = GetPrivateField<DevToolsDetailsList>(devTools, "_propertiesPanel");
+                Assert.Equal(NotifyCollectionChangedAction.Reset, Assert.Single(updates));
+                devTools.Measure(new Size(1160, 800));
+                devTools.Arrange(new Rect(0, 0, 1160, 800));
+                devTools.UpdateLayout();
                 var headerTexts = EnumerateVisuals(propertiesPanel)
                     .OfType<TextBlock>()
                     .Select(textBlock => NormalizeHeaderText(textBlock.Text))
@@ -359,6 +367,28 @@ public class DevToolsWindowTests
                 Assert.Contains(headerTexts, text => text.Contains("LAYOUT", StringComparison.Ordinal));
                 Assert.Contains(headerTexts, text => text.Contains("APPEARANCE", StringComparison.Ordinal));
                 Assert.Contains(headerTexts, text => text.Contains("OTHER", StringComparison.Ordinal));
+
+                var groups = propertiesPanel.Items.OfType<DevToolsPropertyGroup>().ToArray();
+                var framework = Assert.Single(groups, group => group.Category == DevToolsPropertyCategory.Framework);
+                Assert.True(framework.IsExpanded);
+                Assert.NotEmpty(EnumerateVisuals(framework).OfType<DevToolsPropertyRow>());
+
+                var layout = Assert.Single(groups, group => group.Category == DevToolsPropertyCategory.Layout);
+                Assert.False(layout.IsExpanded);
+                Assert.Empty(EnumerateVisuals(layout).OfType<DevToolsPropertyRow>());
+                layout.IsExpanded = true;
+                devTools.Measure(new Size(1160, 800));
+                devTools.Arrange(new Rect(0, 0, 1160, 800));
+                devTools.UpdateLayout();
+                Assert.Contains(EnumerateVisuals(layout).OfType<DevToolsPropertyRow>(),
+                    row => row.Model?.Property == FrameworkElement.WidthProperty);
+
+                var viewXaml = Assert.Single(propertiesPanel.Items.OfType<DevToolsActionButton>(),
+                    action => action.Label == "View ControlTemplate XAML");
+                Assert.True(viewXaml.Command!.CanExecute(null));
+                Assert.True(viewXaml.IsEnabled);
+                InvokePrivate(devTools, "UpdatePropertiesPanel", new Border());
+                Assert.False(viewXaml.Command.CanExecute(null));
             }
             finally
             {

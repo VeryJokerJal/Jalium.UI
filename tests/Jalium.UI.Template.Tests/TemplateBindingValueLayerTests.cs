@@ -65,6 +65,14 @@ public sealed class TemplateBindingValueLayerTests
     {
         var host = CreateHost(null, kind);
         var text = Assert.IsType<TextBlock>(host.FindName("Value"));
+        BindingExpressionBase expression = kind switch
+        {
+            0 => Assert.IsType<BindingExpression>(BindingOperations.GetBindingExpression(text, TextBlock.TextProperty)),
+            1 => Assert.IsType<MultiBindingExpression>(BindingOperations.GetMultiBindingExpression(text, TextBlock.TextProperty)),
+            2 => Assert.IsType<PriorityBindingExpression>(BindingOperations.GetPriorityBindingExpression(text, TextBlock.TextProperty)),
+            _ => throw new ArgumentOutOfRangeException(nameof(kind))
+        };
+        Assert.Same(expression, BindingOperations.GetBindingExpressionBase(text, TextBlock.TextProperty));
         VisualStateManager.GoToState(host, "Selected", false);
         var item = new DevToolsDrawApiItem { Name = "late" };
         host.DataContext = item;
@@ -78,7 +86,27 @@ public sealed class TemplateBindingValueLayerTests
         Assert.Equal("local", text.Text);
         text.ClearValue(TextBlock.TextProperty);
         Assert.Equal("state", text.Text);
+        Assert.False(text.HasLocalValue(TextBlock.TextProperty));
+        Assert.Same(expression, BindingOperations.GetBindingExpressionBase(text, TextBlock.TextProperty));
+        Assert.True(expression.IsActive);
         VisualStateManager.GoToState(host, "Normal", false);
+        Assert.Equal("new value", text.Text);
+        Assert.Equal(BaseValueSource.ParentTemplate, DependencyPropertyHelper.GetValueSource(text, TextBlock.TextProperty).BaseValueSource);
+        item.Name = "still bound";
+        Assert.Equal("still bound", text.Text);
+
+        // Removing a local override retains the authored expression. Explicit
+        // ClearBinding removes that expression without removing the active state.
+        VisualStateManager.GoToState(host, "Selected", false);
+        text.ClearBinding(TextBlock.TextProperty);
+        Assert.Null(BindingOperations.GetBindingExpressionBase(text, TextBlock.TextProperty));
+        Assert.False(expression.IsActive);
+        Assert.Equal("state", text.Text);
+        item.Name = "detached";
+        VisualStateManager.GoToState(host, "Normal", false);
+        Assert.Equal("", text.Text);
+        Assert.Equal(BaseValueSource.Default, DependencyPropertyHelper.GetValueSource(text, TextBlock.TextProperty).BaseValueSource);
+        item.Name = "still detached";
         Assert.Equal("", text.Text);
     }
 

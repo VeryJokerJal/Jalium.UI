@@ -84,6 +84,14 @@ class TextFormat;
 class Bitmap;
 class VideoSurface;
 
+// Optional device preparation is additive; existing backend vtables stay intact.
+class DevicePrewarmBackend {
+public:
+    virtual JaliumResult PrewarmDevice() = 0;
+protected:
+    ~DevicePrewarmBackend() = default;
+};
+
 /// Abstract interface for rendering backends.
 /// Each rendering backend (D3D12, Vulkan, etc.) implements this interface.
 class IRenderBackend {
@@ -1574,6 +1582,15 @@ public:
     virtual JaliumResult GetFontInkBounds(const wchar_t* text, uint32_t length, JaliumTextRangeMetrics* bounds) = 0;
 protected:
     ~TextFontFaceMetricsProvider() = default;
+};
+
+// Ink bounds are useful even on formats without font-face metric overrides.
+// Keep this capability independent of the existing provider's ABI.
+class TextFontInkBoundsProvider {
+public:
+    virtual JaliumResult GetFontInkBounds(const wchar_t* text, uint32_t length, JaliumTextRangeMetrics* bounds) = 0;
+protected:
+    ~TextFontInkBoundsProvider() = default;
 };
 
 // Independent optional capability preserves pre-existing text-format vtables.

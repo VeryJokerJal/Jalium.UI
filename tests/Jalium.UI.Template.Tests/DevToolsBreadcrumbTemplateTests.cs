@@ -52,6 +52,25 @@ public sealed class DevToolsBreadcrumbTemplateTests
         Assert.Empty(Buttons(path)); GC.KeepAlive(target);
     }
     [Fact]
+    public void DeepSelectionCanDiscloseAndHideItsFullAncestorPath()
+    {
+        var ancestors = Enumerable.Range(0, 12).Select(index => new Grid { Name = $"Level{index}" }).ToArray();
+        var path = new DevToolsBreadcrumb { ItemsSource = ancestors.Select((target, index) =>
+            new DevToolsBreadcrumbNode(target, index == ancestors.Length - 1, index > 0)).ToArray() };
+        Layout(path, 380);
+        var toggle = Assert.IsType<DevToolsActionButton>(path.FindName("PART_PathToggle"));
+        var items = Assert.IsType<ItemsPresenter>(path.FindName("PART_ItemsPresenter"));
+        Assert.Equal(Visibility.Collapsed, items.Visibility);
+        toggle.PerformClick();
+        Layout(path, 380);
+        Assert.Equal(Visibility.Visible, items.Visibility);
+        Assert.Equal(ancestors.Length, Buttons(path).Count(button => button.CommandParameter is DevToolsBreadcrumbNode));
+        toggle.PerformClick();
+        Assert.Equal(Visibility.Collapsed, items.Visibility);
+        GC.KeepAlive(ancestors);
+    }
+
+    [Fact]
     public void RetainedPathEntriesDoNotOwnTheirTargetsAndRejectStaleOrForeignNodes()
     {
         var stale = CreateStale(); var live = new Grid(); var liveNode = new DevToolsBreadcrumbNode(live);

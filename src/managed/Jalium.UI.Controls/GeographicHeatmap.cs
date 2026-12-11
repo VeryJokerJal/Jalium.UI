@@ -1,3 +1,4 @@
+using System.Collections.Specialized;
 using Jalium.UI.Interop;
 using Jalium.UI.Media;
 using Jalium.UI.Media.Imaging;
@@ -439,9 +440,22 @@ public partial class GeographicHeatmap : Control
     {
         if (d is GeographicHeatmap heatmap)
         {
+            if (e.OldValue is HeatPointCollection previous)
+                CollectionChangedEventManager.RemoveHandler(previous, heatmap.OnPointsChanged);
+            if (e.NewValue is HeatPointCollection current)
+                CollectionChangedEventManager.AddHandler(current, heatmap.OnPointsChanged);
             heatmap._pointsVersion++;
             heatmap.InvalidateHeatmapView();
         }
+    }
+
+    private void OnPointsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        // The collection can outlive its view. The weak event manager keeps live,
+        // detached views current without retaining retired controls through the data.
+        if (!ReferenceEquals(sender, Points)) return;
+        _pointsVersion++;
+        InvalidateHeatmapView();
     }
 
     private new static void OnVisualPropertyChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)

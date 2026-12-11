@@ -1,4 +1,5 @@
 #include "d3d12_render_target.h"
+#include "d3d12_startup_trace.h"
 #include "d3d12_window_composition.h"
 #include "d3d12_resources.h"
 #include "d3d12_retained_layer.h"
@@ -198,20 +199,6 @@ DWORD GetFrameLatencyWaitTimeoutMs(HWND hwnd, uint64_t* refreshPeriodNs = nullpt
         static_cast<DWORD>(50));
 }
 
-bool IsWindowInMoveSize(HWND hwnd)
-{
-    if (!hwnd) return false;
-
-    const DWORD windowThreadId =
-        GetWindowThreadProcessId(hwnd, nullptr);
-    if (windowThreadId == 0) return false;
-
-    GUITHREADINFO threadInfo = {};
-    threadInfo.cbSize = sizeof(threadInfo);
-    return GetGUIThreadInfo(windowThreadId, &threadInfo) != FALSE &&
-           (threadInfo.flags & GUI_INMOVESIZE) != 0;
-}
-
 void GetReservedSwapChainSize(
     HWND hwnd,
     uint32_t requestedWidth,
@@ -270,7 +257,10 @@ D3D12RenderTarget::D3D12RenderTarget(D3D12Backend* backend, void* hwnd, int32_t 
 {
     width_ = width;
     height_ = height;
-    frameLatencyWaitTimeoutMs_ = GetFrameLatencyWaitTimeoutMs(hwnd_, &frameRefreshPeriodNs_);
+    {
+        startup_trace::Scope displayTrace("D3D12.Target.DisplayRefreshQuery");
+        frameLatencyWaitTimeoutMs_ = GetFrameLatencyWaitTimeoutMs(hwnd_, &frameRefreshPeriodNs_);
+    }
     // Auto starts with the UI engine and can adapt sustained complex paths.
     activeEngine_ = ResolveRenderingEngine(JALIUM_ENGINE_AUTO, JALIUM_BACKEND_D3D12);
     pendingEngine_ = activeEngine_;
@@ -507,6 +497,7 @@ bool D3D12RenderTarget::EnsureImpellerEngine() {
         return length == 0 || value[0] != L'0';
     }();
     engine->SetCoverageRectBatches(useCoverageRects);
+    engine->SetStrokeMeshBatches(directRenderer_ && directRenderer_->SupportsStrokeMeshBatches());
     impellerEngine_ = std::move(engine);
     return true;
 }
@@ -586,6 +577,7 @@ void D3D12RenderTarget::SyncScissorToImpeller() {
 // ============================================================================
 
 bool D3D12RenderTarget::CreateSwapChain() {
+    startup_trace::Scope swapChainTrace("D3D12.SwapChain.Create");
     auto factory = backend_->GetDXGIFactory();
     auto commandQueue = backend_->GetCommandQueue();
     if (!factory || !commandQueue) return false;
@@ -598,6 +590,7 @@ bool D3D12RenderTarget::CreateSwapChain() {
         fflush(stderr);
     }
 
+    startup_trace::Scope displayRouteTrace("D3D12.SwapChain.DisplayRouteQuery");
     LUID displayConfigLuid = {};
     if (TryGetDisplayConfigSourceLuid(hwnd_, displayConfigLuid)) {
         DXGI_ADAPTER_DESC1 displayConfigDesc = {};
@@ -627,6 +620,7 @@ bool D3D12RenderTarget::CreateSwapChain() {
             fflush(stderr);
         }
     }
+    displayRouteTrace.End();
 
     // 解析后台缓冲数：默认 kDefaultSwapBufferCount(2)，JALIUM_SWAPCHAIN_BUFFERS
     // 可覆盖并钳到 [2, FrameCount]。只在创建期定一次，后续 Resize 沿用。
@@ -734,10 +728,13 @@ bool D3D12RenderTarget::CreateSwapChain() {
         // CPU sync with the DComp present queue instead of busy-polling fences.
         desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
+        startup_trace::Scope dxgiTrace("D3D12.SwapChain.DXGIComposition");
         hr = factory->CreateSwapChainForComposition(commandQueue, &desc, nullptr, &swapChain1);
+        dxgiTrace.End();
         if (FAILED(hr)) return false;
 
         // Set up DirectComposition
+        startup_trace::Scope legacyTrace("D3D12.SwapChain.LegacyDComp");
         hr = DCompositionCreateDevice(nullptr, IID_PPV_ARGS(&dcompDevice_));
         if (FAILED(hr)) return false;
         hr = dcompDevice_->CreateTargetForHwnd(hwnd_, TRUE, &dcompTarget_);
@@ -768,12 +765,15 @@ bool D3D12RenderTarget::CreateSwapChain() {
         if (FAILED(hr)) return false;
         hr = dcompDevice_->Commit();
         if (FAILED(hr)) return false;
-        windowComposition_ = D3D12WindowComposition::Create(hwnd_, swapChain1.Get(), swapChainWidth_, swapChainHeight_);
+        legacyTrace.End();
+        startup_trace::Scope winrtTrace("D3D12.SwapChain.WinRTComposition");
+        windowComposition_ = D3D12WindowComposition::Create(hwnd_, swapChain1.Get(), width_, height_);
+        winrtTrace.End();
         if (windowComposition_) {
+            startup_trace::Scope detachTrace("D3D12.SwapChain.LegacyDetachCommit");
             dcompSwapChainVisual_->SetContent(nullptr);
             dcompDevice_->Commit();
         }
-        hasLastWindowRect_ = GetWindowRect(hwnd_, &lastWindowRect_) != FALSE;
     } else {
         // A direct HWND swap chain must remain exactly client-sized. Keeping the
         // target and buffers equal avoids DXGI/DWM rubber-sheet scaling while a
@@ -788,6 +788,7 @@ bool D3D12RenderTarget::CreateSwapChain() {
         desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
                    | (tearingSupported_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
 
+        startup_trace::Scope dxgiTrace("D3D12.SwapChain.DXGIHwnd");
         hr = factory->CreateSwapChainForHwnd(commandQueue, hwnd_, &desc, nullptr, nullptr, &swapChain1);
         if (FAILED(hr) && (desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)) {
             // Some adapters reject ALLOW_TEARING — strip and retry but keep
@@ -808,6 +809,7 @@ bool D3D12RenderTarget::CreateSwapChain() {
             desc.Scaling = DXGI_SCALING_STRETCH;
             hr = factory->CreateSwapChainForHwnd(commandQueue, hwnd_, &desc, nullptr, nullptr, &swapChain1);
         }
+        dxgiTrace.End();
         if (FAILED(hr)) return false;
         factory->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER);
 
@@ -927,175 +929,10 @@ void D3D12RenderTarget::WaitForAllFrames() {
 // Resize
 // ============================================================================
 
-JaliumResult D3D12RenderTarget::CommitCompositionResizePlacement(
-    bool waitForCompletion)
-{
-    if (windowComposition_) {
-        if (!windowComposition_->SetPlacement(compositionAnchorRightActive_, compositionAnchorBottomActive_, swapChainWidth_, swapChainHeight_))
-            return JALIUM_ERROR_DEVICE_LOST;
-        dcompSwapChainOffsetX_ = compositionAnchorRightActive_ ? static_cast<float>(width_) - swapChainWidth_ : 0.0f;
-        dcompSwapChainOffsetY_ = compositionAnchorBottomActive_ ? static_cast<float>(height_) - swapChainHeight_ : 0.0f;
-        return JALIUM_OK;
-    }
-    if (!isComposition_ || !dcompSwapChainVisual_ || !dcompDevice_) {
-        return JALIUM_ERROR_INVALID_STATE;
-    }
-
-    const float nextOffsetX = compositionAnchorRightActive_
-        ? static_cast<float>(
-            static_cast<int64_t>(width_) -
-            static_cast<int64_t>(swapChainWidth_))
-        : 0.0f;
-    const float nextOffsetY = compositionAnchorBottomActive_
-        ? static_cast<float>(
-            static_cast<int64_t>(height_) -
-            static_cast<int64_t>(swapChainHeight_))
-        : 0.0f;
-    if (nextOffsetX == dcompSwapChainOffsetX_ &&
-        nextOffsetY == dcompSwapChainOffsetY_) {
-        if (waitForCompletion) {
-            HRESULT waitHr = dcompDevice_->WaitForCommitCompletion();
-            if (FAILED(waitHr)) {
-                return JALIUM_ERROR_DEVICE_LOST;
-            }
-        }
-        return JALIUM_OK;
-    }
-
-    HRESULT hr = dcompSwapChainVisual_->SetOffsetX(nextOffsetX);
-    if (SUCCEEDED(hr)) {
-        hr = dcompSwapChainVisual_->SetOffsetY(nextOffsetY);
-    }
-    if (SUCCEEDED(hr)) {
-        hr = dcompDevice_->Commit();
-    }
-    if (SUCCEEDED(hr) && waitForCompletion) {
-        // HWND geometry and DirectComposition visual properties are separate
-        // DWM transactions. Waiting here caps live resize at the compositor's
-        // real consumption rate and prevents a newer window width from being
-        // paired with an older visual offset for one refresh.
-        hr = dcompDevice_->WaitForCommitCompletion();
-    }
-    if (FAILED(hr)) {
-        return JALIUM_ERROR_DEVICE_LOST;
-    }
-
-    dcompSwapChainOffsetX_ = nextOffsetX;
-    dcompSwapChainOffsetY_ = nextOffsetY;
-    return JALIUM_OK;
-}
-
 JaliumResult D3D12RenderTarget::Resize(int32_t width, int32_t height) {
     if (width <= 0 || height <= 0) return JALIUM_ERROR_INVALID_ARGUMENT;
 
-    const UINT_PTR resizeEdge = isComposition_
-        ? reinterpret_cast<UINT_PTR>(GetPropW(hwnd_, L"Jalium.UI.LiveResizeEdge")) : 0;
-    const bool hasResizeEdge = resizeEdge >= WMSZ_LEFT && resizeEdge <= WMSZ_BOTTOMRIGHT;
-    const bool inMoveSize = isComposition_ && (hasResizeEdge || IsWindowInMoveSize(hwnd_));
-    RECT currentWindowRect = {};
-    const bool hasCurrentWindowRect =
-        isComposition_ && GetWindowRect(hwnd_, &currentWindowRect) != FALSE;
-    const bool preserveRight =
-        hasCurrentWindowRect &&
-        hasLastWindowRect_ &&
-        currentWindowRect.right == lastWindowRect_.right &&
-        currentWindowRect.left != lastWindowRect_.left;
-    const bool preserveLeft =
-        hasCurrentWindowRect &&
-        hasLastWindowRect_ &&
-        currentWindowRect.left == lastWindowRect_.left &&
-        currentWindowRect.right != lastWindowRect_.right;
-    const bool preserveBottom =
-        hasCurrentWindowRect &&
-        hasLastWindowRect_ &&
-        currentWindowRect.bottom == lastWindowRect_.bottom &&
-        currentWindowRect.top != lastWindowRect_.top;
-    const bool preserveTop =
-        hasCurrentWindowRect &&
-        hasLastWindowRect_ &&
-        currentWindowRect.top == lastWindowRect_.top &&
-        currentWindowRect.bottom != lastWindowRect_.bottom;
-    bool hasCursorEdgeHint = false;
-    bool cursorIndicatesLeftEdge = false;
-    bool cursorIndicatesTopEdge = false;
-    bool cursorAtLeftEdge = false;
-    bool cursorAtTopEdge = false;
-    if (inMoveSize && !hasResizeEdge && hasCurrentWindowRect) {
-        POINT cursor = {};
-        if (GetCursorPos(&cursor)) {
-            hasCursorEdgeHint = true;
-            cursorIndicatesLeftEdge =
-                std::abs(cursor.x - currentWindowRect.left) <=
-                std::abs(cursor.x - currentWindowRect.right);
-            cursorIndicatesTopEdge =
-                std::abs(cursor.y - currentWindowRect.top) <=
-                std::abs(cursor.y - currentWindowRect.bottom);
-            const int edgeThreshold = static_cast<int>(20 * GetDpiForWindow(hwnd_) / 96);
-            cursorAtLeftEdge = cursorIndicatesLeftEdge && std::abs(cursor.x - currentWindowRect.left) <= edgeThreshold;
-            cursorAtTopEdge = cursorIndicatesTopEdge && std::abs(cursor.y - currentWindowRect.top) <= edgeThreshold;
-        }
-    }
-    if (hasCurrentWindowRect) {
-        lastWindowRect_ = currentWindowRect;
-        hasLastWindowRect_ = true;
-    }
-
-    if (isComposition_) {
-        if (inMoveSize && !compositionResizeSessionActive_) {
-            compositionAnchorRight_ = cursorAtLeftEdge;
-            compositionAnchorBottom_ = cursorAtTopEdge;
-        }
-        compositionResizeSessionActive_ = inMoveSize;
-        if (!inMoveSize) {
-            compositionAnchorRight_ = false;
-            compositionAnchorBottom_ = false;
-        } else if (hasResizeEdge) {
-            // The cursor can advance before USER32 applies the next rectangle.
-            // Use the system sizing edge throughout a managed resize session.
-            compositionAnchorRight_ = resizeEdge == WMSZ_LEFT ||
-                resizeEdge == WMSZ_TOPLEFT || resizeEdge == WMSZ_BOTTOMLEFT;
-            compositionAnchorBottom_ = resizeEdge == WMSZ_TOP ||
-                resizeEdge == WMSZ_TOPLEFT || resizeEdge == WMSZ_TOPRIGHT;
-        } else {
-            if (width != width_) {
-                if (preserveRight) {
-                    compositionAnchorRight_ = true;
-                } else if (preserveLeft) {
-                    // A new right-edge session must actively clear a right
-                    // anchor left over from an earlier left-edge session.
-                    compositionAnchorRight_ = false;
-                } else if (hasCursorEdgeHint) {
-                    // WM_SIZING previews can arrive before the HWND rect changes,
-                    // so use the cursor's nearer edge for the first delta.
-                    compositionAnchorRight_ = cursorIndicatesLeftEdge;
-                }
-            }
-            if (height != height_) {
-                if (preserveBottom) {
-                    compositionAnchorBottom_ = true;
-                } else if (preserveTop) {
-                    compositionAnchorBottom_ = false;
-                } else if (hasCursorEdgeHint) {
-                    compositionAnchorBottom_ = cursorIndicatesTopEdge;
-                }
-            }
-        }
-    }
-    if (!compositionAnchorRight_) {
-        compositionAnchorRightActive_ = false;
-    }
-    if (!compositionAnchorBottom_) {
-        compositionAnchorBottomActive_ = false;
-    }
-    if (width == width_ && height == height_) {
-        if (isComposition_ && !windowComposition_ &&
-            (dcompSwapChainOffsetX_ != 0.0f ||
-             dcompSwapChainOffsetY_ != 0.0f)) {
-            return CommitCompositionResizePlacement(
-                /*waitForCompletion=*/true);
-        }
-        return JALIUM_OK;
-    }
+    if (width == width_ && height == height_) return JALIUM_OK;
 
     // The command list's REAL open state (cmdListRecording_), not isDrawing_/
     // inFrame_, decides resize safety: BeginFrame opens the list before isDrawing_/
@@ -1136,36 +973,9 @@ JaliumResult D3D12RenderTarget::Resize(int32_t width, int32_t height) {
         static_cast<uint32_t>(height) <= swapChainHeight_) {
         width_ = width;
         height_ = height;
-        // An active anchor means the visual offset is paired with a
-        // capacity-relative copy that lives at the OLD width_ inside the back
-        // buffer. Recomputing the offset from the NEW width_ here would move the
-        // visual to a capacity region that copy never wrote, exposing the whole
-        // difference between the two widths. That pairing is only re-established
-        // in EndDraw, which commits the offset right after recording the copy for
-        // the current size — so leave an active anchor alone and let EndDraw move
-        // it. Returning to offset (0,0) stays safe at any time: the logical frame
-        // always occupies the buffer's top-left corner.
-        if (!windowComposition_ &&
-            !compositionAnchorRightActive_ &&
-            !compositionAnchorBottomActive_ &&
-            (dcompSwapChainOffsetX_ != 0.0f ||
-             dcompSwapChainOffsetY_ != 0.0f)) {
-            JaliumResult placementResult =
-                CommitCompositionResizePlacement(
-                    // EndDraw performs the compositor completion wait after
-                    // presenting the capacity-relative copy. Keep this metadata
-                    // update non-blocking so the UI thread does not wait twice.
-                    /*waitForCompletion=*/false);
-            if (placementResult != JALIUM_OK) {
-                return placementResult;
-            }
-        }
-        // A previously submitted frame may still be waiting in the flip queue
-        // with geometry for the old client size. WM_NCCALCSIZE preserves the
-        // currently displayed image against the stationary edge, but that
-        // queued frame would otherwise arrive afterwards and undo the
-        // preservation for one refresh. DXGI_PRESENT_RESTART is specifically
-        // intended to discard such old-size queued presentations.
+        // Drop queued frames for the previous client dimensions. Until the
+        // next frame arrives, composition can still place the displayed frame
+        // using its own dimensions.
         restartPresentAfterResize_ = true;
         frameLatencyWaitTimeoutMs_ = GetFrameLatencyWaitTimeoutMs(hwnd_, &frameRefreshPeriodNs_);
         if (directRenderer_) {
@@ -1253,23 +1063,9 @@ JaliumResult D3D12RenderTarget::Resize(int32_t width, int32_t height) {
         };
         HRESULT clipHr = dcompSwapChainVisual_->SetClip(capacityClip);
         if (SUCCEEDED(clipHr)) {
-            clipHr = dcompSwapChainVisual_->SetOffsetX(0.0f);
-        }
-        if (SUCCEEDED(clipHr)) {
-            clipHr = dcompSwapChainVisual_->SetOffsetY(0.0f);
-        }
-        if (SUCCEEDED(clipHr)) {
             clipHr = dcompDevice_->Commit();
         }
         if (FAILED(clipHr)) {
-            return JALIUM_ERROR_DEVICE_LOST;
-        }
-        compositionAnchorRightActive_ = false;
-        compositionAnchorBottomActive_ = false;
-        dcompSwapChainOffsetX_ = 0.0f;
-        dcompSwapChainOffsetY_ = 0.0f;
-        if (windowComposition_ &&
-            !windowComposition_->SetPlacement(false, false, swapChainWidth_, swapChainHeight_)) {
             return JALIUM_ERROR_DEVICE_LOST;
         }
     }
@@ -1316,6 +1112,8 @@ void D3D12RenderTarget::ApplyAdaptiveFrameLatency()
 }
 
 JaliumResult D3D12RenderTarget::BeginDraw() {
+    const bool traceFirstFrame = previousPresentEndNs_ == 0;
+    startup_trace::Scope beginTrace("D3D12.FirstFrame.BeginDraw", traceFirstFrame);
     static int debugRender = -1;
     if (debugRender < 0) {
         char* val = nullptr; size_t len = 0;
@@ -1373,6 +1171,7 @@ JaliumResult D3D12RenderTarget::BeginDraw() {
     ApplyAdaptiveFrameLatency();
 
     if (frameLatencyWaitable_ && !externalPresentPacing_) {
+        startup_trace::Scope waitTrace("D3D12.FirstFrame.Waitable", traceFirstFrame);
         LARGE_INTEGER waitStart;
         QueryPerformanceCounter(&waitStart);
         DWORD waitResult = WaitForSingleObjectEx(
@@ -1399,13 +1198,6 @@ JaliumResult D3D12RenderTarget::BeginDraw() {
         lastFrameWaitableWaitNs_ = accumulatingWaitableWaitNs_;
         accumulatingWaitableWaitNs_ = 0;
     }
-
-    directRenderer_->SetCompositionResizePlacement(
-        isComposition_ && compositionAnchorRight_,
-        isComposition_ && compositionAnchorBottom_,
-        swapChainWidth_,
-        swapChainHeight_,
-        fullInvalidation_ || !dirtyRects_.empty());
 
     const auto engineRequest = requestedEngine_.load(std::memory_order_acquire);
     if (engineRequest != lastEngineRequest_) {
@@ -1482,6 +1274,8 @@ JaliumResult D3D12RenderTarget::BeginDraw() {
 }
 
 JaliumResult D3D12RenderTarget::EndDraw() {
+    const bool traceFirstFrame = previousPresentEndNs_ == 0;
+    startup_trace::Scope endTrace("D3D12.FirstFrame.EndDraw", traceFirstFrame);
     if (!isDrawing_) return JALIUM_ERROR_INVALID_STATE;
     if (!directRenderer_) { isDrawing_ = false; return JALIUM_ERROR_INVALID_STATE; }
 
@@ -1537,17 +1331,7 @@ JaliumResult D3D12RenderTarget::EndDraw() {
         presentFlags |= DXGI_PRESENT_RESTART;
     }
 
-    const bool compositionResizePlacementRequested =
-        isComposition_ &&
-        (compositionAnchorRight_ || compositionAnchorBottom_);
-    // The duplicate lands at capacity-relative coordinates, not at the
-    // top-left logical dirty rectangles accumulated by managed rendering.
-    // Present the whole composition surface while this temporary placement is
-    // active so DXGI never carries stale pixels into the stationary edge.
-    bool useDirty =
-        !compositionResizePlacementRequested &&
-        !fullInvalidation_ &&
-        !dirtyRects_.empty();
+    bool useDirty = !fullInvalidation_ && !dirtyRects_.empty();
     std::vector<D3D12_RECT> d3dDirtyRects;
     if (useDirty) {
         // Dirty rects are stored in DIPs but Present1 expects back-buffer pixel
@@ -1568,10 +1352,12 @@ JaliumResult D3D12RenderTarget::EndDraw() {
     // Under external pacing a transient Present failure must come back as
     // PRESENT_FAILED (never OK): the managed scheduler consumed a credit for
     // this frame and only its unified non-OK EndDraw path returns it.
+    bool presented = false;
     JaliumResult endResult = directRenderer_->EndFrame(useDirty, d3dDirtyRects, syncInterval, presentFlags,
-                                                       /*reportTransientPresentFailure=*/externalPresentPacing_);
+                                                       /*reportTransientPresentFailure=*/externalPresentPacing_, presented,
+                                                       windowComposition_.get());
+    if (presented) restartPresentAfterResize_ = false;
     if (endResult == JALIUM_OK) {
-        restartPresentAfterResize_ = false;
         const uint64_t presentEndNs = FrameLatencyNowNs();
         if (previousPresentEndNs_ != 0) {
             frameLatencySelection_.ObserveFrame(presentEndNs - previousPresentEndNs_,
@@ -1585,45 +1371,12 @@ JaliumResult D3D12RenderTarget::EndDraw() {
     }
 
     if (endResult == JALIUM_OK && isComposition_ && dcompDevice_) {
-        // External native visuals are composed above the application's surface.
-        // Leave them on their existing target rather than covering them with a
-        // surface-only resize presentation.
-        if (windowComposition_)
-            windowComposition_->SetResizePresentationEnabled(webViewVisuals_.empty() && animProbes_.empty());
-        const bool placementRecorded =
-            directRenderer_->DidRecordCompositionResizePlacement();
-        compositionAnchorRightActive_ =
-            compositionAnchorRight_ && placementRecorded;
-        compositionAnchorBottomActive_ =
-            compositionAnchorBottom_ && placementRecorded;
-
-        const float expectedOffsetX = compositionAnchorRightActive_
-            ? static_cast<float>(
-                static_cast<int64_t>(width_) -
-                static_cast<int64_t>(swapChainWidth_))
-            : 0.0f;
-        const float expectedOffsetY = compositionAnchorBottomActive_
-            ? static_cast<float>(
-                static_cast<int64_t>(height_) -
-                static_cast<int64_t>(swapChainHeight_))
-            : 0.0f;
-        const bool placementNeedsCommit =
-            expectedOffsetX != dcompSwapChainOffsetX_ ||
-            expectedOffsetY != dcompSwapChainOffsetY_;
-        if (placementNeedsCommit) {
-            JaliumResult placementResult =
-                CommitCompositionResizePlacement(
-                    /*waitForCompletion=*/true);
-            if (placementResult != JALIUM_OK) {
-                isDrawing_ = false;
-                return placementResult;
-            }
-        } else {
-            HRESULT hr = dcompDevice_->Commit();
-            if (FAILED(hr)) {
-                isDrawing_ = false;
-                return JALIUM_ERROR_DEVICE_LOST;
-            }
+        startup_trace::Scope commitTrace("D3D12.FirstFrame.CompositionCommit", traceFirstFrame);
+        if ((presented && windowComposition_ &&
+             !windowComposition_->UpdatePresentedFrame(width_, height_, swapChainWidth_, swapChainHeight_)) ||
+            FAILED(dcompDevice_->Commit())) {
+            isDrawing_ = false;
+            return JALIUM_ERROR_DEVICE_LOST;
         }
     }
 
@@ -2095,7 +1848,8 @@ void D3D12RenderTarget::FlushImpellerBatches() {
     // visible row) of stroked Path icons while SDF/text content remained.
 
     for (auto& batch : impellerEngine_->GetBatches()) {
-        if (batch.coverageMaskRuns.empty() && (batch.indices.empty() || batch.vertices.empty())) continue;
+        if (batch.strokeMeshInstances.empty() && batch.coverageMaskRuns.empty() &&
+            (batch.indices.empty() || batch.vertices.empty())) continue;
 
         // Apply the batch's SNAPSHOTTED scissor: temporarily push to the
         // DirectRenderer's scissor stack so AddTrianglesPreTransformed
@@ -2142,7 +1896,9 @@ void D3D12RenderTarget::FlushImpellerBatches() {
 
         // Expand directly into DirectRenderer's retained destination. A separate
         // expanded scratch list copied every vertex a second time at each drain.
-        if (batch.pipelineType == 2) {
+        if (batch.strokeMesh) {
+            directRenderer_->AddStrokeMeshInstances(batch.strokeMesh, batch.strokeMeshInstances, invDpi);
+        } else if (batch.pipelineType == 2) {
             directRenderer_->AddCoverageMasksPreTransformed(batch.coverageMaskRuns.data(),
                 (uint32_t)batch.coverageMaskRuns.size(), invDpi);
         } else {
@@ -4910,7 +4666,10 @@ JaliumResult D3D12RenderTarget::DrawInnerShadowEllipticalCore(
     const JaliumEllipticalRectClip& contour, bool compositeContent)
 {
     if (!isDrawing_ || !directRenderer_) return JALIUM_ERROR_INVALID_STATE;
-    CommitDeferredState();
+    // The background and border may still be pending in either path engine.
+    // Materialise those earlier paints before recording this direct SDF layer;
+    // otherwise the later path flush covers the inset shadow with its own fill.
+    FlushVelloIfNeeded();
     if (compositeContent && !lastEffectCaptureOk_) return JALIUM_OK;
 
     if (compositeContent)

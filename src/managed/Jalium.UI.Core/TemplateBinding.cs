@@ -47,6 +47,7 @@ internal sealed class TemplateBindingExpression : BindingExpressionBase
         : base(binding, target, targetProperty)
     {
         _binding = binding;
+        TargetValueLayer = DependencyObject.LayerValueSource.ParentTemplate;
     }
 
     internal override void Activate()

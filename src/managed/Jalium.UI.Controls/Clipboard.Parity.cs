@@ -4,6 +4,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Reflection.Metadata;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using Jalium.UI.Controls.Platform;
 using BitmapSource = Jalium.UI.Media.Imaging.BitmapSource;
 
@@ -135,15 +136,23 @@ public static class Clipboard
         SetDataInternal(format, data);
     }
 
+    [RequiresUnreferencedCode("Use the JsonTypeInfo<T> overload for trimming and NativeAOT.")]
+    [RequiresDynamicCode("Use the JsonTypeInfo<T> overload for NativeAOT.")]
     public static void SetDataAsJson<T>(string format, T data)
     {
         ArgumentNullException.ThrowIfNull(data);
         ArgumentException.ThrowIfNullOrWhiteSpace(format);
 
         var dataObject = new DataObject();
-#pragma warning disable IL2026, IL3050
         dataObject.SetDataAsJson(format, data);
-#pragma warning restore IL2026, IL3050
+        SetDataObject(dataObject, copy: true);
+    }
+
+    /// <summary>Publishes JSON using caller-provided metadata, including under Native AOT.</summary>
+    public static void SetDataAsJson<T>(string format, T data, JsonTypeInfo<T> jsonTypeInfo)
+    {
+        var dataObject = new DataObject();
+        dataObject.SetDataAsJson(format, data, jsonTypeInfo);
         SetDataObject(dataObject, copy: true);
     }
 
@@ -227,6 +236,30 @@ public static class Clipboard
         return TryDeserializeJson(raw, out data);
     }
 
+    /// <summary>Reads clipboard JSON using caller-provided metadata without reflection.</summary>
+    public static bool TryGetData<T>(string format, JsonTypeInfo<T> jsonTypeInfo,
+        [NotNullWhen(true), MaybeNullWhen(false)] out T data)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(format);
+        ArgumentNullException.ThrowIfNull(jsonTypeInfo);
+        data = default;
+        var dataObject = GetDataObject();
+        if (dataObject is ITypedDataObject typed && typed.TryGetData(format, autoConvert: false, out data))
+            return true;
+        if (dataObject?.GetData(format, autoConvert: false) is not byte[] bytes)
+            return false;
+        try
+        {
+            data = JsonSerializer.Deserialize(bytes, jsonTypeInfo);
+            return data is not null;
+        }
+        catch (Exception exception) when (exception is JsonException or NotSupportedException)
+        {
+            data = default;
+            return false;
+        }
+    }
+
 #pragma warning disable CS3021
     [CLSCompliant(false)]
     public static bool TryGetData<T>(
@@ -270,19 +303,19 @@ public static class Clipboard
         return dataObject?.GetData(format, autoConvert: true) is T value ? value : default;
     }
 
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Reflective JSON is used only when dynamic code and JSON reflection are enabled. AOT uses the JsonTypeInfo overload.")]
     private static bool TryDeserializeJson<T>(
         object? raw,
         [NotNullWhen(true), MaybeNullWhen(false)] out T value)
     {
         value = default;
-        if (raw is not byte[] bytes || bytes.Length == 0)
+        if (raw is not byte[] bytes || bytes.Length == 0 ||
+            !System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported || !JsonSerializer.IsReflectionEnabledByDefault)
             return false;
 
         try
         {
-#pragma warning disable IL2026, IL3050
             T? deserialized = JsonSerializer.Deserialize<T>(bytes);
-#pragma warning restore IL2026, IL3050
             if (deserialized is null)
                 return false;
 

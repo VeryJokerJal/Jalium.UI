@@ -13,6 +13,8 @@ public sealed class CssScrollbarViewportTests : IDisposable
     private readonly List<Window> _windows = [];
     private bool _resetApplicationOnDispose;
 
+    public CssScrollbarViewportTests() => ScrollBarTemplateTestHelper.Register();
+
     [Fact]
     public void WindowRootStylesItsDirectScrollViewerViewport()
     {
@@ -25,8 +27,8 @@ public sealed class CssScrollbarViewportTests : IDisposable
         CssBorderRadiusTests.Layout(window, 200, 140);
 
         Assert.Equal(180, viewer.ViewportWidth);
-        var vertical = Assert.IsType<ScrollBar>(viewer.GetVisualChild(1));
-        var horizontal = Assert.IsType<ScrollBar>(viewer.GetVisualChild(2));
+        var vertical = Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"));
+        var horizontal = Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar"));
         Assert.Equal(10, vertical.RenderSize.Width);
         Assert.Equal(10, horizontal.RenderSize.Height);
         Assert.Equal(Colors.Blue.ToArgb(), ColorOf(vertical.Background));
@@ -52,7 +54,7 @@ public sealed class CssScrollbarViewportTests : IDisposable
             "scrollbar-width:auto; scrollbar-gutter:auto; scrollbar-color:auto");
         CssBorderRadiusTests.Layout(window, 200, 140);
         Assert.Equal(188, viewer.ViewportWidth);
-        var vertical = Assert.IsType<ScrollBar>(viewer.GetVisualChild(1));
+        var vertical = Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"));
         Assert.Equal(12, vertical.RenderSize.Width);
         if (vertical.Background is SolidColorBrush themeTrack)
             Assert.NotEqual(Colors.Yellow.ToArgb(), themeTrack.Color.ToArgb());
@@ -82,7 +84,7 @@ public sealed class CssScrollbarViewportTests : IDisposable
         Css.SetStyle(window, "color:red; scrollbar-color:currentColor blue");
 
         CssBorderRadiusTests.Layout(window, 200, 140);
-        var bar = Assert.IsType<ScrollBar>(viewer.GetVisualChild(1));
+        var bar = Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"));
         Assert.Equal(Colors.Red.ToArgb(), ColorOf(bar.Track.Thumb!.Background));
         Assert.Equal(Colors.Blue.ToArgb(), ColorOf(bar.Background));
 
@@ -106,7 +108,7 @@ public sealed class CssScrollbarViewportTests : IDisposable
         CssBorderRadiusTests.Layout(window, 200, 140);
 
         Assert.Equal(180, viewer.ViewportWidth);
-        var bar = Assert.IsType<ScrollBar>(viewer.GetVisualChild(1));
+        var bar = Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"));
         Assert.Equal(Visibility.Visible, bar.Visibility);
         Assert.Equal(10, bar.RenderSize.Width);
         Assert.Equal(Colors.Yellow.ToArgb(), ColorOf(bar.Background));
@@ -146,7 +148,7 @@ public sealed class CssScrollbarViewportTests : IDisposable
         CssBorderRadiusTests.Layout(window, 200, 140);
 
         Assert.Equal(188, viewer.ViewportWidth);
-        var vertical = Assert.IsType<ScrollBar>(viewer.GetVisualChild(1));
+        var vertical = Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"));
         Assert.Equal(Visibility.Visible, vertical.Visibility);
         Assert.Equal(12, vertical.RenderSize.Width);
     }
@@ -170,7 +172,7 @@ public sealed class CssScrollbarViewportTests : IDisposable
             "scrollbar-width:auto; scrollbar-gutter:auto; scrollbar-color:red blue");
         CssBorderRadiusTests.Layout(window, 200, 140);
         Assert.Equal(188, viewer.ViewportWidth);
-        var bar = Assert.IsType<ScrollBar>(viewer.GetVisualChild(1));
+        var bar = Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"));
         Assert.Equal(12, bar.RenderSize.Width);
         Assert.Equal(Colors.Blue.ToArgb(), ColorOf(bar.Background));
         Assert.Equal(Colors.Red.ToArgb(), ColorOf(bar.Track.Thumb!.Background));
@@ -180,7 +182,7 @@ public sealed class CssScrollbarViewportTests : IDisposable
         CssBorderRadiusTests.Layout(window, 200, 140);
         Assert.Equal(200, viewer.ViewportWidth);
         Assert.Equal(Visibility.Collapsed,
-            Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).Visibility);
+            Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).Visibility);
 
         Css.SetStyle(window,
             "scrollbar-width:auto; scrollbar-gutter:auto; scrollbar-color:red blue");
@@ -215,7 +217,7 @@ public sealed class CssScrollbarViewportTests : IDisposable
         var viewer = Assert.IsType<ScrollViewer>(owner.GetVisualChild(0));
         Assert.Equal(188, viewer.ViewportWidth);
         Assert.Equal(Visibility.Visible,
-            Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).Visibility);
+            Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).Visibility);
     }
 
     [Fact]
@@ -232,7 +234,7 @@ public sealed class CssScrollbarViewportTests : IDisposable
 
         CssBorderRadiusTests.Layout(window, 200, 140);
         var viewer = Assert.IsType<ScrollViewer>(FindDescendant<ScrollViewer>(owner));
-        var bar = Assert.IsType<ScrollBar>(viewer.GetVisualChild(1));
+        var bar = Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"));
         Assert.Equal(Visibility.Collapsed, bar.Visibility);
 
         Css.SetStyle(window, "scrollbar-width:thin; scrollbar-color:red blue");
@@ -277,8 +279,8 @@ public sealed class CssScrollbarViewportTests : IDisposable
             "scrollbar-width:none; scrollbar-gutter:stable both-edges; " +
             "scrollbar-color:red blue");
         CssBorderRadiusTests.Layout(window, 200, 140);
-        var headerBar = Assert.IsType<ScrollBar>(headerViewer.GetVisualChild(1));
-        var dataBar = Assert.IsType<ScrollBar>(dataViewer.GetVisualChild(1));
+        var headerBar = Assert.IsType<ScrollBar>(headerViewer.FindName("PART_VerticalScrollBar"));
+        var dataBar = Assert.IsType<ScrollBar>(dataViewer.FindName("PART_VerticalScrollBar"));
         Assert.Equal(Visibility.Visible, headerBar.Visibility);
         Assert.Equal(12, headerBar.RenderSize.Width);
         Assert.Equal(Colors.Yellow.ToArgb(), ColorOf(headerBar.Background));
@@ -363,8 +365,8 @@ public sealed class CssScrollbarViewportTests : IDisposable
         Assert.Equal(CssScrollBarGutterMode.StableBothEdges, viewport.CssScrollBarGutter);
         Assert.Equal(CssScrollBarWidthMode.Thin, secondary.CssScrollBarWidth);
         Assert.Equal(CssScrollBarGutterMode.Stable, secondary.CssScrollBarGutter);
-        var viewportBar = Assert.IsType<ScrollBar>(viewport.GetVisualChild(1));
-        var secondaryBar = Assert.IsType<ScrollBar>(secondary.GetVisualChild(1));
+        var viewportBar = Assert.IsType<ScrollBar>(viewport.FindName("PART_VerticalScrollBar"));
+        var secondaryBar = Assert.IsType<ScrollBar>(secondary.FindName("PART_VerticalScrollBar"));
         Assert.Equal(Visibility.Collapsed, viewportBar.Visibility);
         Assert.Equal(Visibility.Visible, secondaryBar.Visibility);
         Assert.Equal(Colors.Yellow.ToArgb(), ColorOf(secondaryBar.Background));
@@ -405,7 +407,7 @@ public sealed class CssScrollbarViewportTests : IDisposable
         Assert.Same(owner, viewport.TemplatedParent);
         Assert.Equal(CssScrollBarWidthMode.Thin, viewport.CssScrollBarWidth);
         Assert.Equal(CssScrollBarGutterMode.Stable, viewport.CssScrollBarGutter);
-        var bar = Assert.IsType<ScrollBar>(viewport.GetVisualChild(1));
+        var bar = Assert.IsType<ScrollBar>(viewport.FindName("PART_VerticalScrollBar"));
         Assert.Equal(Colors.Blue.ToArgb(), ColorOf(bar.Background));
         Assert.Equal(Colors.Red.ToArgb(), ColorOf(bar.Track.Thumb!.Background));
     }

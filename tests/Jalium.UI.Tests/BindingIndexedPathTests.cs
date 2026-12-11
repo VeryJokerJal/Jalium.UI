@@ -53,6 +53,25 @@ public sealed class BindingIndexedPathTests
         Assert.Equal("Changed", source.Employees[0].Name);
     }
 
+    [Fact]
+    public void NamedLeafChangeKeepsExistingPathSubscriptions()
+    {
+        var source = new SourceModel();
+        var person = source.Employees[0];
+        var target = Bind(source, "Employees[0].Name");
+        int subscriptions = person.SubscriptionCount;
+        Assert.True(subscriptions > 0);
+
+        person.Name = "Updated";
+
+        Assert.Equal("Updated", target.Value);
+        Assert.Equal(subscriptions, person.SubscriptionCount);
+
+        source.Employees[0] = new Person("Replacement");
+        person.Name = "Outdated";
+        Assert.Equal("Replacement", target.Value);
+    }
+
     private static BindingTarget Bind(object source, string path)
     {
         var target = new BindingTarget();
@@ -94,13 +113,24 @@ public sealed class BindingIndexedPathTests
     private sealed class Person(string name) : INotifyPropertyChanged
     {
         private string _name = name;
+        private PropertyChangedEventHandler? _propertyChanged;
         public string Name
         {
             get => _name;
-            set { _name = value; PropertyChanged?.Invoke(this, new(nameof(Name))); }
+            set { _name = value; _propertyChanged?.Invoke(this, new(nameof(Name))); }
         }
 
-        public event PropertyChangedEventHandler? PropertyChanged;
+        public int SubscriptionCount { get; private set; }
+
+        public event PropertyChangedEventHandler? PropertyChanged
+        {
+            add
+            {
+                _propertyChanged += value;
+                SubscriptionCount++;
+            }
+            remove => _propertyChanged -= value;
+        }
     }
 
     private sealed class BindingTarget : DependencyObject

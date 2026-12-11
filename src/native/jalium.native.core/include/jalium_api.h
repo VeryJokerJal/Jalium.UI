@@ -57,6 +57,12 @@ JALIUM_API JaliumResult jalium_context_set_gpu_preference(
     JaliumContext* ctx,
     JaliumGpuPreference gpuPreference);
 
+/// Prepares the backend's GPU device and queue without creating window or text resources.
+/// May run concurrently with first use. The caller must keep the context alive until return.
+/// Automatic monitor-based adapter selection may defer preparation until a window is known.
+/// @return JALIUM_OK if prepared; other results leave normal first use available for retry.
+JALIUM_API JaliumResult jalium_context_prewarm_device(JaliumContext* ctx);
+
 /// Destroys a Jalium rendering context and releases all associated resources.
 /// @param ctx The context to destroy.
 JALIUM_API void jalium_context_destroy(JaliumContext* ctx);

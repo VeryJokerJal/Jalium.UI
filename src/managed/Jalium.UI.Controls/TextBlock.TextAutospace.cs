@@ -236,13 +236,16 @@ public partial class TextBlock
 
     private static bool IsAutospaceIdeograph(Rune rune)
     {
-        if (Rune.GetUnicodeCategory(rune) is UnicodeCategory.ConnectorPunctuation
-            or UnicodeCategory.DashPunctuation or UnicodeCategory.OpenPunctuation
-            or UnicodeCategory.ClosePunctuation or UnicodeCategory.InitialQuotePunctuation
-            or UnicodeCategory.FinalQuotePunctuation or UnicodeCategory.OtherPunctuation)
-            return false;
         var value = rune.Value;
-        return value is >= 0x3041 and <= 0x30FF or >= 0x31C0 and <= 0x31FF ||
+        // The punctuation exception belongs to the kana range. It must not
+        // discard the independent Han extended-script category (for example
+        // U+00B7 MIDDLE DOT, which has a Han Script_Extensions assignment).
+        var kana = value is >= 0x3041 and <= 0x30FF &&
+            Rune.GetUnicodeCategory(rune) is not (UnicodeCategory.ConnectorPunctuation
+                or UnicodeCategory.DashPunctuation or UnicodeCategory.OpenPunctuation
+                or UnicodeCategory.ClosePunctuation or UnicodeCategory.InitialQuotePunctuation
+                or UnicodeCategory.FinalQuotePunctuation or UnicodeCategory.OtherPunctuation);
+        return kana || value is >= 0x31C0 and <= 0x31FF ||
             CssUnicodeLineBreakData.IsHanExtendedScript(rune);
     }
 

@@ -38,6 +38,23 @@ public sealed class RenderPipelineTraceTests
     }
 
     [Fact]
+    public void NativeTimingEntriesRetainTheFrameTicketAndMicrosecondDurations()
+    {
+        string path = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".csv");
+        try
+        {
+            var trace = new RenderPipelineTrace(path, capacity: 4);
+            trace.Mark(RenderPipelineStage.Submitted, 7);
+            trace.MarkNativeTimings(7, frameLatencyWaitNs: 23_400, gpuFenceWaitNs: 0, presentBlockNs: 41_876_500);
+            trace.Export();
+            Assert.Equal(
+                ["7,Submitted,0", "7,NativeFrameLatencyWait,23", "7,NativeGpuFenceWait,0", "7,NativePresentBlock,41876"],
+                File.ReadLines(path).Skip(2).Select(line => line[(line.IndexOf(',') + 1)..]));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
     public void ConcurrentCaptureRetainsBothThreadStreams()
     {
         string path = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".csv");

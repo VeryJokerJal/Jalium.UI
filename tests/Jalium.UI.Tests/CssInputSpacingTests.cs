@@ -95,6 +95,30 @@ public sealed class CssInputSpacingTests
         Assert.Equal(visibility == 2, HasInk(secondRow));
     }
 
+    [Fact]
+    public void ManagedEditorRangesReportOnlyTheFirstRowAndConsumeEmptyLines()
+    {
+        using var context = RenderContext.GetOrCreateCurrent(RenderBackend.Software);
+        const string text = "Ae\u0301\n\n😀B";
+        var owner = new TextBox { FontFamily = new FontFamily("Georgia"), FontSize = 24 };
+        using var layout = new TextBlock.EditorLayout(owner, text, 300,
+            TextWrapping.Wrap, TextAlignment.Left, Brushes.Black);
+        Assert.True(layout.Range(0, (uint)text.Length, out var first));
+        Assert.Equal(0u, first.TextPosition);
+        Assert.Equal(4u, first.Length);
+        Assert.True(first.Width > 0);
+        Assert.True(layout.Range(4, (uint)text.Length - 4, out var empty));
+        Assert.Equal(4u, empty.TextPosition);
+        Assert.Equal(1u, empty.Length);
+        Assert.Equal(0, empty.Width);
+        Assert.True(empty.Y > first.Y);
+        Assert.True(layout.Range(5, (uint)text.Length - 5, out var last));
+        Assert.Equal(5u, last.TextPosition);
+        Assert.Equal(3u, last.Length);
+        Assert.True(last.Y > empty.Y);
+        Assert.True(last.Width > 0);
+    }
+
     private static string VisibleText(FormattedText text)
     {
         // Native paragraph commands retain the source string and carry a glyph

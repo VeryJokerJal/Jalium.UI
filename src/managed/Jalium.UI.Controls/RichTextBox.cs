@@ -2874,7 +2874,7 @@ public partial class RichTextBox : TextBoxBase, IImeSupport
 
                 if ((e.KeyboardModifiers & ModifierKeys.Shift) != 0 && _caretPosition != null && newCaretPosition != null)
                 {
-                    _selection = CreateOwnedSelection(_caretPosition, newCaretPosition);
+                    ExtendSelection(newCaretPosition);
                 }
                 else
                 {
@@ -2884,11 +2884,11 @@ public partial class RichTextBox : TextBoxBase, IImeSupport
                     {
                         _selection = CreateOwnedSelection(newCaretPosition, newCaretPosition);
                     }
-                    _isWordSelecting = false;
-                    _isSelecting = true;
                     OnSelectionChanged();
                 }
 
+                _isWordSelecting = false;
+                _isSelecting = true;
                 ResetCaretBlink();
                 UpdateImeWindowIfComposing();
             }
@@ -2931,10 +2931,9 @@ public partial class RichTextBox : TextBoxBase, IImeSupport
                 newCaretPosition = _document.GetPositionAtOffset(wordIndex, LogicalDirection.Forward) ?? newCaretPosition;
                 ExtendWordSelection(newCaretPosition);
             }
-            else if (_selectionAnchor != null)
+            else if (_selectionAnchor != null && !Equals(_caretPosition, newCaretPosition))
             {
-                _selection = CreateOwnedSelection(_selectionAnchor, newCaretPosition);
-                _caretPosition = newCaretPosition;
+                ExtendSelection(newCaretPosition);
             }
         }
 
@@ -3692,9 +3691,10 @@ public partial class RichTextBox : TextBoxBase, IImeSupport
 
         var startPosition = _document.GetPositionAtOffset(selectionStart, LogicalDirection.Forward) ?? _document.ContentStart;
         var endPosition = _document.GetPositionAtOffset(selectionEnd, LogicalDirection.Forward) ?? _document.ContentEnd;
-        _selection = CreateOwnedSelection(startPosition, endPosition);
-        _caretPosition = _document.GetPositionAtOffset(caretOffset, LogicalDirection.Forward) ?? _document.ContentEnd;
-        UpdateImeWindowIfComposing();
+        bool movingLeft = caretOffset == selectionStart;
+        _selectionAnchor = movingLeft ? endPosition : startPosition;
+        _caretPosition = movingLeft ? startPosition : endPosition;
+        _selection = CreateOwnedSelection(_selectionAnchor, _caretPosition);
         OnSelectionChanged();
     }
 
@@ -4018,20 +4018,10 @@ public partial class RichTextBox : TextBoxBase, IImeSupport
     internal void OnImeCompositionStart()
     {
         _isImeComposing = true;
-        _imeCompositionStart = _caretPosition?.DocumentOffset ?? 0;
+        _imeCompositionStart = _selection is { IsEmpty: false }
+            ? _selection.Start.DocumentOffset : _caretPosition?.DocumentOffset ?? 0;
         _imeCompositionString = string.Empty;
         _imeCompositionCursor = 0;
-
-        if (OperatingSystem.IsMacOS())
-        {
-            _imeCompositionStart = _selection is { IsEmpty: false }
-                ? _selection.Start.DocumentOffset : _caretPosition?.DocumentOffset ?? 0;
-        }
-        else if (_selection != null && !_selection.IsEmpty)
-        {
-            DeleteSelection();
-            _imeCompositionStart = _caretPosition?.DocumentOffset ?? _imeCompositionStart;
-        }
 
         UpdateImeWindowIfComposing();
         InvalidateVisual();

@@ -10,7 +10,7 @@ $shaders = @(
     'custom_effect.vs',
     'transition_quad.ps', 'desktop_backdrop.ps', 'snapshot_backdrop.ps',
     'color_matrix.ps', 'emboss.ps',
-    'triangle.vs', 'triangle.ps',
+    'triangle.vs', 'triangle.ps', 'stroke_mesh.vs',
     'gaussian_blur.cs'
 )
 

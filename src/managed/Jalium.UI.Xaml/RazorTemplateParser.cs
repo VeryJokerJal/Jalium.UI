@@ -7,7 +7,13 @@ namespace Jalium.UI.Markup;
 internal static class RazorScriptingFeature
 {
     [FeatureSwitchDefinition("Jalium.UI.Markup.RazorScripting")]
-    internal static bool IsSupported => AppContext.TryGetSwitch("Jalium.UI.Markup.RazorScripting", out bool enabled) ? enabled : true;
+    private static bool IsEnabled => AppContext.TryGetSwitch("Jalium.UI.Markup.RazorScripting", out bool enabled) ? enabled : true;
+
+    // An app switch cannot add a runtime compiler to Native AOT. Keep the
+    // capability guard outside the switch getter so link-time substitution of
+    // the switch cannot enable the Roslyn route on a native-only runtime.
+    internal static bool IsSupported =>
+        System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported && IsEnabled;
 }
 
 internal enum RazorSegmentKind

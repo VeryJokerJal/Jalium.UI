@@ -24,7 +24,13 @@ public sealed class CssTextBlockInlineTypographyTests
         Assert.Equal(700, commands[1].Text.FontWeight);
         Assert.Equal(FontStyles.Italic.ToOpenTypeStyle(), commands[1].Text.FontStyle);
         Assert.Equal(FontStretches.Expanded.ToOpenTypeStretch(), commands[1].Text.FontStretch);
-        Assert.Equal("Consolas", commands[1].Text.FontFamily);
+        Assert.True(FontFeatureRenderingSource.TryUnwrap(commands[1].Text.FontFamily,
+            out var features, out var family, out var caps, out var fontContext));
+        Assert.Equal("Consolas", family);
+        Assert.Equal("Consolas", second.FontFamily.Source);
+        Assert.Empty(features);
+        Assert.Equal(CssCapsVariant.Normal, caps);
+        Assert.Equal((byte)1, fontContext.OpticalSizing);
         Assert.Equal(Colors.Red, Assert.IsType<SolidColorBrush>(commands[1].Text.Foreground).Color);
         Assert.True(commands[1].X > commands[0].X + 10);
         var largeSize = block.DesiredSize;

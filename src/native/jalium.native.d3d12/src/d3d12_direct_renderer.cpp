@@ -1,4 +1,6 @@
 #include "d3d12_direct_renderer.h"
+#include "d3d12_startup_trace.h"
+#include "d3d12_window_composition.h"
 #include "d3d12_retained_layer.h"
 #include "d3d12_vello.h"
 #include "d3d12_shader_source.h"
@@ -313,9 +315,11 @@ D3D12DirectRenderer::~D3D12DirectRenderer()
 
 bool D3D12DirectRenderer::Initialize(IDXGISwapChain3* swapChain, UINT frameCount)
 {
+    startup_trace::Scope initializeTrace("D3D12.DirectRenderer.Initialize");
     if (!device_ || !backend_ || !swapChain || frameCount == 0 || frameCount > kMaxFrames)
         return false;
 
+    startup_trace::Scope resourcesTrace("D3D12.DirectRenderer.BasicResources");
     swapChain_ = swapChain;
     frameCount_ = frameCount;
 
@@ -389,12 +393,17 @@ bool D3D12DirectRenderer::Initialize(IDXGISwapChain3* swapChain, UINT frameCount
 
     if (!CreateFrameResources()) return false;
     if (!CreateRootSignature()) return false;
-    if (!CreatePSOs()) return false;
+    resourcesTrace.End();
+    {
+        startup_trace::Scope psoTrace("D3D12.DirectRenderer.CreatePSOs");
+        if (!CreatePSOs()) return false;
+    }
     // Blur and stencil-path pipelines are optional and relatively expensive
     // (PSOs, descriptor heaps, and runtime shader compilation). Their first
     // real draw creates them through EnsureBlurResources / EnsureStencilPathResources.
 
     // Initialize glyph atlas for text rendering
+    startup_trace::Scope glyphTrace("D3D12.DirectRenderer.GlyphAtlas");
     auto dwriteFactory = backend_->GetDWriteFactory();
     if (dwriteFactory) {
         glyphAtlas_ = std::make_unique<D3D12GlyphAtlas>(device_, dwriteFactory, backend_);
@@ -403,6 +412,7 @@ bool D3D12DirectRenderer::Initialize(IDXGISwapChain3* swapChain, UINT frameCount
             glyphAtlas_.reset();
         }
     }
+    glyphTrace.End();
 
     // Vello GPU 路径渲染器改为懒创建（见 EnsureVelloRenderer）。这里不再
     // eager 构造：默认引擎是 Impeller(velloEnabled_=false),整条 Vello 子系统
@@ -493,14 +503,6 @@ void D3D12DirectRenderer::Shutdown()
     readbackDataSize_ = 0;
     readbackPending_ = false;
     readbackReady_ = false;
-    compositionResizeScratch_.Reset();
-    compositionResizeScratchWidth_ = 0;
-    compositionResizeScratchHeight_ = 0;
-    compositionResizeScratchState_ = D3D12_RESOURCE_STATE_COPY_DEST;
-    compositionResizeScratchContentWidth_ = 0;
-    compositionResizeScratchContentHeight_ = 0;
-    compositionResizeScratchContentValid_ = false;
-    compositionResizePlacementRecorded_ = false;
 
     velloRenderer_.reset();
 
@@ -637,15 +639,6 @@ bool D3D12DirectRenderer::OnResize(UINT newWidth, UINT newHeight)
     pathMsaaUsedThisFrame_ = false;
     pathScratchFenceValue_ = 0;
 
-    compositionResizeScratch_.Reset();
-    compositionResizeScratchWidth_ = 0;
-    compositionResizeScratchHeight_ = 0;
-    compositionResizeScratchState_ = D3D12_RESOURCE_STATE_COPY_DEST;
-    compositionResizeScratchContentWidth_ = 0;
-    compositionResizeScratchContentHeight_ = 0;
-    compositionResizeScratchContentValid_ = false;
-    compositionResizePlacementRecorded_ = false;
-
     // Update viewport dimensions (will be applied in next BeginFrame)
     viewportWidth_ = newWidth;
     viewportHeight_ = newHeight;
@@ -664,20 +657,6 @@ void D3D12DirectRenderer::OnLogicalResize(UINT newWidth, UINT newHeight)
     pendingLogicalResizeWidth_ = newWidth;
     pendingLogicalResizeHeight_ = newHeight;
     logicalResizePending_ = true;
-}
-
-void D3D12DirectRenderer::SetCompositionResizePlacement(
-    bool anchorRight,
-    bool anchorBottom,
-    UINT surfaceWidth,
-    UINT surfaceHeight,
-    bool logicalFrameUpdated)
-{
-    compositionAnchorRight_ = anchorRight;
-    compositionAnchorBottom_ = anchorBottom;
-    compositionSurfaceWidth_ = surfaceWidth;
-    compositionSurfaceHeight_ = surfaceHeight;
-    compositionLogicalFrameUpdated_ = logicalFrameUpdated;
 }
 
 // ============================================================================
@@ -984,35 +963,14 @@ bool D3D12DirectRenderer::CreateRootSignature()
 bool D3D12DirectRenderer::CreatePSOs()
 {
     // Use pre-compiled bytecode from d3d12_shader_bytecode.h (fxc /T *s_5_1 /O3).
-    // This eliminates ~500ms+ of runtime D3DCompile on every window creation.
+    // Its static storage outlives every PSO; no per-window blob copies are needed.
     using namespace shader_bytecode;
-
-    // Wrap pre-compiled bytecode into ID3DBlob for downstream code that references blob pointers.
-    auto wrapBytecode = [](const unsigned char* data, unsigned int size, ID3DBlob** blob) -> bool {
-        HRESULT hr = D3DCreateBlob(size, blob);
-        if (FAILED(hr)) return false;
-        memcpy((*blob)->GetBufferPointer(), data, size);
-        return true;
-    };
-
-    if (!wrapBytecode(ksdf_rect_vs, ksdf_rect_vsSize, &sdfRectVS_)) return false;
-    if (!wrapBytecode(ksdf_rect_ps, ksdf_rect_psSize, &sdfRectPS_)) return false;
-    if (!wrapBytecode(kcoverage_rect_vs, kcoverage_rect_vsSize, &coverageRectVS_)) return false;
-    if (!wrapBytecode(kcoverage_rect_ps, kcoverage_rect_psSize, &coverageRectPS_)) return false;
-    if (!wrapBytecode(kbitmap_text_vs, kbitmap_text_vsSize, &textVS_)) return false;
-    if (!wrapBytecode(kbitmap_text_ps, kbitmap_text_psSize, &textPS_)) return false;
-    if (!wrapBytecode(kbitmap_text_smooth_ps, kbitmap_text_smooth_psSize, &textSmoothPS_)) return false;
-    if (!wrapBytecode(kbitmap_quad_vs, kbitmap_quad_vsSize, &bitmapVS_)) return false;
-    if (!wrapBytecode(kbitmap_quad_ps, kbitmap_quad_psSize, &bitmapPS_)) return false;
-    if (!wrapBytecode(kcustom_effect_vs, kcustom_effect_vsSize, &customEffectVS_)) return false;
-    if (!wrapBytecode(ktriangle_vs, ktriangle_vsSize, &triangleVS_)) return false;
-    if (!wrapBytecode(ktriangle_ps, ktriangle_psSize, &trianglePS_)) return false;
 
     // SDF Rect PSO — no input layout (vertices from SV_VertexID, instances from StructuredBuffer)
     D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
     psoDesc.pRootSignature = rootSignature_.Get();
-    psoDesc.VS = { sdfRectVS_->GetBufferPointer(), sdfRectVS_->GetBufferSize() };
-    psoDesc.PS = { sdfRectPS_->GetBufferPointer(), sdfRectPS_->GetBufferSize() };
+    psoDesc.VS = { ksdf_rect_vs, ksdf_rect_vsSize };
+    psoDesc.PS = { ksdf_rect_ps, ksdf_rect_psSize };
 
     // Premultiplied alpha blending
     psoDesc.BlendState.RenderTarget[0].BlendEnable = TRUE;
@@ -1043,14 +1001,14 @@ bool D3D12DirectRenderer::CreatePSOs()
 
     // Compact shader interface for analytic coverage and simple ellipse fills.
     // Both share a compact instance buffer, clip state and painter order.
-    psoDesc.VS = { coverageRectVS_->GetBufferPointer(), coverageRectVS_->GetBufferSize() };
-    psoDesc.PS = { coverageRectPS_->GetBufferPointer(), coverageRectPS_->GetBufferSize() };
+    psoDesc.VS = { kcoverage_rect_vs, kcoverage_rect_vsSize };
+    psoDesc.PS = { kcoverage_rect_ps, kcoverage_rect_psSize };
     if (FAILED(device_->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&coverageRectPSO_))))
         return false;
 
     // Text PSO — ClearType dual-source blending for per-channel sub-pixel alpha
-    psoDesc.VS = { textVS_->GetBufferPointer(), textVS_->GetBufferSize() };
-    psoDesc.PS = { textPS_->GetBufferPointer(), textPS_->GetBufferSize() };
+    psoDesc.VS = { kbitmap_text_vs, kbitmap_text_vsSize };
+    psoDesc.PS = { kbitmap_text_ps, kbitmap_text_psSize };
     psoDesc.BlendState.RenderTarget[0].BlendEnable = TRUE;
     psoDesc.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;              // premultiplied color * coverage already in shader
     psoDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC1_COLOR;  // per-channel (1 - coverage) from SV_Target1
@@ -1065,7 +1023,7 @@ bool D3D12DirectRenderer::CreatePSOs()
     // Deformed-text PSO — identical dual-source ClearType blend, but the bilinear
     // text PS (smooth sub-pixel sampling) so transform-scaled / animated text moves
     // without per-glyph integer-snap jitter and thin strokes don't shimmer.
-    psoDesc.PS = { textSmoothPS_->GetBufferPointer(), textSmoothPS_->GetBufferSize() };
+    psoDesc.PS = { kbitmap_text_smooth_ps, kbitmap_text_smooth_psSize };
     if (FAILED(device_->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&textSmoothPSO_))))
         return false;
 
@@ -1076,22 +1034,9 @@ bool D3D12DirectRenderer::CreatePSOs()
     psoDesc.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
 
     // Bitmap PSO — same blend state, bitmap quad shaders
-    psoDesc.VS = { bitmapVS_->GetBufferPointer(), bitmapVS_->GetBufferSize() };
-    psoDesc.PS = { bitmapPS_->GetBufferPointer(), bitmapPS_->GetBufferSize() };
+    psoDesc.VS = { kbitmap_quad_vs, kbitmap_quad_vsSize };
+    psoDesc.PS = { kbitmap_quad_ps, kbitmap_quad_psSize };
     if (FAILED(device_->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&bitmapPSO_))))
-        return false;
-
-    // Copy-blend PSO — SDF rect shaders but with SRC=ONE, DEST=ZERO (overwrite)
-    psoDesc.VS = { sdfRectVS_->GetBufferPointer(), sdfRectVS_->GetBufferSize() };
-    psoDesc.PS = { sdfRectPS_->GetBufferPointer(), sdfRectPS_->GetBufferSize() };
-    psoDesc.BlendState.RenderTarget[0].BlendEnable = TRUE;
-    psoDesc.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
-    psoDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ZERO;
-    psoDesc.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
-    psoDesc.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
-    psoDesc.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ZERO;
-    psoDesc.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
-    if (FAILED(device_->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&copyBlendPSO_))))
         return false;
 
     // Triangle PSO — fresh desc to avoid accumulated state from previous PSOs
@@ -1103,8 +1048,8 @@ bool D3D12DirectRenderer::CreatePSOs()
 
         D3D12_GRAPHICS_PIPELINE_STATE_DESC triDesc = {};
         triDesc.pRootSignature = rootSignature_.Get();
-        triDesc.VS = { triangleVS_->GetBufferPointer(), triangleVS_->GetBufferSize() };
-        triDesc.PS = { trianglePS_->GetBufferPointer(), trianglePS_->GetBufferSize() };
+        triDesc.VS = { ktriangle_vs, ktriangle_vsSize };
+        triDesc.PS = { ktriangle_ps, ktriangle_psSize };
         triDesc.InputLayout = { triInputLayout, _countof(triInputLayout) };
 
         triDesc.BlendState.RenderTarget[0].BlendEnable = TRUE;
@@ -1129,6 +1074,20 @@ bool D3D12DirectRenderer::CreatePSOs()
 
         if (FAILED(device_->CreateGraphicsPipelineState(&triDesc, IID_PPV_ARGS(&trianglePSO_))))
             return false;
+
+        const D3D12_INPUT_ELEMENT_DESC strokeMeshLayout[] = {
+            { "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT,      0, 0,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "COVERAGE", 0, DXGI_FORMAT_R32_FLOAT,         0, 8,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+            { "OFFSET",   0, DXGI_FORMAT_R32G32_FLOAT,      1, 0,  D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 },
+            { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 8,  D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 },
+            { "SCALE",    0, DXGI_FORMAT_R32_FLOAT,         1, 24, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 },
+        };
+        triDesc.VS = { kstroke_mesh_vs, kstroke_mesh_vsSize };
+        triDesc.InputLayout = { strokeMeshLayout, _countof(strokeMeshLayout) };
+        if (FAILED(device_->CreateGraphicsPipelineState(&triDesc, IID_PPV_ARGS(&strokeMeshPSO_)))) {
+            // Keep the existing triangle path if this optional PSO is unavailable.
+            strokeMeshPSO_.Reset();
+        }
     }
     return true;
 }
@@ -1140,6 +1099,7 @@ bool D3D12DirectRenderer::CreatePSOs()
 bool D3D12DirectRenderer::BeginFrame(UINT frameIndex, UINT width, UINT height,
                                       bool clear, float clearR, float clearG, float clearB, float clearA)
 {
+    startup_trace::Scope beginTrace("D3D12.FirstFrame.BeginFrame", lastPresentSignalQpc_ == 0);
     if (!initialized_ || inFrame_) return false;
     if (frameIndex >= frameCount_) return false;
 
@@ -1154,7 +1114,6 @@ bool D3D12DirectRenderer::BeginFrame(UINT frameIndex, UINT width, UINT height,
     currentFrame_ = frameIndex;
     viewportWidth_ = width;
     viewportHeight_ = height;
-    compositionResizePlacementRecorded_ = false;
 
     auto& fr = frames_[currentFrame_];
 
@@ -1344,11 +1303,6 @@ bool D3D12DirectRenderer::BeginFrame(UINT frameIndex, UINT width, UINT height,
         D3D12_RESOURCE_STATE_PRESENT,
         D3D12_RESOURCE_STATE_RENDER_TARGET);
     commandList_->ResourceBarrier(1, &barrier);
-    // The edge placement can overlap the logical top-left image. Restore the
-    // last canonical frame before a partial redraw reads or changes it.
-    if (!clear) {
-        RestoreCompositionLogicalFrame();
-    }
     auto rtvHandle = GetSwapChainRtvHandle();
     commandList_->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
 
@@ -1381,6 +1335,7 @@ bool D3D12DirectRenderer::BeginFrame(UINT frameIndex, UINT width, UINT height,
     textInstances_.clear();
     bitmapInstances_.clear();
     triangleVertices_.clear();
+    ClearStrokeMeshDraws();
     bitmapTextures_.clear();
     stencilPathDraws_.clear();
     batches_.clear();
@@ -1573,6 +1528,7 @@ void D3D12DirectRenderer::AbortFrame()
     textInstances_.clear();
     bitmapInstances_.clear();
     triangleVertices_.clear();
+    ClearStrokeMeshDraws();
     bitmapTextures_.clear();
     stencilPathDraws_.clear();
     batches_.clear();
@@ -1618,8 +1574,12 @@ bool D3D12DirectRenderer::CheckFrameDeviceAlive()
 }
 
 JaliumResult D3D12DirectRenderer::EndFrame(bool useDirtyRects, const std::vector<D3D12_RECT>& dirtyRects,
-                                    UINT syncInterval, UINT presentFlags, bool reportTransientPresentFailure)
+                                    UINT syncInterval, UINT presentFlags, bool reportTransientPresentFailure, bool& presented,
+                                    D3D12WindowComposition* composition)
 {
+    const bool traceFirstFrame = lastPresentSignalQpc_ == 0;
+    startup_trace::Scope endTrace("D3D12.FirstFrame.EndFrame", traceFirstFrame);
+    presented = false;
     if (!inFrame_) return JALIUM_ERROR_INVALID_STATE;
 
     // Mid-frame device removal (GPU switch, driver restart, TDR): every call
@@ -1634,11 +1594,13 @@ JaliumResult D3D12DirectRenderer::EndFrame(bool useDirtyRects, const std::vector
     }
 
     // Flush Vello paths before recording graphics commands
+    startup_trace::Scope recordTrace("D3D12.FirstFrame.FlushAndRecord", traceFirstFrame);
     FlushVelloPaths();
 
     // Upload instance data + record draw commands
     UploadInstances();
     RecordDrawCommands();
+    recordTrace.End();
 
     // Re-check: the calls above can latch device loss themselves (Vello flush
     // gate, mid-frame buffer growth failure). Abort before recording the
@@ -1651,16 +1613,9 @@ JaliumResult D3D12DirectRenderer::EndFrame(bool useDirtyRects, const std::vector
     }
     inFrame_ = false;
 
-    // Capture the logical image before the edge placement can overlap its
-    // top-left region. Readback dimensions remain exactly the viewport size.
     const bool readbackRecorded =
         readbackPending_ && RecordBackBufferReadbackCopy();
     readbackPending_ = false;
-
-    if (compositionAnchorRight_ || compositionAnchorBottom_) {
-        compositionResizePlacementRecorded_ =
-            RecordCompositionResizePlacementCopy();
-    }
 
     // Transition back buffer RENDER_TARGET → PRESENT (matching the original
     // pre-MSAA flow now that we render directly into the swap chain).
@@ -1698,6 +1653,7 @@ JaliumResult D3D12DirectRenderer::EndFrame(bool useDirtyRects, const std::vector
     // already closed under us (a resize abort claimed it), this frame is abandoned:
     // do NOT Execute/Present a torn-down list — clear residual state and bail,
     // mirroring the device-lost abort branches above.
+    startup_trace::Scope submitTrace("D3D12.FirstFrame.Submit", traceFirstFrame);
     HRESULT closeHr = S_OK;
     if (!CloseCommandListIfOpen(&closeHr)) {
         AbortFrame();
@@ -1730,6 +1686,11 @@ JaliumResult D3D12DirectRenderer::EndFrame(bool useDirtyRects, const std::vector
         }
     }
     commandQueue->ExecuteCommandLists(1, lists);
+    if (composition) {
+        // Copy on the same queue, before DXGI takes ownership of this buffer.
+        composition->CopyResizeFrame(commandQueue, renderTargets_[currentFrame_].Get(), viewportWidth_, viewportHeight_);
+    }
+    submitTrace.End();
 
     // Present — timed separately (presentStartQpc → presentBlockNs) because
     // under a slow compositor (occlusion throttling, remote/virtual displays)
@@ -1737,6 +1698,7 @@ JaliumResult D3D12DirectRenderer::EndFrame(bool useDirtyRects, const std::vector
     // buffer-retire interval (measured 130-460 ms). DevTools peels this out
     // of the "EndDraw" API row so the stall can't masquerade as CPU encode
     // work — same treatment the BeginDraw waitable wait already gets.
+    startup_trace::Scope presentTrace("D3D12.FirstFrame.Present", traceFirstFrame);
     LARGE_INTEGER presentStartQpc = QpcNow();
     HRESULT hr;
     if (useDirtyRects && !dirtyRects.empty()) {
@@ -1780,6 +1742,8 @@ JaliumResult D3D12DirectRenderer::EndFrame(bool useDirtyRects, const std::vector
     }
 
     lastFramePresentBlockNs_ = QpcDiffNs(presentStartQpc, QpcNow());
+    presentTrace.End();
+    presented = hr == S_OK;
 
     // Signal fence for this frame
     frames_[currentFrame_].fenceValue = nextFenceValue_++;
@@ -1960,223 +1924,6 @@ bool D3D12DirectRenderer::RecordBackBufferReadbackCopy()
     auto toRenderTarget = MakeTransitionBarrier(
         backBuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     commandList_->ResourceBarrier(1, &toRenderTarget);
-    return true;
-}
-
-void D3D12DirectRenderer::RestoreCompositionLogicalFrame()
-{
-    if ((!compositionAnchorRight_ && !compositionAnchorBottom_) ||
-        !compositionResizeScratchContentValid_ ||
-        compositionResizeScratchContentWidth_ != viewportWidth_ ||
-        compositionResizeScratchContentHeight_ != viewportHeight_) {
-        return;
-    }
-
-    auto* backBuffer = renderTargets_[currentFrame_].Get();
-    D3D12_RESOURCE_BARRIER barriers[] = {
-        MakeTransitionBarrier(backBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET,
-            D3D12_RESOURCE_STATE_COPY_DEST),
-        MakeTransitionBarrier(compositionResizeScratch_.Get(),
-            compositionResizeScratchState_, D3D12_RESOURCE_STATE_COPY_SOURCE)
-    };
-    commandList_->ResourceBarrier(static_cast<UINT>(std::size(barriers)), barriers);
-
-    D3D12_TEXTURE_COPY_LOCATION destination = {};
-    destination.pResource = backBuffer;
-    destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    D3D12_TEXTURE_COPY_LOCATION source = {};
-    source.pResource = compositionResizeScratch_.Get();
-    source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    const D3D12_BOX logicalFrame = { 0, 0, 0, viewportWidth_, viewportHeight_, 1 };
-    commandList_->CopyTextureRegion(&destination, 0, 0, 0, &source, &logicalFrame);
-
-    for (auto& barrier : barriers) {
-        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-    }
-    commandList_->ResourceBarrier(static_cast<UINT>(std::size(barriers)), barriers);
-}
-
-bool D3D12DirectRenderer::RecordCompositionResizePlacementCopy()
-{
-    if (!device_ || !commandList_) return false;
-    if (!compositionAnchorRight_ && !compositionAnchorBottom_) return false;
-
-    ID3D12Resource* backBuffer = renderTargets_[currentFrame_].Get();
-    if (!backBuffer) return false;
-
-    const D3D12_RESOURCE_DESC backBufferDesc = backBuffer->GetDesc();
-    if (viewportWidth_ == 0 || viewportHeight_ == 0 ||
-        compositionSurfaceWidth_ < viewportWidth_ ||
-        compositionSurfaceHeight_ < viewportHeight_ ||
-        compositionSurfaceWidth_ > backBufferDesc.Width ||
-        compositionSurfaceHeight_ > backBufferDesc.Height) {
-        return false;
-    }
-
-    const UINT destinationX = compositionAnchorRight_
-        ? compositionSurfaceWidth_ - viewportWidth_
-        : 0;
-    const UINT destinationY = compositionAnchorBottom_
-        ? compositionSurfaceHeight_ - viewportHeight_
-        : 0;
-    if (destinationX == 0 && destinationY == 0) return false;
-
-    // Copying overlapping regions inside one texture is invalid. Stage the
-    // logical frame through a reusable default-heap texture, then place that
-    // exact image against the stationary physical edge of the reserved
-    // composition buffer. All operations run on the frame's command list, so
-    // one scratch resource is sufficient for every in-flight back buffer.
-    if (!compositionResizeScratch_) {
-        D3D12_HEAP_PROPERTIES heapProps = {};
-        heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
-
-        D3D12_RESOURCE_DESC scratchDesc = backBufferDesc;
-        scratchDesc.Width = compositionSurfaceWidth_;
-        scratchDesc.Height = compositionSurfaceHeight_;
-        scratchDesc.DepthOrArraySize = 1;
-        scratchDesc.MipLevels = 1;
-        scratchDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-
-        HRESULT createHr = device_->CreateCommittedResource(
-            &heapProps,
-            D3D12_HEAP_FLAG_NONE,
-            &scratchDesc,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            nullptr,
-            IID_PPV_ARGS(&compositionResizeScratch_));
-        if (FAILED(createHr)) {
-            compositionResizeScratch_.Reset();
-            return false;
-        }
-
-        compositionResizeScratch_->SetName(
-            L"JaliumCompositionResizeAnchorScratch");
-        compositionResizeScratchWidth_ = compositionSurfaceWidth_;
-        compositionResizeScratchHeight_ = compositionSurfaceHeight_;
-        compositionResizeScratchState_ = D3D12_RESOURCE_STATE_COPY_DEST;
-        compositionResizeScratchContentWidth_ = 0;
-        compositionResizeScratchContentHeight_ = 0;
-        compositionResizeScratchContentValid_ = false;
-    }
-
-    if (compositionResizeScratchWidth_ < viewportWidth_ ||
-        compositionResizeScratchHeight_ < viewportHeight_) {
-        return false;
-    }
-
-    D3D12_TEXTURE_COPY_LOCATION scratchLocation = {};
-    scratchLocation.pResource = compositionResizeScratch_.Get();
-    scratchLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    scratchLocation.SubresourceIndex = 0;
-    D3D12_TEXTURE_COPY_LOCATION backBufferLocation = {};
-    backBufferLocation.pResource = backBuffer;
-    backBufferLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    backBufferLocation.SubresourceIndex = 0;
-    D3D12_BOX logicalFrameBox = {
-        0, 0, 0,
-        viewportWidth_,
-        viewportHeight_,
-        1
-    };
-
-    const bool refreshCanonicalFrame =
-        compositionLogicalFrameUpdated_ ||
-        !compositionResizeScratchContentValid_ ||
-        compositionResizeScratchContentWidth_ != viewportWidth_ ||
-        compositionResizeScratchContentHeight_ != viewportHeight_;
-
-    if (compositionResizeScratchState_ != D3D12_RESOURCE_STATE_COPY_DEST) {
-        auto scratchToCopyDest = MakeTransitionBarrier(
-            compositionResizeScratch_.Get(),
-            compositionResizeScratchState_,
-            D3D12_RESOURCE_STATE_COPY_DEST);
-        commandList_->ResourceBarrier(1, &scratchToCopyDest);
-        compositionResizeScratchState_ = D3D12_RESOURCE_STATE_COPY_DEST;
-    }
-
-    if (refreshCanonicalFrame) {
-        auto backBufferToCopySource = MakeTransitionBarrier(
-            backBuffer,
-            D3D12_RESOURCE_STATE_RENDER_TARGET,
-            D3D12_RESOURCE_STATE_COPY_SOURCE);
-        commandList_->ResourceBarrier(1, &backBufferToCopySource);
-        commandList_->CopyTextureRegion(
-            &scratchLocation,
-            0, 0, 0,
-            &backBufferLocation,
-            &logicalFrameBox);
-
-        auto scratchToCopySource = MakeTransitionBarrier(
-            compositionResizeScratch_.Get(),
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COPY_SOURCE);
-        auto backBufferToCopyDest = MakeTransitionBarrier(
-            backBuffer,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-            D3D12_RESOURCE_STATE_COPY_DEST);
-        D3D12_RESOURCE_BARRIER copyBarriers[] = {
-            scratchToCopySource,
-            backBufferToCopyDest
-        };
-        commandList_->ResourceBarrier(
-            static_cast<UINT>(std::size(copyBarriers)),
-            copyBarriers);
-        compositionResizeScratchContentWidth_ = viewportWidth_;
-        compositionResizeScratchContentHeight_ = viewportHeight_;
-        compositionResizeScratchContentValid_ = true;
-    } else {
-        auto scratchToCopySource = MakeTransitionBarrier(
-            compositionResizeScratch_.Get(),
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COPY_SOURCE);
-        auto backBufferToCopyDest = MakeTransitionBarrier(
-            backBuffer,
-            D3D12_RESOURCE_STATE_RENDER_TARGET,
-            D3D12_RESOURCE_STATE_COPY_DEST);
-        D3D12_RESOURCE_BARRIER reuseBarriers[] = {
-            scratchToCopySource,
-            backBufferToCopyDest
-        };
-        commandList_->ResourceBarrier(
-            static_cast<UINT>(std::size(reuseBarriers)),
-            reuseBarriers);
-    }
-    compositionResizeScratchState_ = D3D12_RESOURCE_STATE_COPY_SOURCE;
-
-    // Seed the logical origin and the stationary-edge placement in every flip
-    // buffer. These regions may overlap: the scratch texture remains canonical
-    // and BeginFrame restores it before any partial redraw. Composition selects
-    // the complete capacity-edge image while the native resize loop is active.
-    commandList_->CopyTextureRegion(
-        &backBufferLocation,
-        0, 0, 0,
-        &scratchLocation,
-        &logicalFrameBox);
-
-    commandList_->CopyTextureRegion(
-        &backBufferLocation,
-        destinationX,
-        destinationY,
-        0,
-        &scratchLocation,
-        &logicalFrameBox);
-
-    auto backBufferToRenderTarget = MakeTransitionBarrier(
-        backBuffer,
-        D3D12_RESOURCE_STATE_COPY_DEST,
-        D3D12_RESOURCE_STATE_RENDER_TARGET);
-    auto scratchToCopyDest = MakeTransitionBarrier(
-        compositionResizeScratch_.Get(),
-        D3D12_RESOURCE_STATE_COPY_SOURCE,
-        D3D12_RESOURCE_STATE_COPY_DEST);
-    D3D12_RESOURCE_BARRIER restoreBarriers[] = {
-        backBufferToRenderTarget,
-        scratchToCopyDest
-    };
-    commandList_->ResourceBarrier(
-        static_cast<UINT>(std::size(restoreBarriers)),
-        restoreBarriers);
-    compositionResizeScratchState_ = D3D12_RESOURCE_STATE_COPY_DEST;
     return true;
 }
 
@@ -3176,6 +2923,51 @@ void D3D12DirectRenderer::AddIndexedTrianglesPreTransformed(
     if (written > 0) RecordTriangleBatch(startVertex, written);
 }
 
+void D3D12DirectRenderer::AddStrokeMeshInstances(const std::shared_ptr<const D3D12StrokeMesh>& mesh,
+    const std::vector<D3D12StrokeMeshInstance>& instances, float positionScale)
+{
+    if (!inFrame_ || instances.empty()) return;
+    if (strokeMeshInstances_.size() + instances.size() > kMaxInstancesPerFrame &&
+        !FlushGraphicsForCompute()) return;
+
+    auto [entry, inserted] = strokeMeshUploadIndices_.try_emplace(
+        mesh.get(), static_cast<uint32_t>(strokeMeshUploads_.size()));
+    if (inserted) strokeMeshUploads_.push_back({mesh});
+
+    DrawBatch candidate;
+    candidate.type = DrawBatchType::StrokeMesh;
+    candidate.strokeMeshIndex = entry->second;
+    candidate.instanceOffset = static_cast<uint32_t>(strokeMeshInstances_.size());
+    candidate.instanceCount = static_cast<uint32_t>(instances.size());
+    candidate.hasScissor = !scissorStack_.empty();
+    if (candidate.hasScissor) candidate.scissor = scissorStack_.top();
+    ResolveRoundedClipForBatch(candidate);
+
+    for (auto instance : instances) {
+        instance.positionScale = positionScale;
+        strokeMeshInstances_.push_back(instance);
+    }
+
+    if (!batches_.empty()) {
+        auto& previous = batches_.back();
+        if (BatchStateCompatibleForMerge(previous, candidate) &&
+            previous.strokeMeshIndex == candidate.strokeMeshIndex &&
+            previous.instanceOffset + previous.instanceCount == candidate.instanceOffset) {
+            previous.instanceCount += candidate.instanceCount;
+            return;
+        }
+    }
+    candidate.sortOrder = drawOrder_++;
+    batches_.push_back(candidate);
+}
+
+void D3D12DirectRenderer::ClearStrokeMeshDraws()
+{
+    strokeMeshInstances_.clear();
+    strokeMeshUploads_.clear();
+    strokeMeshUploadIndices_.clear();
+}
+
 void D3D12DirectRenderer::RecordTriangleBatch(uint32_t startVertex, uint32_t vertexCount)
 {
     DrawBatch candidate;
@@ -3729,6 +3521,11 @@ void D3D12DirectRenderer::UploadInstances()
         if (!triangleVertices_.empty()) {
             probe += triangleVertices_.size() * sizeof(TriangleVertex);
         }
+        probe += strokeMeshInstances_.size() * sizeof(D3D12StrokeMeshInstance);
+        for (const auto& upload : strokeMeshUploads_) {
+            probe += (upload.mesh->positions.size() / 2) * sizeof(D3D12StrokeMeshVertex)
+                + upload.mesh->indices.size() * sizeof(uint32_t);
+        }
         // Stencil-path verts are 2×float = 8 bytes/vertex, 8-byte aligned.
         probe = ((probe + 7) / 8) * 8;
         for (const auto& d : stencilPathDraws_) {
@@ -3755,6 +3552,7 @@ void D3D12DirectRenderer::UploadInstances()
             textInstances_.clear();
             bitmapInstances_.clear();
             triangleVertices_.clear();
+            ClearStrokeMeshDraws();
             bitmapTextures_.clear();
             stencilPathDraws_.clear();
             batches_.clear();
@@ -3850,6 +3648,31 @@ void D3D12DirectRenderer::UploadInstances()
             offset = triBufferOffset + triDataSize;
         } else {
             OutputDebugStringA("[D3D12DirectRenderer] WARNING: Triangle vertex buffer overflow — data dropped\n");
+        }
+    }
+
+    if (!strokeMeshInstances_.empty()) {
+        // Mesh ranges are shared by all draws in this flush. Upload storage is
+        // versioned by the same frame ring and fences as the other draw data.
+        offset = (offset + 3) & ~size_t(3);
+        strokeMeshInstanceByteOffset_ = offset;
+        const size_t instanceBytes = strokeMeshInstances_.size() * sizeof(D3D12StrokeMeshInstance);
+        memcpy(dst + offset, strokeMeshInstances_.data(), instanceBytes);
+        offset += instanceBytes;
+        for (auto& upload : strokeMeshUploads_) {
+            const auto& mesh = *upload.mesh;
+            const size_t vertexCount = mesh.positions.size() / 2;
+            upload.vertexOffset = offset;
+            auto* vertices = reinterpret_cast<D3D12StrokeMeshVertex*>(dst + offset);
+            for (size_t i = 0; i < vertexCount; ++i) {
+                const float coverage = mesh.coverage.empty() ? 1.0f : mesh.coverage[i] * (1.0f / 255.0f);
+                vertices[i] = {mesh.positions[2 * i], mesh.positions[2 * i + 1], coverage};
+            }
+            offset += vertexCount * sizeof(D3D12StrokeMeshVertex);
+            upload.indexOffset = offset;
+            const size_t indexBytes = mesh.indices.size() * sizeof(uint32_t);
+            memcpy(dst + offset, mesh.indices.data(), indexBytes);
+            offset += indexBytes;
         }
     }
 
@@ -3950,6 +3773,7 @@ void D3D12DirectRenderer::UploadInstances()
         textInstances_.clear();
         bitmapInstances_.clear();
         triangleVertices_.clear();
+        ClearStrokeMeshDraws();
         bitmapTextures_.clear();
         stencilPathDraws_.clear();
         batches_.clear();
@@ -4637,7 +4461,6 @@ void D3D12DirectRenderer::RecordDrawCommands()
             case DrawBatchType::CoverageRect:
             case DrawBatchType::Ellipse:
             case DrawBatchType::Line:
-            case DrawBatchType::PunchRect:
                 cat = GpuTimingCategory::SdfRect;
                 break;
             case DrawBatchType::Text:        cat = GpuTimingCategory::Text;    break;
@@ -4646,6 +4469,7 @@ void D3D12DirectRenderer::RecordDrawCommands()
                 cat = GpuTimingCategory::Bitmap;
                 break;
             case DrawBatchType::Triangle:
+            case DrawBatchType::StrokeMesh:
             case DrawBatchType::StencilPath:
                 cat = GpuTimingCategory::Path;
                 break;
@@ -4687,12 +4511,11 @@ void D3D12DirectRenderer::RecordDrawCommands()
             case DrawBatchType::Bitmap:
                 commandList_->SetPipelineState(bitmapPSO_.Get());
                 break;
-            case DrawBatchType::PunchRect:
-                commandList_->SetPipelineState(copyBlendPSO_.Get());
-                commandList_->SetGraphicsRootDescriptorTable(1, srvGpuBase);
-                break;
             case DrawBatchType::SnapshotBlit:
                 commandList_->SetPipelineState(bitmapPSO_.Get());
+                break;
+            case DrawBatchType::StrokeMesh:
+                commandList_->SetPipelineState(strokeMeshPSO_.Get());
                 break;
             }
         }
@@ -4801,6 +4624,26 @@ void D3D12DirectRenderer::RecordDrawCommands()
             commandList_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             // batch.instanceOffset = start vertex, batch.instanceCount = vertex count
             commandList_->DrawInstanced(batch.instanceCount, 1, batch.instanceOffset, 0);
+            continue;
+        }
+
+        if (batch.type == DrawBatchType::StrokeMesh) {
+            const auto& upload = strokeMeshUploads_[batch.strokeMeshIndex];
+            const auto& mesh = *upload.mesh;
+            const auto base = frames_[currentFrame_].instanceUploadBuffer->GetGPUVirtualAddress();
+            const UINT vertexBytes = static_cast<UINT>(mesh.positions.size() / 2 * sizeof(D3D12StrokeMeshVertex));
+            const UINT instanceBytes = batch.instanceCount * sizeof(D3D12StrokeMeshInstance);
+            const D3D12_VERTEX_BUFFER_VIEW views[] = {
+                {base + upload.vertexOffset, vertexBytes, sizeof(D3D12StrokeMeshVertex)},
+                {base + strokeMeshInstanceByteOffset_ + batch.instanceOffset * sizeof(D3D12StrokeMeshInstance),
+                    instanceBytes, sizeof(D3D12StrokeMeshInstance)},
+            };
+            const D3D12_INDEX_BUFFER_VIEW indices = {base + upload.indexOffset,
+                static_cast<UINT>(mesh.indices.size() * sizeof(uint32_t)), DXGI_FORMAT_R32_UINT};
+            commandList_->IASetVertexBuffers(0, _countof(views), views);
+            commandList_->IASetIndexBuffer(&indices);
+            commandList_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            commandList_->DrawIndexedInstanced(static_cast<UINT>(mesh.indices.size()), batch.instanceCount, 0, 0, 0);
             continue;
         }
 
@@ -5054,7 +4897,12 @@ bool D3D12DirectRenderer::EnsureSnapshotTexture()
         return false;
     }
 
-    WaitForGpuIdle();
+    const bool traceFirstCreate = !snapshotTexture_;
+    startup_trace::Scope createTrace("D3D12.Effects.Snapshot.FirstCreate", traceFirstCreate);
+    {
+        startup_trace::Scope waitTrace("D3D12.Effects.Snapshot.WaitForGpuIdle", traceFirstCreate);
+        WaitForGpuIdle();
+    }
 
     snapshotTexture_.Reset();
     UINT allocationWidth = viewportWidth_;
@@ -5111,7 +4959,12 @@ bool D3D12DirectRenderer::EnsureBlurTemps(UINT requiredWidth, UINT requiredHeigh
         return false;
     }
 
-    WaitForGpuIdle();
+    const bool traceFirstCreate = !blurTempA_ && !blurTempB_;
+    startup_trace::Scope createTrace("D3D12.Effects.BlurTemps.FirstCreate", traceFirstCreate);
+    {
+        startup_trace::Scope waitTrace("D3D12.Effects.BlurTemps.WaitForGpuIdle", traceFirstCreate);
+        WaitForGpuIdle();
+    }
 
     blurTempA_.Reset();
     blurTempB_.Reset();
@@ -5183,7 +5036,12 @@ bool D3D12DirectRenderer::EnsureOffscreenTargets(UINT requiredWidth, UINT requir
         return false;
     }
 
-    WaitForGpuIdle();
+    const bool traceFirstCreate = !offscreenRT_[0] && !offscreenRT_[1];
+    startup_trace::Scope createTrace("D3D12.Effects.OffscreenTargets.FirstCreate", traceFirstCreate);
+    {
+        startup_trace::Scope waitTrace("D3D12.Effects.OffscreenTargets.WaitForGpuIdle", traceFirstCreate);
+        WaitForGpuIdle();
+    }
 
     // Allocate at least viewport-sized so any visible element's effect can use the
     // offscreen without needing a mid-frame resize (which is blocked by usedThisFrame).
@@ -5248,6 +5106,7 @@ bool D3D12DirectRenderer::FlushGraphicsForCompute()
         textInstances_.clear();
         bitmapInstances_.clear();
         triangleVertices_.clear();
+        ClearStrokeMeshDraws();
         bitmapTextures_.clear();
         stencilPathDraws_.clear();
         batches_.clear();
@@ -5265,6 +5124,7 @@ bool D3D12DirectRenderer::FlushGraphicsForCompute()
     textInstances_.clear();
     bitmapInstances_.clear();
     triangleVertices_.clear();
+    ClearStrokeMeshDraws();
     bitmapTextures_.clear();
     stencilPathDraws_.clear();
     batches_.clear();
@@ -7015,7 +6875,7 @@ void D3D12DirectRenderer::ClearCustomShaderCache()
 ID3D12PipelineState* D3D12DirectRenderer::GetOrCreateCustomShaderPSO(
     const uint8_t* shaderBytecode, uint32_t shaderBytecodeSize, bool prepareBackdrop)
 {
-    if (!device_ || !rootSignature_ || !customEffectVS_ || !shaderBytecode || shaderBytecodeSize == 0) {
+    if (!device_ || !rootSignature_ || !shaderBytecode || shaderBytecodeSize == 0) {
         return nullptr;
     }
     if (prepareBackdrop && backdropPipelineFailed_) return nullptr;
@@ -7031,9 +6891,7 @@ ID3D12PipelineState* D3D12DirectRenderer::GetOrCreateCustomShaderPSO(
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
     psoDesc.pRootSignature = rootSignature_.Get();
-    psoDesc.VS = prepareBackdrop
-        ? D3D12_SHADER_BYTECODE{ shader_bytecode::kcustom_effect_vs, shader_bytecode::kcustom_effect_vsSize }
-        : D3D12_SHADER_BYTECODE{ customEffectVS_->GetBufferPointer(), customEffectVS_->GetBufferSize() };
+    psoDesc.VS = { shader_bytecode::kcustom_effect_vs, shader_bytecode::kcustom_effect_vsSize };
     psoDesc.PS = { shaderBytecode, shaderBytecodeSize };
 
     psoDesc.BlendState.RenderTarget[0].BlendEnable = TRUE;

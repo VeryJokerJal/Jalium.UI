@@ -51,7 +51,10 @@ public static partial class SystemParameters
         // The desktop portal reports 0 when no preference was expressed.
         var normalized = scheme == 1 ? 1 : 2;
         if (Interlocked.Exchange(ref s_preferredColorScheme, normalized) != normalized)
-            NotifyStaticPropertyChanged(nameof(PrefersDarkColorScheme));
+            // The host supplied the new value. Do not go back through the
+            // platform-invalidation path, which would reread the registry on
+            // Windows and overwrite the recorded preference before notifying.
+            StaticPropertyChanged?.Invoke(null, new System.ComponentModel.PropertyChangedEventArgs(nameof(PrefersDarkColorScheme)));
     }
 
     internal static void NotifyPlatformAppearanceChanged(uint scheme)

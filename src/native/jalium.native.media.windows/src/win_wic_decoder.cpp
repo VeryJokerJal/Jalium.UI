@@ -113,6 +113,48 @@ jalium_media_status_t DecodeFromBitmapSource(
     return JALIUM_MEDIA_OK;
 }
 
+// The image's intrinsic dimensions and coordinate system are the oriented
+// image, not the encoded raster. Apply EXIF orientation before format
+// conversion so CSS media fragments, cropping and every decoder caller agree.
+jalium_media_status_t DecodeOrientedFrame(
+    IWICImagingFactory* factory, IWICBitmapFrameDecode* frame,
+    jalium_pixel_format_t requested_format, jalium_image_t* out_image)
+{
+    ComPtr<IWICMetadataQueryReader> reader;
+    UINT orientation = 1;
+    if (SUCCEEDED(frame->GetMetadataQueryReader(reader.GetAddressOf()))) {
+        const wchar_t* queries[] = { L"/app1/ifd/{ushort=274}", L"/ifd/{ushort=274}" };
+        for (const auto* query : queries) {
+            PROPVARIANT value{};
+            const auto hr = reader->GetMetadataByName(query, &value);
+            if (SUCCEEDED(hr)) {
+                if (value.vt == VT_UI2) orientation = value.uiVal;
+                else if (value.vt == VT_UI4) orientation = value.ulVal;
+            }
+            PropVariantClear(&value);
+            if (SUCCEEDED(hr)) break;
+        }
+    }
+    WICBitmapTransformOptions transform = WICBitmapTransformRotate0;
+    switch (orientation) {
+    case 2: transform = WICBitmapTransformFlipHorizontal; break;
+    case 3: transform = WICBitmapTransformRotate180; break;
+    case 4: transform = WICBitmapTransformFlipVertical; break;
+    case 5: transform = static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal); break;
+    case 6: transform = WICBitmapTransformRotate90; break;
+    case 7: transform = static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal); break;
+    case 8: transform = WICBitmapTransformRotate270; break;
+    default: break;
+    }
+    if (transform == WICBitmapTransformRotate0)
+        return DecodeFromBitmapSource(factory, frame, requested_format, out_image);
+    ComPtr<IWICBitmapFlipRotator> oriented;
+    if (FAILED(factory->CreateBitmapFlipRotator(oriented.GetAddressOf())) ||
+        FAILED(oriented->Initialize(frame, transform)))
+        return JALIUM_MEDIA_E_DECODE_FAILED;
+    return DecodeFromBitmapSource(factory, oriented.Get(), requested_format, out_image);
+}
+
 } // anonymous
 
 jalium_media_status_t WicDecodeMemory(
@@ -160,7 +202,7 @@ jalium_media_status_t WicDecodeMemory(
     hr = decoder->GetFrame(0, frame.GetAddressOf());
     if (FAILED(hr)) return JALIUM_MEDIA_E_DECODE_FAILED;
 
-    return DecodeFromBitmapSource(factory.Get(), frame.Get(), requested_format, out_image);
+    return DecodeOrientedFrame(factory.Get(), frame.Get(), requested_format, out_image);
 }
 
 jalium_media_status_t WicDecodeFile(
@@ -201,7 +243,7 @@ jalium_media_status_t WicDecodeFile(
     hr = decoder->GetFrame(0, frame.GetAddressOf());
     if (FAILED(hr)) return JALIUM_MEDIA_E_DECODE_FAILED;
 
-    return DecodeFromBitmapSource(factory.Get(), frame.Get(), requested_format, out_image);
+    return DecodeOrientedFrame(factory.Get(), frame.Get(), requested_format, out_image);
 }
 
 jalium_media_status_t WicReadFrameCount(
@@ -346,7 +388,7 @@ jalium_media_status_t WicDecodeFrame(
         *out_delay_ms = ReadGifFrameDelayMs(frame.Get());
     }
 
-    return DecodeFromBitmapSource(factory.Get(), frame.Get(), requested_format, out_image);
+    return DecodeOrientedFrame(factory.Get(), frame.Get(), requested_format, out_image);
 }
 
 jalium_media_status_t WicReadDimensions(

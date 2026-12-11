@@ -40,15 +40,11 @@ internal readonly record struct CssInputTextSpacing(double Letter, double Word)
         return units;
     }
 
-    internal static TextBlock.EditorLayout Composition(Control owner, string text, double width, Brush ink)
-        => new(owner, text, Math.Max(1, width), owner is TextBox input ? input.TextWrapping : TextWrapping.NoWrap,
-            TextAlignment.Left, ink);
-
     internal static void DrawComposition(Control owner, DrawingContext context, FormattedText text, Point origin)
     {
-        if (!For(owner).Active) { context.DrawText(text, origin); return; }
-        using var layout = Composition(owner, text.Text, text.MaxTextWidth, text.Foreground ?? Brushes.Black);
-        layout.Draw(context, text, origin);
+        var layout = ImeTextGeometry.GetManagedCompositionLayout(owner, text.Text, text.MaxTextWidth);
+        if (layout is null) context.DrawText(text, origin);
+        else layout.Draw(context, text, origin);
     }
 
     private static bool IsCursive(Rune rune) => rune.Value is >= 0x0600 and <= 0x08FF or

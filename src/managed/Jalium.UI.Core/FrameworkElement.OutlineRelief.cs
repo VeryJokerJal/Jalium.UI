@@ -5,13 +5,6 @@ namespace Jalium.UI;
 
 public partial class FrameworkElement
 {
-    private OutlineReliefGeometry? _outlineReliefGeometry;
-    private OutlineReliefGeometry? _outlineReliefImageGeometry;
-    private ImageBrush? _outlineReliefImageBrush;
-    private OutlineStyle _outlineReliefImageStyle;
-    private Color _outlineReliefImageColor;
-    private double _outlineReliefImageOpacity;
-
     private sealed class OutlineReliefGeometry
     {
         internal readonly Size Size;
@@ -40,15 +33,16 @@ public partial class FrameworkElement
         double thickness, OutlineStyle style, double outerExpand)
     {
         var radii = CssBorderRadiusProperties.Get(this)?.Resolve(size) ?? NativeOutlineRadii(size);
-        var geometry = _outlineReliefGeometry;
+        var cache = _outlineRenderCache ??= new OutlineRenderCache();
+        var geometry = cache.ReliefGeometry;
         if (geometry is null || geometry.Size != size || geometry.Radii != radii ||
             geometry.OuterExpand != outerExpand || geometry.Thickness != thickness)
-            _outlineReliefGeometry = geometry = new OutlineReliefGeometry(size, radii, outerExpand, thickness);
+            cache.ReliefGeometry = geometry = new OutlineReliefGeometry(size, radii, outerExpand, thickness);
 
         if (brush is SolidColorBrush translucent &&
             (translucent.Color.A < byte.MaxValue || translucent.Opacity < 1))
         {
-            DrawTranslucentReliefOutline(context, geometry, translucent, style);
+            DrawTranslucentReliefOutline(context, cache, geometry, translucent, style);
             return;
         }
 
@@ -71,16 +65,16 @@ public partial class FrameworkElement
         }
     }
 
-    private void DrawTranslucentReliefOutline(DrawingContext context,
+    private static void DrawTranslucentReliefOutline(DrawingContext context, OutlineRenderCache cache,
         OutlineReliefGeometry geometry, SolidColorBrush source, OutlineStyle style)
     {
         var alpha = Math.Clamp(source.Opacity * source.Color.A / 255.0, 0, 1);
         if (alpha <= 0) return;
-        if (!ReferenceEquals(_outlineReliefImageGeometry, geometry) ||
-            _outlineReliefImageStyle != style ||
-            _outlineReliefImageColor != source.Color ||
-            _outlineReliefImageOpacity != source.Opacity ||
-            _outlineReliefImageBrush is null)
+        if (!ReferenceEquals(cache.ReliefImageGeometry, geometry) ||
+            cache.ReliefImageStyle != style ||
+            cache.ReliefImageColor != source.Color ||
+            cache.ReliefImageOpacity != source.Opacity ||
+            cache.ReliefImageBrush is null)
         {
             var baseColor = source.Color;
             var opaque = new SolidColorBrush(Color.FromRgb(baseColor.R, baseColor.G, baseColor.B));
@@ -104,18 +98,18 @@ public partial class FrameworkElement
                         geometry.InnerHalf[side]));
             }
             var image = new DrawingImage(drawing);
-            _outlineReliefImageBrush = new ImageBrush(image)
+            cache.ReliefImageBrush = new ImageBrush(image)
             {
                 Stretch = Stretch.Fill,
                 Opacity = alpha,
             };
-            _outlineReliefImageGeometry = geometry;
-            _outlineReliefImageStyle = style;
-            _outlineReliefImageColor = source.Color;
-            _outlineReliefImageOpacity = source.Opacity;
+            cache.ReliefImageGeometry = geometry;
+            cache.ReliefImageStyle = style;
+            cache.ReliefImageColor = source.Color;
+            cache.ReliefImageOpacity = source.Opacity;
         }
 
-        context.DrawGeometry(_outlineReliefImageBrush, null, geometry.Ring);
+        context.DrawGeometry(cache.ReliefImageBrush, null, geometry.Ring);
     }
 
     private CssUsedBorderRadii NativeOutlineRadii(Size size)

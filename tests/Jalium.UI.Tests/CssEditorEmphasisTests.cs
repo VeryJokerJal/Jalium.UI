@@ -123,11 +123,14 @@ public sealed class CssEditorEmphasisTests
         Assert.Equal(value, source());
     }
 
-    [Fact]
-    public void WrappedCompositionUsesTheSameAnnotationPitchAndCanBeCancelled()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WrappedCompositionUsesTheSameAnnotationPitchAndCanBeCancelled(bool tracked)
     {
         using var context = RenderContext.GetOrCreateCurrent(RenderBackend.Software);
         var (root, control, _) = Scene("text", "ABCD"); var input = (TextBox)control;
+        if (tracked) Css.SetStyle(input, "text-emphasis:'※' #146342;text-emphasis-position:over right;letter-spacing:2px;");
         input.Width = 134; input.TextWrapping = TextWrapping.Wrap; Layout(root);
         const string composition = "ordinary words fill more than one composition row";
         var ime = (IImeSupport)input; ime.OnImeCompositionStart(); ime.OnImeCompositionUpdate(composition, 0);
@@ -143,6 +146,74 @@ public sealed class CssEditorEmphasisTests
         var capture = new Capture(); root.Render(capture);
         Assert.Equal(4 + composition.Count(char.IsLetter), capture.Text.Count(row => row.Value == "※"));
         ime.OnImeCompositionEnd(null); Assert.Equal("ABCD", input.Text);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void DefaultTemplateCompositionHitTestingHonorsTheVisibleTextViewport(bool tracked, bool centered)
+    {
+        ScrollBarTemplateTestHelper.Register();
+        using var context = RenderContext.GetOrCreateCurrent(RenderBackend.Software);
+        var (root, control, _) = Scene("text", "ABCD");
+        var input = (TextBox)control;
+        input.Width = 134;
+        input.FontFamily = new FontFamily("Georgia");
+        input.FontSize = 16;
+        input.TextWrapping = TextWrapping.Wrap;
+        // The authored theme centers a one-line value. Enumerating every
+        // provisional row requires a top-aligned viewport; the centered case
+        // separately proves that offscreen ranges are not pointer targets.
+        if (!centered) input.VerticalContentAlignment = VerticalAlignment.Top;
+        if (tracked) Css.SetStyle(input, "text-emphasis:'※' #146342;text-emphasis-position:over right;letter-spacing:2px;");
+        Layout(root);
+        Assert.Equal(centered ? VerticalAlignment.Center : VerticalAlignment.Top, input.VerticalContentAlignment);
+        var contentHost = Assert.IsType<Grid>(input.FindName("PART_ContentHost"));
+        var origin = contentHost.TranslatePoint(Point.Zero, input);
+        var viewport = new Rect(origin.X, origin.Y, contentHost.ActualWidth, contentHost.ActualHeight);
+        const string composition = "ordinary words fill more than one composition row";
+        var ime = (IImeSupport)input;
+        var tops = new List<double>();
+        int visible = 0, clipped = 0;
+        ime.OnImeCompositionStart();
+        try
+        {
+            ime.OnImeCompositionUpdate(composition, 0);
+            var anchor = input.GetRectFromCharacterIndex(0);
+            for (int offset = 0; offset < composition.Length;)
+            {
+                Assert.True(ime.TryGetImeTextRangeGeometry(offset, composition.Length - offset, true, out var range));
+                Assert.Equal(offset, range.Start);
+                Assert.InRange(range.Length, 1, composition.Length - offset);
+                var point = new Point(range.Rectangle.Left + .1, range.Rectangle.Top + range.Rectangle.Height / 2);
+                bool found = ime.TryGetImeCharacterIndex(point, true, out int index);
+                if (viewport.Contains(point))
+                {
+                    visible++;
+                    Assert.True(found, $"Visible composition range {range.Start}+{range.Length} at {range.Rectangle} did not hit in {viewport}.");
+                    Assert.Equal(range.Start, index);
+                }
+                else
+                {
+                    clipped++;
+                    Assert.False(found);
+                    Assert.Equal(-1, index);
+                }
+                tops.Add(range.Rectangle.Top);
+                offset += range.Length;
+            }
+            Assert.True(visible > 0);
+            Assert.True(tops.Distinct().Count() > 2);
+            Assert.Equal(anchor.Top, tops[0]);
+            if (centered) Assert.True(clipped > 0, "The default centered value did not put any provisional row outside the viewport.");
+            else Assert.Equal(0, clipped);
+            var capture = new Capture(); root.Render(capture);
+            Assert.Equal(4 + composition.Count(char.IsLetter), capture.Text.Count(row => row.Value == "※"));
+            Assert.Equal("ABCD", input.Text);
+        }
+        finally { ime.OnImeCompositionEnd(null); }
+        Assert.Equal("ABCD", input.Text);
     }
 
     [Theory]

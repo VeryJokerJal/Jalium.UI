@@ -170,7 +170,7 @@ public sealed class DevToolsResourcesTemplateTests
         Assert.Equal(kind == DevToolsResourceRowKind.Note ? Visibility.Visible : Visibility.Collapsed, Part<TextBlock>(row, "PART_Note").Visibility);
         Assert.Equal(Color.FromRgb(0x56, 0xD9, 0x8D), ColorOf(Part<Border>(row, "PART_ResourceBorder").BorderBrush));
         row.IsWinner = false; Assert.Equal(1, Part<Grid>(row, "PART_EntryGrid").Opacity);
-        Assert.Equal(Color.FromRgb(0x94, 0x9C, 0xA8), ColorOf(Part<TextBlock>(row, "PART_Key").Foreground));
+        Assert.Same(row.TryFindResource("DevTools.TextSecondary"), Part<TextBlock>(row, "PART_Key").Foreground);
         row.IsInactive = true; Assert.Equal(Visibility.Visible, Part<DevToolsTag>(row, "PART_InactiveTag").Visibility);
         var template = row.Template; row.Template = EmptyTemplate(typeof(DevToolsResourceRow)); Layout(row);
         row.IsWinner = true; row.IsInactive = false; row.RowKind = DevToolsResourceRowKind.Resource;

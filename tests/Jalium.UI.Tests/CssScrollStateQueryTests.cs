@@ -235,6 +235,7 @@ public sealed class CssScrollStateQueryTests
     [Fact]
     public void ScrollBarLineAndPageClicksAreRelativeButThumbMovesAreAbsolute()
     {
+        ScrollBarTemplateTestHelper.Register();
         var (root, viewer, _, target) = Tree("""
             @container scroller scroll-state(scrolled: bottom) { .target { width: 30px } }
             @container scroller scroll-state(scrolled: top) { .target { height: 30px } }

@@ -742,7 +742,7 @@ internal static partial class ClipboardPlatform
                 if (handled.Contains(format))
                     continue;
 
-                object? value = dataObj.GetData(format, autoConvert: false);
+                object? value = GetTransferValue(dataObj, format);
                 if (value == null || !TryEncodeWindowsValue(format, value, out uint nativeFormat, out byte[] bytes))
                     continue;
 
@@ -880,18 +880,34 @@ internal static partial class ClipboardPlatform
             case Stream stream:
                 return TryReadBytes(stream, out bytes);
             default:
-                try
-                {
-#pragma warning disable IL2026, IL3050
-                    bytes = JsonSerializer.SerializeToUtf8Bytes(value, value.GetType());
-#pragma warning restore IL2026, IL3050
-                    return true;
-                }
-                catch (Exception exception) when (exception is NotSupportedException or JsonException)
-                {
-                    bytes = [];
-                    return false;
-                }
+                return TrySerializeCustomValue(value, out bytes);
+        }
+    }
+
+    private static object? GetTransferValue(global::Jalium.UI.IDataObject dataObject, string format)
+        => dataObject is global::Jalium.UI.DataObject concrete && concrete.TryGetSerializedJson(format, out var bytes)
+            ? bytes
+            : dataObject.GetData(format, autoConvert: false);
+
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "The reflective serializer is only used when JSON reflection and dynamic code are enabled. AOT transfers pre-serialized JSON bytes.")]
+    private static bool TrySerializeCustomValue(object value, out byte[] bytes)
+    {
+        // Explicitly serialized DataObject values are already bytes. Arbitrary
+        // objects without generated metadata are only supported by the JIT path.
+        if (!System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported || !JsonSerializer.IsReflectionEnabledByDefault)
+        {
+            bytes = [];
+            return false;
+        }
+        try
+        {
+            bytes = JsonSerializer.SerializeToUtf8Bytes(value, value.GetType());
+            return true;
+        }
+        catch (Exception exception) when (exception is NotSupportedException or JsonException)
+        {
+            bytes = [];
+            return false;
         }
     }
 
@@ -1368,29 +1384,13 @@ internal static partial class ClipboardPlatform
             if (IsKnownCrossPlatformFormat(format))
                 continue;
 
-            object? value = dataObject.GetData(format);
+            object? value = GetTransferValue(dataObject, format);
             if (value is string stringValue)
                 AddRepresentations(representations, format, Encoding.UTF8.GetBytes(stringValue));
             else if (TryReadBytes(value, out byte[]? rawBytes))
                 AddRepresentations(representations, format, rawBytes);
-            else if (value != null)
-            {
-                try
-                {
-#pragma warning disable IL2026, IL3050
-                    AddRepresentations(
-                        representations,
-                        format,
-                        JsonSerializer.SerializeToUtf8Bytes(value, value.GetType()));
-#pragma warning restore IL2026, IL3050
-                }
-                catch (Exception exception) when (exception is NotSupportedException or JsonException)
-                {
-                    // The canonical facade will report failure when no representation
-                    // can be published; one unsupported value must not discard the
-                    // other valid formats in the same transaction.
-                }
-            }
+            else if (value != null && TrySerializeCustomValue(value, out var jsonBytes))
+                AddRepresentations(representations, format, jsonBytes);
         }
 
         return representations;

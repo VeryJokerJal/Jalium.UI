@@ -1,7 +1,8 @@
 <ResourceDictionary
     xmlns:automation="clr-namespace:Jalium.UI.Automation"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="clr-namespace:Jalium.UI.Controls">
 
     <!-- ============================================== -->
     <!-- TextBox Style -->
@@ -377,16 +378,16 @@
                             Background="{TemplateBinding Background}"
                             BorderBrush="{TemplateBinding BorderBrush}"
                             BorderThickness="{TemplateBinding BorderThickness}"
+                            Padding="{TemplateBinding Padding}"
                             CornerRadius="{TemplateBinding CornerRadius}">
-                        <Grid Margin="{TemplateBinding BorderThickness}">
+                        <Grid>
                             <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
                                 <Grid Name="PART_ContentHost"
-                                      Grid.Column="0"
-                                      Margin="{TemplateBinding Padding}" />
+                                      Grid.Column="0" />
                                 <Grid Grid.Column="1"
                                         Width="24"
                                         Height="24"
@@ -506,7 +507,7 @@
         <Setter Property="Padding" Value="3" />
         <Setter Property="CornerRadius" Value="6" />
         <Setter Property="ItemsPanel"><ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate></Setter>
-        <Setter Property="ItemTemplate"><DataTemplate>
+        <Setter Property="ItemTemplate"><DataTemplate DataType="controls:EditorCompletionRow">
             <Button Command="{Binding AcceptCommand}" Focusable="False" MinHeight="0" MinWidth="0" Background="Transparent" BorderThickness="0" Padding="5,3" HorizontalContentAlignment="Stretch">
                 <Grid ColumnDefinitions="28,*,Auto" MinHeight="22">
                     <TextBlock Text="{Binding KindText}" Foreground="{ThemeResource AccentBrush}" VerticalAlignment="Center" />
@@ -546,7 +547,7 @@
                     <TextBlock Name="PART_Text" Text="{TemplateBinding Text}" Foreground="{TemplateBinding Foreground}" TextWrapping="Wrap" />
                     <ItemsControl Name="PART_Segments" ItemsSource="{TemplateBinding Segments}" Visibility="Collapsed">
                         <ItemsControl.ItemsPanel><ItemsPanelTemplate><StackPanel Orientation="Horizontal" /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
-                        <ItemsControl.ItemTemplate><DataTemplate><Border BorderBrush="{ThemeResource AccentBrush}" BorderThickness="{Binding BorderThickness}"><TextBlock Text="{Binding Text}" /></Border></DataTemplate></ItemsControl.ItemTemplate>
+                        <ItemsControl.ItemTemplate><DataTemplate DataType="controls:EditorSignatureSegment"><Border BorderBrush="{ThemeResource AccentBrush}" BorderThickness="{Binding BorderThickness}"><TextBlock Text="{Binding Text}" /></Border></DataTemplate></ItemsControl.ItemTemplate>
                     </ItemsControl>
                     <EditorSyntaxPreviewView Name="PART_Preview" Owner="{Binding RelativeSource={RelativeSource TemplatedParent}}" Visibility="Collapsed" />
                     <TextBlock Name="PART_Counter" Grid.Column="1" Text="{TemplateBinding Counter}" Margin="12,0,0,0" Foreground="{ThemeResource TextSecondary}" Visibility="Collapsed" />

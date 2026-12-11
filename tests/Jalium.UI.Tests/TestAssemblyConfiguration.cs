@@ -7,3 +7,4 @@ using Xunit;
 // failures and occasional native access violations. Keep the assembly serial so a
 // full-suite result represents the same isolation used by the focused tests.
 [assembly: CollectionBehavior(DisableTestParallelization = true)]
+[assembly: TestFramework("Jalium.UI.Tests.IsolatedTestFramework", "Jalium.UI.Tests")]

@@ -1,13 +1,42 @@
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Jalium.UI.Controls;
 using Jalium.UI.Data;
 
 namespace Jalium.UI.Tests;
 
+[Collection("Application")]
 public sealed class ItemsControlParityTests
 {
+    [Fact]
+    public void ASharedGroupingViewDoesNotKeepAnItemsControlAlive()
+    {
+        string[] source = ["sample"];
+        var view = CollectionViewSource.GetDefaultView(source);
+        var previousControl = CreateItemsControlReference(source);
+
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+
+        Assert.False(previousControl.TryGetTarget(out _));
+
+        var activeControl = new ItemsControl { ItemsSource = source };
+        Assert.False(activeControl.IsGrouping);
+        view.GroupDescriptions.Add(new PropertyGroupDescription());
+        Assert.True(activeControl.IsGrouping);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference<ItemsControl> CreateItemsControlReference(string[] source)
+    {
+        var control = new ItemsControl { ItemsSource = source };
+        control.Dispatcher.ProcessQueue();
+        return new(control);
+    }
+
     [Fact]
     public void ApiSurface_ExposesWpfContainerLifecycleAndStateProperties()
     {

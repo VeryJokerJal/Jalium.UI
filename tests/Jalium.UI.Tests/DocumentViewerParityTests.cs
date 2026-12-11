@@ -122,8 +122,10 @@ public sealed class DocumentViewerParityTests
         Assert.Equal(3, viewer.CurrentPage);
     }
 
-    [Fact]
-    public void PageViewsLayoutOffsetsAndMovement_ReflectRealPaginatorGeometry()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PageViewsLayoutOffsetsAndMovement_ReflectRealPaginatorGeometry(bool overlayScrollBars)
     {
         var viewer = new ProbeViewer
         {
@@ -137,12 +139,25 @@ public sealed class DocumentViewerParityTests
         Assert.Equal(new[] { 0, 1, 2, 3, 4 }, views.Select(static view => view.PageNumber));
         Assert.Same(views, viewer.CallGetPageViews(out changed));
         Assert.False(changed);
+        viewer.ApplyTemplate();
+        var scrollHost = viewer.ScrollHost;
+        Assert.Equal(ScrollBarVisibility.Auto, scrollHost.HorizontalScrollBarVisibility);
+        Assert.Equal(ScrollBarVisibility.Auto, scrollHost.VerticalScrollBarVisibility);
+        scrollHost.IsOverlayScrollBarEnabled = overlayScrollBars;
         viewer.Measure(new Size(300, 200));
         viewer.Arrange(new Rect(0, 0, 300, 200));
         Assert.Equal(410.0, viewer.ExtentWidth);
         Assert.Equal(920.0, viewer.ExtentHeight);
-        Assert.Equal(300.0, viewer.ViewportWidth);
-        Assert.Equal(200.0, viewer.ViewportHeight);
+        // Both axes overflow. The authored scroll host reserves a 12-pixel
+        // gutter per classic bar; overlay bars leave the whole content area.
+        var expectedViewportWidth = overlayScrollBars ? 300.0 : 288.0;
+        var expectedViewportHeight = overlayScrollBars ? 200.0 : 188.0;
+        Assert.Equal(expectedViewportWidth, viewer.ViewportWidth);
+        Assert.Equal(expectedViewportHeight, viewer.ViewportHeight);
+        Assert.Equal(expectedViewportWidth, viewer.PagePanel.ViewportWidth);
+        Assert.Equal(expectedViewportHeight, viewer.PagePanel.ViewportHeight);
+        Assert.Equal(expectedViewportWidth, scrollHost.ViewportWidth);
+        Assert.Equal(expectedViewportHeight, scrollHost.ViewportHeight);
         Assert.False(viewer.CanMoveLeft);
         Assert.True(viewer.CanMoveRight);
         Assert.False(viewer.CanMoveUp);
@@ -154,10 +169,11 @@ public sealed class DocumentViewerParityTests
         Assert.True(viewer.CanMoveLeft);
         Assert.True(viewer.CanMoveUp);
         viewer.ScrollPageDown();
-        Assert.Equal(216.0, viewer.VerticalOffset);
+        Assert.Equal(16.0 + expectedViewportHeight, viewer.VerticalOffset);
         viewer.VerticalOffset = 10_000;
         viewer.Arrange(new Rect(0, 0, 300, 200));
-        Assert.Equal(720.0, viewer.VerticalOffset);
+        Assert.Equal(920.0 - expectedViewportHeight, viewer.VerticalOffset);
+        Assert.Equal(viewer.VerticalOffset, viewer.PagePanel.VerticalOffset);
         Assert.False(viewer.CanMoveDown);
         Assert.Throws<InvalidOperationException>(() => viewer.SetValue(DocumentViewer.ExtentWidthProperty, 10.0));
         Assert.Throws<ArgumentException>(() => viewer.HorizontalOffset = -1.0);
@@ -288,6 +304,8 @@ public sealed class DocumentViewerParityTests
     private static string[] Names(string names) => names.Split((char[]? )null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
     private sealed class ProbeViewer : DocumentViewer
     {
+        public ScrollViewer ScrollHost => Assert.IsType<ScrollViewer>(GetTemplateChild("PART_ScrollHost"));
+        public DocumentPagePanel PagePanel => Assert.IsType<DocumentPagePanel>(GetTemplateChild("PART_PagePanel"));
         public ReadOnlyCollection<DocumentPageView> CallGetPageViews(out bool changed) => base.GetPageViewsCollection(out changed);
         public void CallBringIntoView(DependencyObject element, Rect rect, int pageNumber) => base.OnBringIntoView(element, rect, pageNumber);
     }

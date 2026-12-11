@@ -96,14 +96,14 @@ public sealed class ImeSurroundingTextTests
         var richTextBox = new RichTextBox(FlowDocument.FromText("A😀B"));
         richTextBox.CaretPosition = richTextBox.Document.GetPositionAtOffset(
             3, LogicalDirection.Forward);
-        string documentText = $"A😀B{Environment.NewLine}";
+        const string documentText = "A😀B\n";
 
         Assert.True(((IImeSupport)richTextBox).TryGetImeSurroundingText(out var snapshot));
         Assert.Equal((documentText, 3, 3),
             (snapshot.Text, snapshot.CursorIndex, snapshot.AnchorIndex));
 
         Assert.True(((IImeSupport)richTextBox).DeleteImeSurroundingText(1, 0));
-        Assert.Equal($"AB{Environment.NewLine}", richTextBox.Document.GetText());
+        Assert.Equal("AB\n", richTextBox.Document.GetText());
         Assert.Equal(1, richTextBox.CaretPosition?.DocumentOffset);
     }
 

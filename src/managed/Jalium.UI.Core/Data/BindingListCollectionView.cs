@@ -714,7 +714,7 @@ public sealed class BindingListCollectionView : CollectionView,
         var properties = _list is ITypedList typedList
             ? typedList.GetItemProperties(null)
             : GetItemType() is { } itemType
-                ? TypeDescriptor.GetProperties(itemType)
+                ? BindingItemMetadata.GetProperties(itemType)
                 : null;
         return properties?[propertyName ?? string.Empty]
             ?? throw new InvalidOperationException($"The item property '{propertyName}' was not found.");
@@ -795,7 +795,7 @@ public sealed class BindingListCollectionView : CollectionView,
         var descriptors = _list is ITypedList typedList
             ? typedList.GetItemProperties(null)
             : GetItemType() is { } itemType
-                ? TypeDescriptor.GetProperties(itemType)
+                ? BindingItemMetadata.GetProperties(itemType)
                 : null;
         if (descriptors == null)
         {

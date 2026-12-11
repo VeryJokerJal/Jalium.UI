@@ -157,7 +157,7 @@ public class CssFontFaceTests
             "font", new Uri("https://fonts.test/main.css"), resolver));
         Layout(root); Pump(Css.WaitForFontsAsync(root), root); Layout(root);
         Assert.Equal(2, resolver.FontRequests); Assert.Single(Css.GetFontLoadErrors(root));
-        Assert.StartsWith("JaliumCss", text.FontFamily.GetRenderingSource(text));
+        AssertPrivateRenderingFamily(text.FontFamily.GetRenderingSource(text));
         Css.GetStyleSheets(root).Clear();
     }
 
@@ -171,7 +171,7 @@ public class CssFontFaceTests
         Layout(root); Pump(Css.WaitForFontsAsync(root), root); Layout(root);
         Assert.Equal(1, resolver.FontRequests);
         Assert.Empty(Css.GetFontLoadErrors(root));
-        Assert.StartsWith("JaliumCss", text.FontFamily.GetRenderingSource(text));
+        AssertPrivateRenderingFamily(text.FontFamily.GetRenderingSource(text));
         Css.GetStyleSheets(root).Clear();
     }
 
@@ -192,7 +192,7 @@ public class CssFontFaceTests
         Assert.Equal(1, resolver.FontRequests);
         Assert.Equal("\"ACME, Inc.\", Arial", text.FontFamily.Source);
         var rendered = text.FontFamily.GetRenderingSource(text);
-        Assert.StartsWith("JaliumCss", rendered);
+        AssertPrivateRenderingFamily(rendered);
         Assert.Equal(20, TextMeasurement.GetFontUnitMetrics(rendered, 20).ZeroAdvance, 3);
         var node = CssNode.Get(text);
         Assert.NotNull(CssFontInfo.Read(node).ComputedFamily);
@@ -233,8 +233,8 @@ public class CssFontFaceTests
         resolver.Release.TrySetResult(); Pump(Css.WaitForFontsAsync(root), root); Layout(root);
         Assert.Empty(Css.GetFontLoadErrors(root));
         var renderedFamily = text.FontFamily.GetRenderingSource(text);
-        Assert.StartsWith("JaliumCss", renderedFamily);
-        using (var direct = context.CreateTextFormat(renderedFamily, 20))
+        AssertPrivateRenderingFamily(renderedFamily);
+        using (var direct = TextMeasurement.CreateTextFormatFromFamilyList(context, renderedFamily, 20, 400, 0))
             Assert.Equal(80, direct.MeasureText("XXXX", 1000, 1000).WidthIncludingTrailingWhitespace, 3);
         // TextBlock retains its native two-DIP measurement allowance.
         Assert.Equal(1, resolver.FontRequests); Assert.Equal(82, text.DesiredSize.Width, 3);
@@ -284,6 +284,18 @@ public class CssFontFaceTests
     [DllImport("gdi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool RemoveFontMemResourceEx(nint handle);
+
+    private static void AssertPrivateRenderingFamily(string source)
+    {
+        // Inspect the structured rendering identity rather than treating its
+        // optical-sizing policy as part of the native family name.
+        Assert.True(FontFeatureRenderingSource.TryUnwrap(source, out var features,
+            out var family, out var caps, out var fontContext));
+        Assert.Equal((byte)1, fontContext.OpticalSizing);
+        Assert.Equal(CssCapsVariant.Normal, caps);
+        Assert.Empty(features);
+        Assert.StartsWith("JaliumCss", family);
+    }
 
     private static void Layout(FrameworkElement root)
     {

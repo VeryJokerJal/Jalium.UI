@@ -619,6 +619,11 @@ internal sealed partial class SoftwareDrawingContext : DrawingContextAdapter,
         PushClipCore(bounds, topLeft, topRight, bottomRight, bottomLeft);
     }
 
+    internal override void PushRectangleClip(Rect bounds)
+    {
+        if (!_closed) PushClipCore(bounds, 0, 0, 0, 0);
+    }
+
     /// <summary>Pushes a uniform rounded-rect clip.</summary>
     public void PushRoundedRectClip(Rect bounds, CornerRadius cornerRadius) =>
         PushPerCornerRoundedRectClip(bounds, cornerRadius);

@@ -437,7 +437,7 @@ public class ProgressBar : Primitives.RangeBase
     protected override void OnPostRender(DrawingContext drawingContext)
     {
         base.OnPostRender(drawingContext);
-        if (_indicatorBorder == null || UsesCssBoxGeometry())
+        if (_indicatorBorder == null || (UsesCssBoxGeometry() && _trackElement is not Border))
             CssBorderAdornment.Draw(this, drawingContext, ref _cssBorderPainter);
     }
 

@@ -43,6 +43,67 @@ public sealed class AotTypeRegistryTests
     }
 
     [Fact]
+    public void RegisteredType_IsResolvedByFullName()
+    {
+        AotTypeRegistry.Register<GeneratedCatalogViewModel>();
+
+        Assert.True(
+            AotTypeRegistry.TryGetType(
+                typeof(GeneratedCatalogViewModel).Assembly,
+                typeof(GeneratedCatalogViewModel).FullName!,
+                out var type));
+        Assert.Equal(typeof(GeneratedCatalogViewModel), type);
+    }
+
+    [Fact]
+    public void GenericRegistration_ProvidesTypedArrayFactory()
+    {
+        AotTypeRegistry.Register<GeneratedCatalogViewModel>();
+
+        Assert.True(
+            AotTypeRegistry.TryCreateArray(
+                typeof(GeneratedCatalogViewModel),
+                2,
+                out var array));
+        Assert.IsType<GeneratedCatalogViewModel[]>(array);
+        Assert.Equal(2, array.Length);
+    }
+
+    [Fact]
+    public void RuntimeTypeRegistration_DoesNotPretendAnAotArrayFactoryExists()
+    {
+        var name = new AssemblyName($"Jalium.UI.Tests.RuntimeArray.{Guid.NewGuid():N}");
+        var assembly = AssemblyBuilder.DefineDynamicAssembly(name, AssemblyBuilderAccess.Run);
+        var runtimeType = assembly
+            .DefineDynamicModule(name.Name!)
+            .DefineType("RuntimeOnly", TypeAttributes.Public)
+            .CreateType()!;
+
+        AotTypeRegistry.Register(runtimeType);
+
+        Assert.False(AotTypeRegistry.TryCreateArray(runtimeType, 1, out var array));
+        Assert.Null(array);
+        // Reflection.Emit returns an AssemblyBuilder wrapper; the created
+        // type reports the declaring runtime assembly used for registration.
+        var declaringAssembly = runtimeType.Assembly;
+        Assert.False(AotTypeRegistry.TryGetCompleteTypes(declaringAssembly, out var partialCatalog));
+        Assert.Null(partialCatalog);
+        Assert.True(AotTypeRegistry.TryGetTypes(declaringAssembly, out var registeredTypes));
+        Assert.Contains(runtimeType, registeredTypes);
+        Assert.True(
+            AotTypeRegistry.TryGetType(
+                declaringAssembly,
+                runtimeType.FullName!,
+                out var resolved));
+        Assert.Equal(runtimeType, resolved);
+
+        AotTypeRegistry.RegisterAssembly(declaringAssembly);
+
+        Assert.True(AotTypeRegistry.TryGetCompleteTypes(declaringAssembly, out var completeCatalog));
+        Assert.Contains(runtimeType, completeCatalog);
+    }
+
+    [Fact]
     public void AssemblyProvider_IsMaterializedOnceOnFirstCatalogRead()
     {
         var assemblyName = new AssemblyName(

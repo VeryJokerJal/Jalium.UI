@@ -25,10 +25,10 @@ internal enum IconGroupResourceState
 /// </summary>
 internal static partial class IconHelper
 {
-    private static readonly Lazy<IconGroupResourceState> s_defaultProcessIconGroupResources =
+    private static readonly Lazy<(IconGroupResourceState State, int Id)> s_defaultProcessIconGroupResources =
         new(static () => OperatingSystem.IsWindows()
-            ? GetCurrentProcessIconGroupResourceState()
-            : IconGroupResourceState.Unknown);
+            ? GetCurrentProcessIconGroup()
+            : default);
 
     private static readonly Lazy<DefaultProcessIconHandles> s_defaultProcessIconHandles =
         new(static () => OperatingSystem.IsWindows()
@@ -61,7 +61,7 @@ internal static partial class IconHelper
             return null;
 
         var resourceState = IsCurrentProcessExecutable(exePath)
-            ? s_defaultProcessIconGroupResources.Value
+            ? s_defaultProcessIconGroupResources.Value.State
             : IconGroupResourceState.Unknown;
         return ExtractProcessIconPixelsWindows(exePath, resourceState);
     }
@@ -82,7 +82,7 @@ internal static partial class IconHelper
             return false;
 
         return TryGetUncustomizedProcessIconPixels(
-            path, s_defaultProcessIconGroupResources.Value, out pixels);
+            path, s_defaultProcessIconGroupResources.Value.State, out pixels);
     }
 
     internal static bool TryGetUncustomizedProcessIconPixels(
@@ -137,7 +137,7 @@ internal static partial class IconHelper
 
         var handles = ResolveDefaultProcessIconHandles(
             exePath,
-            s_defaultProcessIconGroupResources.Value);
+            s_defaultProcessIconGroupResources.Value.State);
         return new DefaultProcessIconHandles(handles.Large, handles.Small);
     }
 
@@ -317,61 +317,80 @@ internal static partial class IconHelper
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    private static IconGroupResourceState GetCurrentProcessIconGroupResourceState()
+    internal static int GetExecutableIconGroupId(string exePath)
+    {
+        if (IsCurrentProcessExecutable(exePath))
+            return s_defaultProcessIconGroupResources.Value.Id;
+
+        nint module = LoadLibraryExW(exePath, 0, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+        if (module == 0)
+            return 0;
+        try
+        {
+            return ProbeIconGroup(module).Id;
+        }
+        finally
+        {
+            _ = FreeLibrary(module);
+        }
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static (IconGroupResourceState State, int Id) GetCurrentProcessIconGroup()
     {
         try
         {
-            var mainModule = GetModuleHandleW(null);
-            return mainModule == 0
-                ? IconGroupResourceState.Unknown
-                : ProbeIconGroupResources(mainModule);
+            return ProbeIconGroup(GetModuleHandleW(null));
         }
         catch
         {
             // Resource inspection is only an optimization. Any loader, marshalling, or
             // validation failure must preserve the established extraction fallbacks.
-            return IconGroupResourceState.Unknown;
+            return default;
         }
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    internal static unsafe IconGroupResourceState ProbeIconGroupResources(nint module)
+    internal static IconGroupResourceState ProbeIconGroupResources(nint module) => ProbeIconGroup(module).State;
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static unsafe (IconGroupResourceState State, int Id) ProbeIconGroup(nint module)
     {
         if (module == 0)
         {
-            return IconGroupResourceState.Unknown;
+            return default;
         }
 
         try
         {
-            int found = 0;
+            int resourceId = 0;
             Marshal.SetLastPInvokeError(0);
             bool completed = EnumResourceNamesExW(
                 module,
                 RT_GROUP_ICON,
                 (nint)(delegate* unmanaged[Stdcall]<nint, nint, nint, nint, int>)&RecordIconGroupResource,
-                (nint)(&found),
+                (nint)(&resourceId),
                 // LangId 0 follows the loader's current language fallback. Searching both
                 // the language-neutral module and its associated MUI keeps a localized-only
                 // icon group from being mistaken for an iconless executable.
                 RESOURCE_ENUM_LN | RESOURCE_ENUM_MUI | RESOURCE_ENUM_VALIDATE,
                 0);
 
-            if (found != 0)
+            if (resourceId != 0)
             {
-                return IconGroupResourceState.Present;
+                return (IconGroupResourceState.Present, Math.Max(0, resourceId));
             }
 
             int error = Marshal.GetLastPInvokeError();
             // EnumResourceNamesExW also returns false for callback cancellation and malformed
             // resources. Only the documented missing-type error proves that no group exists.
             return !completed && error == ERROR_RESOURCE_TYPE_NOT_FOUND
-                ? IconGroupResourceState.Absent
-                : IconGroupResourceState.Unknown;
+                ? (IconGroupResourceState.Absent, 0)
+                : default;
         }
         catch
         {
-            return IconGroupResourceState.Unknown;
+            return default;
         }
     }
 
@@ -382,7 +401,9 @@ internal static partial class IconHelper
         nint resourceName,
         nint state)
     {
-        *(int*)state = 1;
+        // A string-named group still means the executable has an icon, but
+        // only integer resource names can be used in a taskbar icon location.
+        *(int*)state = (nuint)resourceName is > 0 and <= ushort.MaxValue ? (int)resourceName : -1;
         return 0;
     }
 
@@ -528,6 +549,8 @@ internal static partial class IconHelper
     private const nint IDI_APPLICATION = 32512;
     private const nint RT_GROUP_ICON = 14;
 
+    private const uint LOAD_LIBRARY_AS_DATAFILE = 0x00000002;
+    private const uint LOAD_LIBRARY_AS_IMAGE_RESOURCE = 0x00000020;
     private const uint RESOURCE_ENUM_LN = 0x0001;
     private const uint RESOURCE_ENUM_MUI = 0x0002;
     private const uint RESOURCE_ENUM_VALIDATE = 0x0008;
@@ -545,6 +568,13 @@ internal static partial class IconHelper
 
     [LibraryImport("kernel32.dll", EntryPoint = "GetModuleHandleW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     private static partial nint GetModuleHandleW(string? moduleName);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "LoadLibraryExW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial nint LoadLibraryExW(string path, nint file, uint flags);
+
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool FreeLibrary(nint module);
 
     [LibraryImport("kernel32.dll", EntryPoint = "EnumResourceNamesExW", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

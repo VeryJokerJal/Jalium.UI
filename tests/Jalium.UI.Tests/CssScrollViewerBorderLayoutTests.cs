@@ -5,8 +5,11 @@ using Jalium.UI.Styling;
 
 namespace Jalium.UI.Tests;
 
-public class CssScrollViewerBorderLayoutTests
+public class CssScrollViewerBorderLayoutTests : IDisposable
 {
+    public CssScrollViewerBorderLayoutTests() => ScrollBarTemplateTestHelper.Register();
+    public void Dispose() => ScrollBarTemplateTestHelper.Reset();
+
     [Fact]
     public void CssBorderAndPadding_ReduceViewportAndInsetContentAndBars()
     {
@@ -26,13 +29,13 @@ public class CssScrollViewerBorderLayoutTests
         Assert.Equal(104, viewer.ViewportHeight);
         Assert.Equal(140, viewer.ScrollableWidth);
         Assert.Equal(136, viewer.ScrollableHeight);
-        Assert.Equal(new Vector(14, 12), VisualTreeHelper.GetOffset(content));
+        Assert.Equal(new Point(14, 12), (Point)content.TransformToAncestor(viewer));
 
-        var verticalBar = Assert.IsType<ScrollBar>(viewer.GetVisualChild(1));
-        var horizontalBar = Assert.IsType<ScrollBar>(viewer.GetVisualChild(2));
-        Assert.Equal(new Vector(180, 8), VisualTreeHelper.GetOffset(verticalBar));
+        var verticalBar = Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"));
+        var horizontalBar = Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar"));
+        Assert.Equal(new Point(180, 8), (Point)verticalBar.TransformToAncestor(viewer));
         Assert.Equal(new Size(12, 112), verticalBar.RenderSize);
-        Assert.Equal(new Vector(8, 120), VisualTreeHelper.GetOffset(horizontalBar));
+        Assert.Equal(new Point(8, 120), (Point)horizontalBar.TransformToAncestor(viewer));
         Assert.Equal(new Size(172, 12), horizontalBar.RenderSize);
     }
 
@@ -71,13 +74,13 @@ public class CssScrollViewerBorderLayoutTests
         Css.SetStyle(viewer, "padding:2px");
         CssBorderRadiusTests.Layout(viewer, 200, 140);
         Assert.Equal(new Size(184, 136), new Size(viewer.ViewportWidth, viewer.ViewportHeight));
-        Assert.Equal(new Vector(2, 2), VisualTreeHelper.GetOffset(content));
+        Assert.Equal(new Point(2, 2), (Point)content.TransformToAncestor(viewer));
 
         viewer.BorderThickness = new Thickness(2, 3, 4, 5);
         Css.SetStyle(viewer, "border:8px solid red; padding:4px 6px");
         CssBorderRadiusTests.Layout(viewer, 200, 140);
         Assert.Equal(new Size(170, 124), new Size(viewer.ViewportWidth, viewer.ViewportHeight));
-        Assert.Equal(new Vector(8, 7), VisualTreeHelper.GetOffset(content));
+        Assert.Equal(new Point(8, 7), (Point)content.TransformToAncestor(viewer));
     }
 
     [Fact]
@@ -103,14 +106,14 @@ public class CssScrollViewerBorderLayoutTests
     public void ScrollInfoContent_ReceivesTheInsetViewportConstraint()
     {
         var content = new ScrollInfoProbe();
-        var viewer = new ScrollViewer { Content = content };
+        var viewer = new ScrollViewer { Content = content, CanContentScroll = true };
         Css.SetStyle(viewer, "border:8px solid red; padding:4px 6px");
 
         CssBorderRadiusTests.Layout(viewer, 200, 140);
 
         Assert.Same(viewer, content.ScrollOwner);
         Assert.Equal(new Size(160, 116), content.LastConstraint);
-        Assert.Equal(new Vector(14, 12), VisualTreeHelper.GetOffset(content));
+        Assert.Equal(new Point(14, 12), (Point)content.TransformToAncestor(viewer));
         Assert.Equal(new Size(160, 116), content.RenderSize);
         Assert.Equal(140, viewer.ScrollableWidth);
         Assert.Equal(124, viewer.ScrollableHeight);

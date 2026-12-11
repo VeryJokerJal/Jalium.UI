@@ -81,14 +81,19 @@ VideoSurface* D3D12Backend::WrapExternalVideoSurface(
         // E_INVALIDARG / E_ACCESSDENIED in that case and we fall back to the
         // BGRA staging path (stage 2 D3D12VideoSurface).
         if (descriptor->handle0 == 0 ||
-            descriptor->width == 0 || descriptor->height == 0 ||
-            !device_) {
+            descriptor->width == 0 || descriptor->height == 0) {
             return nullptr;
+        }
+        ComPtr<ID3D12Device> device;
+        {
+            std::lock_guard<std::mutex> lock(initializationMutex_);
+            if (!initialized_.load(std::memory_order_acquire)) return nullptr;
+            device = device_;
         }
         auto ntHandle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(descriptor->handle0));
 
         ComPtr<ID3D12Resource> imported;
-        HRESULT hr = device_->OpenSharedHandle(ntHandle, IID_PPV_ARGS(imported.GetAddressOf()));
+        HRESULT hr = device->OpenSharedHandle(ntHandle, IID_PPV_ARGS(imported.GetAddressOf()));
         if (FAILED(hr) || !imported) {
             return nullptr;
         }

@@ -405,7 +405,7 @@ public class UIElementAutomationPeer : AutomationPeer
 
     protected override void SetFocusCore() => Owner.Focus();
 
-    private static void CollectChildPeers(UIElement parent, List<AutomationPeer> result)
+    internal static void CollectChildPeers(UIElement parent, List<AutomationPeer> result)
     {
         for (int index = 0; index < parent.VisualChildrenCount; index++)
         {
@@ -448,20 +448,23 @@ public class FrameworkElementAutomationPeer : UIElementAutomationPeer
     }
 }
 
-/// <summary>Preserves custom macOS elements while anonymous layout stays out of the native control tree.</summary>
-internal sealed class MacOSFallbackAutomationPeer(UIElement owner) : UIElementAutomationPeer(owner)
+/// <summary>Exposes explicit accessibility semantics on an otherwise anonymous element.</summary>
+internal class SemanticAutomationPeer(UIElement owner) : UIElementAutomationPeer(owner)
 {
-    // Keep a stable raw peer even before semantics are supplied. Native child
-    // discovery can then respond to names/focusability changing after caching.
-    protected override bool IsControlElementCore() => Owner.Focusable
-        || !string.IsNullOrEmpty(AutomationProperties.GetName(Owner))
-        || !string.IsNullOrEmpty(AutomationProperties.GetAutomationId(Owner))
-        || AutomationProperties.GetLabeledBy(Owner) != null;
+    internal static bool HasSemantics(UIElement element) => element.Focusable
+        || !string.IsNullOrEmpty(AutomationProperties.GetName(element))
+        || !string.IsNullOrEmpty(AutomationProperties.GetAutomationId(element))
+        || AutomationProperties.GetLabeledBy(element) != null
+        || Styling.CssReplacedContent.IsActive(element);
 
+    protected override bool IsControlElementCore() => HasSemantics(Owner);
     protected override bool IsContentElementCore() => IsControlElementCore();
     protected override string GetNameCore() => (Owner as FrameworkElement)?.Name ?? string.Empty;
     protected override string GetAutomationIdCore() => (Owner as FrameworkElement)?.Name ?? string.Empty;
 }
+
+/// <summary>Preserves a stable raw macOS peer before semantics are supplied.</summary>
+internal sealed class MacOSFallbackAutomationPeer(UIElement owner) : SemanticAutomationPeer(owner);
 
 /// <summary>A root peer used for accessibility hit testing.</summary>
 public partial class GenericRootAutomationPeer : UIElementAutomationPeer

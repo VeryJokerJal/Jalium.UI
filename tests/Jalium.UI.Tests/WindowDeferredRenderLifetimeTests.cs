@@ -146,13 +146,13 @@ public sealed class WindowDeferredRenderLifetimeTests
         {
             window.RequestFullInvalidation();
             window.InvalidateWindow();
-            Invoke(window, "OnFrameStarting");
+            Invoke(window, "OnFrameReady");
             Assert.True(IsScheduled(window));
             window.Closing += cancel;
             window.Close();
             Assert.False(IsScheduled(window));
             Assert.True((Read<int>(window, "_renderState") & (1 << 3)) != 0);
-            Invoke(window, "OnFrameStarting");
+            Invoke(window, "OnFrameReady");
             Assert.True(IsScheduled(window));
         }
         finally

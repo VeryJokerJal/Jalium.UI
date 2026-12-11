@@ -45,6 +45,10 @@ public sealed class CssTextAutospaceTests
     [InlineData("中ᄀ", "normal", 0)]
     [InlineData("㋿A", "normal", 1)]
     [InlineData("·A", "normal", 1)]
+    [InlineData("A·", "normal", 1)]
+    [InlineData("·1", "ideograph-numeric", 1)]
+    [InlineData("·A", "ideograph-numeric", 0)]
+    [InlineData("!A", "normal", 0)]
     [InlineData("中😀A", "normal", 0)]
     [InlineData("中 A", "normal", 0)]
     public void SpacesOnlyAtSelectedDirectInterscriptBoundaries(

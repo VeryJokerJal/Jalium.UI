@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Jalium.UI.Diagnostics;
+using Jalium.UI.Media.Native;
 
 namespace Jalium.UI.Media.Imaging;
 
@@ -1331,49 +1332,9 @@ public sealed partial class BitmapImage
             ImageDiagnostics.DecodeRequested(
                 DiagnosticSourceName, request.Width, request.Height, attempt);
 
-            var decoded = ResolveDecoder().Decode(encoded);
-
-            // The author's crop / rotation / decode size, applied to the NATURAL image and BEFORE
-            // the display-bucket resample. Both halves of that sentence are the fix: applying them
-            // afterwards resolved SourceRect against a bucket whose edge is a function of the DPI
-            // and the layout slot, so identical markup cropped a different region on a 150% display
-            // than on a 100% one and threw for a legal rect whenever the bucket came out smaller
-            // than the crop.
-            //
-            // The transformed image then becomes this source's CANONICAL size, so the bucket ladder
-            // is capped by what the author asked for rather than by the encoded resolution. That is
-            // safe for termination because ApplyDecodeOptions is pure: every later decode of the
-            // same source resolves the same canonical numbers, so the upgrade predicate — which
-            // compares against exactly those numbers — cannot ask for a bucket this method will
-            // never produce.
-            if (!options.IsIdentity)
-            {
-                try
-                {
-                    decoded = ApplyDecodeOptions(decoded, options);
-                }
-                catch (Exception ex)
-                {
-                    // An author error (a SourceRect outside the image, an overflowing decode size)
-                    // is deterministic, so failing the decode would spend the whole failure budget
-                    // and leave the element permanently blank over one bad rect. Report it and
-                    // publish the untransformed raster instead: an uncropped picture is
-                    // diagnosable, a blank one is not. The canonical size then describes the
-                    // untransformed image, which is equally deterministic, so the chain still
-                    // terminates.
-                    ImageDiagnostics.DecodeFailed(DiagnosticSourceName, "decode options", ex);
-                }
-            }
-
-            // The canonical size is only known now, so this is the first moment the latched request
-            // can be turned into a pixel count. The predicate resolves the same way from the same
-            // canonical numbers, which is the whole reason the chain terminates. An explicit
-            // decode size short-circuits the ladder inside this call and publishes the transformed
-            // canonical raster verbatim, which ResampleTo below turns into a no-op.
-            var (targetWidth, targetHeight) =
-                ResolveBucketForRequest(decoded.Width, decoded.Height, request);
-            var displayDecode = BitmapPixelResampler.ResampleTo(decoded, targetWidth, targetHeight);
-            var pixels = displayDecode.Pixels.ToArray();
+            var displayDecode = DecodeDisplayPixels(encoded, request, options,
+                out int canonicalWidth, out int canonicalHeight);
+            var pixels = TakeOrCopyPixelBuffer(displayDecode);
 
             TaskCompletionSource? completed;
             lock (_deferredDecodeLock)
@@ -1383,7 +1344,7 @@ public sealed partial class BitmapImage
 
                 var previousArea = (long)_publishedBucketWidth * _publishedBucketHeight;
 
-                PublishDecodedPixelsLocked(decoded, displayDecode, pixels);
+                PublishDecodedPixelsLocked(canonicalWidth, canonicalHeight, displayDecode, pixels);
                 _decodeQueuedOrRunning = false;
 
                 // A publish ends any failure streak: whatever was wrong with the source (a locked
@@ -1909,12 +1870,48 @@ public sealed partial class BitmapImage
         return true;
     }
 
+    private DecodedImage DecodeDisplayPixels(
+        byte[] encoded, DecodeRequest request, BitmapDecodeOptions options,
+        out int canonicalWidth, out int canonicalHeight)
+    {
+        var decoder = ResolveDecoder();
+        if (options.IsIdentity && decoder is NativeImageDecoder nativeDecoder)
+        {
+            return nativeDecoder.DecodeForDisplay(encoded,
+                (width, height) => ResolveBucketForRequest(width, height, request),
+                out canonicalWidth, out canonicalHeight);
+        }
+
+        var decoded = decoder.Decode(encoded);
+        // Crop and rotation work in the natural image's coordinates. The transformed size is
+        // then canonical, so the upgrade predicate resolves against the same dimensions.
+        if (!options.IsIdentity)
+        {
+            try
+            {
+                decoded = ApplyDecodeOptions(decoded, options);
+            }
+            catch (Exception ex)
+            {
+                // Publish the original pixels after an invalid author option. Reporting the decode
+                // as failed would retry the same deterministic error and leave the image empty.
+                ImageDiagnostics.DecodeFailed(DiagnosticSourceName, "decode options", ex);
+            }
+        }
+
+        canonicalWidth = decoded.Width;
+        canonicalHeight = decoded.Height;
+        var (targetWidth, targetHeight) = ResolveBucketForRequest(canonicalWidth, canonicalHeight, request);
+        return BitmapPixelResampler.ResampleTo(decoded, targetWidth, targetHeight);
+    }
+
     /// <summary>
     /// The one publication point. Everything a consumer or the upgrade predicate can read about
     /// the current raster is written here, under <c>_deferredDecodeLock</c>, in one place.
     /// </summary>
     private void PublishDecodedPixelsLocked(
-        DecodedImage decoded,
+        int canonicalWidth,
+        int canonicalHeight,
         DecodedImage displayDecode,
         byte[] pixels)
     {
@@ -1930,8 +1927,8 @@ public sealed partial class BitmapImage
             displayDecode.Height,
             displayDecode.Stride,
             displayDecode.Format,
-            decoded.Width,
-            decoded.Height);
+            canonicalWidth,
+            canonicalHeight);
 
         _canonicalPixelWidth = snapshot.CanonicalWidth;
         _canonicalPixelHeight = snapshot.CanonicalHeight;

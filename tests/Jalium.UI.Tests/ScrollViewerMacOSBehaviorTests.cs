@@ -61,7 +61,8 @@ public class ScrollViewerMacOSBehaviorTests : IDisposable
 
         Assert.True(wheel.Handled);
         Assert.True(IsSmoothScrolling(viewer));
-        Assert.Equal(48, GetField<double>(viewer, "_smoothTargetX"), precision: 3);
+        Assert.Equal(Math.Min(NonPreciseWheelDistance(viewer), viewer.ScrollableWidth),
+            GetField<double>(viewer, "_smoothTargetX"), precision: 3);
         Assert.Equal(100, GetField<double>(viewer, "_smoothTargetY"), precision: 3);
         viewer.IsScrollInertiaEnabled = false;
     }
@@ -91,12 +92,13 @@ public class ScrollViewerMacOSBehaviorTests : IDisposable
     {
         var viewer = CreateViewer();
         viewer.IsScrollInertiaEnabled = false;
+        var wheelDistance = NonPreciseWheelDistance(viewer);
         viewer.RaiseEvent(Wheel(0, -120, precise: false, ModifierKeys.Shift));
-        Assert.Equal(48, viewer.HorizontalOffset, precision: 3);
+        Assert.Equal(Math.Min(wheelDistance, viewer.ScrollableWidth), viewer.HorizontalOffset, precision: 3);
         Assert.Equal(0, viewer.VerticalOffset);
 
         viewer.RaiseEvent(Wheel(120, 0, precise: false, ModifierKeys.Shift));
-        Assert.Equal(96, viewer.HorizontalOffset, precision: 3);
+        Assert.Equal(Math.Min(2 * wheelDistance, viewer.ScrollableWidth), viewer.HorizontalOffset, precision: 3);
         Assert.Equal(0, viewer.VerticalOffset);
     }
 
@@ -372,6 +374,14 @@ public class ScrollViewerMacOSBehaviorTests : IDisposable
         MouseButtonState.Released, MouseButtonState.Released, modifiers, 1);
 
     private static bool IsSmoothScrolling(ScrollViewer viewer) => GetField<bool>(viewer, "_isSmoothScrolling");
+    private static double NonPreciseWheelDistance(ScrollViewer viewer)
+    {
+        var lines = global::Jalium.UI.SystemParameters.WheelScrollLinesForInput;
+        return lines == uint.MaxValue
+            ? Math.Max(ScrollViewer.LineScrollAmount, viewer.ViewportWidth)
+            : lines * ScrollViewer.LineScrollAmount;
+    }
+
     private static T GetField<T>(ScrollViewer viewer, string name) =>
         (T)typeof(ScrollViewer).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(viewer)!;
 

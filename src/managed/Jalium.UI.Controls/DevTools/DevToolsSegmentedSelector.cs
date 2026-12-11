@@ -53,8 +53,13 @@ public class DevToolsSegmentedSelector : ListBox
 
     private void OnSegmentSelectionChanged(object? sender, RoutedEventArgs e)
     {
+        // ListBox exposes a plain item's Content as SelectedItem for pointer and
+        // automation selection. The occurrence index identifies our actual
+        // segment even when several options display the same glyph.
+        int index = SelectedIndex;
         if (!_suppressCallback && ReferenceEquals(e.OriginalSource, this) &&
-            SelectedItem is DevToolsSegmentItem item && _callbacks.TryGetValue(item, out var callback))
+            (uint)index < (uint)Items.Count && Items[index] is DevToolsSegmentItem item &&
+            _callbacks.TryGetValue(item, out var callback))
             callback();
     }
 

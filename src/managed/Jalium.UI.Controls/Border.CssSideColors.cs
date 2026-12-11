@@ -5,8 +5,7 @@ namespace Jalium.UI.Controls;
 
 public partial class Border
 {
-    private SolidSideImageKey? _solidSideImageKey;
-    private ImageBrush? _solidSideImageBrush;
+    private RenderCache<SolidSideImageKey, ImageBrush>? _solidSideImageCache;
 
     private readonly record struct SolidSideImageKey(
         Rect Bounds, Rect Inner, Color Left, Color Top, Color Right, Color Bottom, double Alpha);
@@ -149,7 +148,8 @@ public partial class Border
             Color.FromRgb(top.Color.R, top.Color.G, top.Color.B),
             Color.FromRgb(right.Color.R, right.Color.G, right.Color.B),
             Color.FromRgb(bottom.Color.R, bottom.Color.G, bottom.Color.B), alpha);
-        if (_solidSideImageBrush is null || _solidSideImageKey != key)
+        brush = RenderCache<SolidSideImageKey, ImageBrush>.Find(_solidSideImageCache, key);
+        if (brush is null)
         {
             var drawing = new DrawingGroup();
             drawing.Children.Add(new GeometryDrawing(new SolidColorBrush(key.Top), null,
@@ -161,17 +161,16 @@ public partial class Border
             AddSide(key.Right, new(bounds.TopRight, bounds.BottomRight, inner.BottomRight, inner.TopRight));
             AddSide(key.Bottom, new(bounds.BottomRight, bounds.BottomLeft, inner.BottomLeft, inner.BottomRight));
             AddSide(key.Left, new(bounds.BottomLeft, bounds.TopLeft, inner.TopLeft, inner.BottomLeft));
-            _solidSideImageBrush = new ImageBrush(new DrawingImage(drawing))
+            brush = new ImageBrush(new DrawingImage(drawing))
             {
                 Stretch = Stretch.Fill,
                 ViewportUnits = BrushMappingMode.Absolute,
                 Viewport = bounds,
                 Opacity = alpha,
             };
-            _solidSideImageKey = key;
+            RenderCache<SolidSideImageKey, ImageBrush>.Store(ref _solidSideImageCache, key, brush);
         }
 
-        brush = _solidSideImageBrush;
         return true;
     }
 

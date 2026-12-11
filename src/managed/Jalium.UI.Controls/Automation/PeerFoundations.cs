@@ -198,6 +198,9 @@ public class ItemAutomationPeer : AutomationPeer
     protected override DependencyObject? GetAutomationOwnerCore() => ItemContainer;
     protected override AutomationControlType GetAutomationControlTypeCore() => AutomationControlType.DataItem;
     protected override string GetClassNameCore() => ItemContainer?.GetType().Name ?? Item.GetType().Name;
+
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026:RequiresUnreferencedCode",
+        Justification = "DisplayMemberPath uses PropertyAccessorRegistry so registered accessors remain reflection-free while unregistered runtime item types retain the binding reflection fallback.")]
     internal static string GetAccessibleItemText(ItemsControl? owner, object? item, DependencyObject? container)
     {
         if (container is not null)
@@ -222,15 +225,11 @@ public class ItemAutomationPeer : AutomationPeer
                 return text;
         }
 
-        if (item is not null && owner is not null && !string.IsNullOrWhiteSpace(owner.DisplayMemberPath))
+        if (item is not null && owner is not null && !string.IsNullOrWhiteSpace(owner.DisplayMemberPath) &&
+            PropertyAccessorRegistry.TryReadProperty(item, owner.DisplayMemberPath, out var value) &&
+            value is not null)
         {
-            var prop = item.GetType().GetProperty(owner.DisplayMemberPath);
-            if (prop != null)
-            {
-                var val = prop.GetValue(item);
-                if (val != null)
-                    return val.ToString() ?? string.Empty;
-            }
+            return value.ToString() ?? string.Empty;
         }
 
         if (container is ContentControl cc && cc.Content is not null)

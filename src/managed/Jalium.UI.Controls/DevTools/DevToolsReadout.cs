@@ -69,7 +69,7 @@ public class DevToolsTag : Control
 
     // Rows often contain tags that start collapsed. Only the theme template can wait
     // for the first measure, since a supplied template may expect eager application.
-    internal override bool ShouldDeferTemplateApplication()
+    protected override bool ShouldDeferTemplateApplication()
     {
         if (GetType() != typeof(DevToolsTag) ||
             GetValueSourceInternal(TemplateProperty).BaseValueSource is not (BaseValueSource.Style or BaseValueSource.DefaultStyle) ||

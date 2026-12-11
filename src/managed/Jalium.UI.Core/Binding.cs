@@ -192,7 +192,6 @@ public abstract class BindingBase : MarkupExtension
     /// binding declaration when the XAML writer has not reached a bindable target yet.
     /// </summary>
     [RequiresUnreferencedCode("Override of a base member that is annotated with RequiresUnreferencedCode.")]
-    [RequiresDynamicCode("Override of a base member that is annotated with RequiresDynamicCode.")]
     public sealed override object ProvideValue(IServiceProvider serviceProvider)
     {
         var target = serviceProvider?.GetService(typeof(IProvideValueTarget)) as IProvideValueTarget;
@@ -603,7 +602,6 @@ public class RelativeSource : MarkupExtension, ISupportInitialize
 
     /// <inheritdoc />
     [RequiresUnreferencedCode("Override of a base member that is annotated with RequiresUnreferencedCode.")]
-    [RequiresDynamicCode("Override of a base member that is annotated with RequiresDynamicCode.")]
     public override object ProvideValue(IServiceProvider serviceProvider) => Mode switch
     {
         RelativeSourceMode.Self => Self,
@@ -943,6 +941,9 @@ public sealed class BindingExpression : BindingExpressionBase
     private WeakDependencySourceSubscription? _dependencySourceSubscription;
     private PropertyInfo? _sourceProperty;
     private DependencyProperty? _sourceDependencyProperty;
+    private Action<object, object?>? _sourceSetter;
+    private Type? _sourceSetterType;
+    private string? _sourceAccessorName;
     private object? _effectiveSource;
     private WeakReference<FrameworkElement>? _dataContextElement;
     private bool _isUpdating;
@@ -1000,7 +1001,7 @@ public sealed class BindingExpression : BindingExpressionBase
     /// <summary>
     /// Gets the name of the source property that is updated by this binding.
     /// </summary>
-    public string? ResolvedSourcePropertyName => _sourceDependencyProperty?.Name ?? _sourceProperty?.Name;
+    public string? ResolvedSourcePropertyName => _sourceDependencyProperty?.Name ?? _sourceProperty?.Name ?? _sourceAccessorName;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="BindingExpression"/> class.
@@ -1009,6 +1010,8 @@ public sealed class BindingExpression : BindingExpressionBase
         : base(binding, target, targetProperty)
     {
         _binding = binding;
+        if (binding.TemplateSourceProperty is not null)
+            TargetValueLayer = DependencyObject.LayerValueSource.ParentTemplate;
         // 方法组转换为 EventHandler<PropertyChangedEventArgs> —— 缓存稳定 delegate 实例
         // 给 WeakEventManager 用，否则每次 += 创建新 delegate，-= 无法精准移除。
         _sourcePcHandler = OnSourcePropertyChanged;
@@ -1212,7 +1215,7 @@ public sealed class BindingExpression : BindingExpressionBase
         if (mode != BindingMode.TwoWay && mode != BindingMode.OneWayToSource)
             return;
 
-        if (ResolvedSource == null || (_sourceProperty == null && _sourceDependencyProperty == null))
+        if (ResolvedSource == null || (_sourceProperty == null && _sourceDependencyProperty == null && _sourceSetter == null))
             return;
 
         BindingDiagnostics.NotifyUpdateSource(this);
@@ -1235,7 +1238,7 @@ public sealed class BindingExpression : BindingExpressionBase
                 sourceValue = ConvertBack(targetValue);
                 sourceValue = BindingValueCoercion.Coerce(
                     sourceValue,
-                    _sourceDependencyProperty?.PropertyType ?? _sourceProperty!.PropertyType,
+                    _sourceSetterType ?? _sourceDependencyProperty?.PropertyType ?? _sourceProperty?.PropertyType ?? typeof(object),
                     _binding.ConverterCulture ?? CultureInfo.CurrentCulture);
             }
             catch (Exception ex)
@@ -1251,7 +1254,9 @@ public sealed class BindingExpression : BindingExpressionBase
             // Step 4: Update source
             try
             {
-                if (_sourceDependencyProperty is { } property && _effectiveSource is DependencyObject source)
+                if (_sourceSetter is { } setter)
+                    setter(_effectiveSource ?? ResolvedSource, sourceValue);
+                else if (_sourceDependencyProperty is { } property && _effectiveSource is DependencyObject source)
                     source.SetValue(property, sourceValue);
                 else
                     _sourceProperty!.SetValue(_effectiveSource ?? ResolvedSource, sourceValue);
@@ -1558,6 +1563,9 @@ public sealed class BindingExpression : BindingExpressionBase
         _effectiveSource = null;
         _sourceProperty = null;
         _sourceDependencyProperty = null;
+        _sourceSetter = null;
+        _sourceSetterType = null;
+        _sourceAccessorName = null;
 
         // Priority: explicit Source > ElementName > RelativeSource > DataContext
         if (_binding.Source != null)
@@ -1723,6 +1731,9 @@ public sealed class BindingExpression : BindingExpressionBase
         _effectiveSource = null;
         _sourceProperty = null;
         _sourceDependencyProperty = null;
+        _sourceSetter = null;
+        _sourceSetterType = null;
+        _sourceAccessorName = null;
 
         if (ResolvedSource == null || _binding.Path == null)
             return;
@@ -1750,6 +1761,13 @@ public sealed class BindingExpression : BindingExpressionBase
         if (dependencySource != null)
             _sourceDependencyProperty = _binding.Path.TryGetAttachedDependencyProperty(lastSegment);
         if (_sourceDependencyProperty != null)
+            return;
+
+        var sourceType = current.GetType();
+        if (PropertyAccessorRegistry.TryGetSetter(sourceType, lastSegment, out _sourceSetter, out _sourceSetterType)
+            || PropertyAccessorRegistry.TryGet(sourceType, lastSegment, out _))
+            _sourceAccessorName = lastSegment;
+        if (_sourceSetterType is not null)
             return;
 
         // Recycled rows often replace the item while keeping the same CLR
@@ -1866,7 +1884,7 @@ public sealed class BindingExpression : BindingExpressionBase
         {
             value = _binding.Converter.ConvertBack(
                 value,
-                _sourceDependencyProperty?.PropertyType ?? _sourceProperty?.PropertyType ?? typeof(object),
+                _sourceSetterType ?? _sourceDependencyProperty?.PropertyType ?? _sourceProperty?.PropertyType ?? typeof(object),
                 _binding.ConverterParameter,
                 _binding.ConverterCulture ?? System.Globalization.CultureInfo.CurrentCulture);
         }

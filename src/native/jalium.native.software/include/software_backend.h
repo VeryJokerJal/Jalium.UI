@@ -130,7 +130,7 @@ private:
     mutable size_t rasterCacheBytes_ = 0;
 };
 
-class SoftwareTextFormat : public TextFormat, public FontUnitMetricsProvider, public FontMathConstantsProvider {
+class SoftwareTextFormat : public TextFormat, public FontUnitMetricsProvider, public FontMathConstantsProvider, public TextFontInkBoundsProvider {
 public:
     FontResourceReference registeredFont;
     std::wstring fontFamily;
@@ -160,6 +160,7 @@ public:
     JaliumResult GetFontMetrics(JaliumTextMetrics* metrics) override;
     JaliumResult GetFontUnitMetrics(JaliumFontUnitMetrics* metrics) override;
     JaliumResult GetFontMathConstants(JaliumFontMathConstants* constants) override;
+    JaliumResult GetFontInkBounds(const wchar_t* text, uint32_t length, JaliumTextRangeMetrics* bounds) override;
 
     JaliumResult HitTestPoint(
         const wchar_t*, uint32_t, float, float, float, float,
@@ -453,6 +454,7 @@ public:
     // Legacy binary-coverage scanline fill kept for EdgeMode.Aliased.
     void FillPathAliased(float startX, float startY, const float* commands, uint32_t commandLength, Brush* brush, int32_t fillRule);
     // Legacy outline-polygon stroke kept for EdgeMode.Aliased.
+    void DrawPolygonAliased(const float* points, uint32_t pointCount, Brush* brush, float strokeWidth, bool closed);
     void StrokePathAliased(float startX, float startY, const float* commands, uint32_t commandLength, Brush* brush, float strokeWidth, bool closed, int32_t lineJoin, float miterLimit, int32_t lineCap, const float* dashPattern, uint32_t dashCount, float dashOffset);
     void DrawContentBorder(float x, float y, float w, float h,
         float blRadius, float brRadius,

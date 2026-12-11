@@ -214,17 +214,28 @@ public sealed class CssPseudoClassTests
     [Fact]
     public void StateSubscription_IsRemovedWhenRulesLeaveScope()
     {
-        var border = new Border();
-        var panel = PanelWith(border);
-        var sheets = Css.GetStyleSheets(panel);
-        var sheet = CssStyleSheet.Parse("Border:hover { opacity: 0.5 }");
-        sheets.Add(sheet);
-        Flush(panel);
-        Assert.NotNull(border.CssRuntimeState!.Handler);
+        var applicationSheets = CssEngine.ApplicationStyleSheetsProvider;
+        try
+        {
+            // This fixture owns only the scoped stylesheet. A live application
+            // can legitimately keep a subscription alive for its global rules.
+            CssEngine.ApplicationStyleSheetsProvider = null;
+            var border = new Border();
+            var panel = PanelWith(border);
+            var sheets = Css.GetStyleSheets(panel);
+            var sheet = CssStyleSheet.Parse("Border:hover { opacity: 0.5 }");
+            sheets.Add(sheet);
+            Flush(panel);
+            Assert.NotNull(border.CssRuntimeState!.Handler);
 
-        sheets.Remove(sheet);
-        Flush(panel);
-        Assert.Null(border.CssRuntimeState!.Handler);
+            sheets.Remove(sheet);
+            Flush(panel);
+            Assert.Null(border.CssRuntimeState!.Handler);
+        }
+        finally
+        {
+            CssEngine.ApplicationStyleSheetsProvider = applicationSheets;
+        }
     }
 
     [Fact]

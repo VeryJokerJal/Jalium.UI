@@ -9,14 +9,16 @@ namespace Jalium.UI.Tests;
 [Collection("Application")]
 public sealed class CssScrollbarWidthTests
 {
+    public CssScrollbarWidthTests() => ScrollBarTemplateTestHelper.Register();
+
     [Fact]
     public void Thin_ReducesBothClassicBarStripsAndExpandsTheViewport()
     {
         var viewer = CreateViewer();
         CssBorderRadiusTests.Layout(viewer, 200, 140);
         var originalViewport = new Size(viewer.ViewportWidth, viewer.ViewportHeight);
-        var vertical = Assert.IsType<ScrollBar>(viewer.GetVisualChild(1));
-        var horizontal = Assert.IsType<ScrollBar>(viewer.GetVisualChild(2));
+        var vertical = Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"));
+        var horizontal = Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar"));
         Assert.Equal(new Size(12, 128), vertical.RenderSize);
         Assert.Equal(new Size(188, 12), horizontal.RenderSize);
 
@@ -47,21 +49,21 @@ public sealed class CssScrollbarWidthTests
         Assert.True(viewer.CanScrollHorizontally);
         Assert.Equal(Visibility.Collapsed, viewer.ComputedVerticalScrollBarVisibility);
         Assert.Equal(Visibility.Collapsed, viewer.ComputedHorizontalScrollBarVisibility);
-        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).Visibility);
-        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.GetVisualChild(2)).Visibility);
+        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).Visibility);
+        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar")).Visibility);
         viewer.ScrollToVerticalOffset(30);
         viewer.ScrollToHorizontalOffset(20);
         Assert.Equal(30, viewer.VerticalOffset);
         Assert.Equal(20, viewer.HorizontalOffset);
-        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).Visibility);
-        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.GetVisualChild(2)).Visibility);
+        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).Visibility);
+        Assert.Equal(Visibility.Collapsed, Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar")).Visibility);
 
         Css.SetStyle(viewer, string.Empty);
         CssBorderRadiusTests.Layout(viewer, 200, 140);
         Assert.Equal(Visibility.Visible, viewer.ComputedVerticalScrollBarVisibility);
         Assert.Equal(Visibility.Visible, viewer.ComputedHorizontalScrollBarVisibility);
-        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).Visibility);
-        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.GetVisualChild(2)).Visibility);
+        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).Visibility);
+        Assert.Equal(Visibility.Visible, Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar")).Visibility);
         Assert.Equal(30, viewer.VerticalOffset);
         Assert.Equal(20, viewer.HorizontalOffset);
     }
@@ -74,7 +76,7 @@ public sealed class CssScrollbarWidthTests
             "scrollbar-width: thin; scrollbar-width: 4px; scrollbar-width: none thin");
         CssBorderRadiusTests.Layout(viewer, 200, 140);
 
-        Assert.Equal(10, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).RenderSize.Width);
+        Assert.Equal(10, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).RenderSize.Width);
         Assert.Equal(Visibility.Visible, viewer.ComputedVerticalScrollBarVisibility);
     }
 
@@ -85,8 +87,8 @@ public sealed class CssScrollbarWidthTests
         viewer.IsOverlayScrollBarEnabled = true;
         Css.SetStyle(viewer, "scrollbar-width: thin");
         CssBorderRadiusTests.Layout(viewer, 200, 140);
-        Assert.Equal(40, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).RenderSize.Width);
-        Assert.Equal(40, Assert.IsType<ScrollBar>(viewer.GetVisualChild(2)).RenderSize.Height);
+        Assert.Equal(40, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).RenderSize.Width);
+        Assert.Equal(40, Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar")).RenderSize.Height);
 
         Css.SetStyle(viewer, "scrollbar-width: none");
         CssBorderRadiusTests.Layout(viewer, 200, 140);
@@ -107,13 +109,13 @@ public sealed class CssScrollbarWidthTests
             Css.SetStyle(viewer, "scrollbar-width: thin");
             CssBorderRadiusTests.Layout(viewer, 200, 140);
 
-            Assert.Equal(10, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).RenderSize.Width);
-            Assert.Equal(10, Assert.IsType<ScrollBar>(viewer.GetVisualChild(2)).RenderSize.Height);
+            Assert.Equal(10, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).RenderSize.Width);
+            Assert.Equal(10, Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar")).RenderSize.Height);
 
             Css.SetStyle(viewer, string.Empty);
             CssBorderRadiusTests.Layout(viewer, 200, 140);
-            Assert.Equal(12, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).RenderSize.Width);
-            Assert.Equal(12, Assert.IsType<ScrollBar>(viewer.GetVisualChild(2)).RenderSize.Height);
+            Assert.Equal(12, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).RenderSize.Width);
+            Assert.Equal(12, Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar")).RenderSize.Height);
         }
         finally
         {
@@ -132,19 +134,19 @@ public sealed class CssScrollbarWidthTests
         CssBorderRadiusTests.Layout(owner, 200, 140);
         var viewer = Assert.IsType<ScrollViewer>(owner.GetVisualChild(0));
         Assert.Same(owner, viewer.TemplatedParent);
-        Assert.Equal(10, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).RenderSize.Width);
+        Assert.Equal(10, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).RenderSize.Width);
 
         Css.SetStyle(viewer, "scrollbar-width: auto");
         CssBorderRadiusTests.Layout(owner, 200, 140);
-        Assert.Equal(12, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).RenderSize.Width);
+        Assert.Equal(12, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).RenderSize.Width);
 
         Css.SetStyle(viewer, "scrollbar-width: unset");
         CssBorderRadiusTests.Layout(owner, 200, 140);
-        Assert.Equal(12, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).RenderSize.Width);
+        Assert.Equal(12, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).RenderSize.Width);
 
         Css.SetStyle(viewer, "scrollbar-width: inherit");
         CssBorderRadiusTests.Layout(owner, 200, 140);
-        Assert.Equal(10, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).RenderSize.Width);
+        Assert.Equal(10, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).RenderSize.Width);
 
         Css.SetStyle(viewer, string.Empty);
         Css.SetStyle(owner, "scrollbar-width: none");
@@ -155,7 +157,7 @@ public sealed class CssScrollbarWidthTests
         Css.SetStyle(owner, string.Empty);
         CssBorderRadiusTests.Layout(owner, 200, 140);
         Assert.Equal(Visibility.Visible, viewer.ComputedVerticalScrollBarVisibility);
-        Assert.Equal(12, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).RenderSize.Width);
+        Assert.Equal(12, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).RenderSize.Width);
     }
 
     [Fact]
@@ -167,8 +169,8 @@ public sealed class CssScrollbarWidthTests
         Css.SetStyle(parent, "scrollbar-width: thin");
         CssBorderRadiusTests.Layout(parent, 200, 140);
 
-        Assert.Equal(12, Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)).RenderSize.Width);
-        Assert.Equal(12, Assert.IsType<ScrollBar>(viewer.GetVisualChild(2)).RenderSize.Height);
+        Assert.Equal(12, Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")).RenderSize.Width);
+        Assert.Equal(12, Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar")).RenderSize.Height);
     }
 
     [Fact]
@@ -189,7 +191,7 @@ public sealed class CssScrollbarWidthTests
             var viewer = Assert.IsType<ScrollViewer>(FindDescendant<ScrollViewer>(owner));
             Assert.Same(owner, viewer.TemplatedParent);
             Assert.True(viewer.CanScrollVertically);
-            var bar = Assert.IsType<ScrollBar>(viewer.GetVisualChild(1));
+            var bar = Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"));
             Assert.Equal(10, bar.MinWidth);
             Assert.Equal(10, bar.RenderSize.Width);
 

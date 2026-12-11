@@ -168,6 +168,7 @@ public class TrackTests
     [Fact]
     public void ScrollBar_ThumbLength_ShouldFollowTrack_WhenThumbStyleSetsFixedHeight()
     {
+        ScrollBarTemplateTestHelper.Register();
         var scrollBar = new ScrollBar
         {
             Orientation = Orientation.Vertical,
@@ -177,7 +178,8 @@ public class TrackTests
             Value = 0
         };
 
-        var track = Assert.IsType<Track>(scrollBar.GetVisualChild(1));
+        scrollBar.Measure(new Size(12, 220));
+        var track = Assert.IsType<Track>(scrollBar.Track);
         var thumb = track.Thumb;
         Assert.NotNull(thumb);
 
@@ -195,6 +197,7 @@ public class TrackTests
     [Fact]
     public void ScrollBar_CornerRadiusStyleSetter_ShouldApply()
     {
+        ScrollBarTemplateTestHelper.Register();
         var scrollBar = new ScrollBar();
         var style = new Style(typeof(ScrollBar));
         style.Setters.Add(new Setter(Control.CornerRadiusProperty, new CornerRadius(8)));
@@ -209,6 +212,7 @@ public class TrackTests
     [Fact]
     public void ScrollBar_ThumbCornerRadiusStyleSetter_ShouldApply()
     {
+        ScrollBarTemplateTestHelper.Register();
         var scrollBar = new ScrollBar();
         var thumbStyle = new Style(typeof(Thumb));
         thumbStyle.Setters.Add(new Setter(Control.CornerRadiusProperty, new CornerRadius(8)));
@@ -217,7 +221,7 @@ public class TrackTests
         scrollBar.Measure(new Size(12, 120));
         scrollBar.Arrange(new Rect(0, 0, 12, 120));
 
-        var track = Assert.IsType<Track>(scrollBar.GetVisualChild(1));
+        var track = Assert.IsType<Track>(scrollBar.Track);
         var thumb = track.Thumb;
         Assert.NotNull(thumb);
         Assert.Equal(8, thumb!.CornerRadius.TopLeft);
@@ -226,6 +230,7 @@ public class TrackTests
     [Fact]
     public void ScrollBar_ExtremeContentRatio_ThumbCollapsesToRoundDot()
     {
+        ScrollBarTemplateTestHelper.Register();
         // ~ one million 42px rows in a 760px viewport: the proportional thumb would be
         // sub-pixel, so it must bottom out as a round dot — length (height) approximately
         // equal to its cross-axis thickness (width) — rather than a long thin sliver.
@@ -243,7 +248,7 @@ public class TrackTests
         scrollBar.Measure(new Size(16, 760));
         scrollBar.Arrange(new Rect(0, 0, 16, 760));
 
-        var track = Assert.IsType<Track>(scrollBar.GetVisualChild(1));
+        var track = Assert.IsType<Track>(scrollBar.Track);
         var thumb = Assert.IsType<Thumb>(track.Thumb);
 
         Assert.True(thumb.RenderSize.Width > 0 && thumb.RenderSize.Height > 0,
@@ -256,6 +261,7 @@ public class TrackTests
     [Fact]
     public void ScrollBar_IsThumbSlim_ShouldReduceThumbCrossAxisWidth()
     {
+        ScrollBarTemplateTestHelper.Register();
         // Exercise the classic auto-hide geometry independently of system preferences.
         var scrollBar = new ScrollBar
         {
@@ -271,7 +277,7 @@ public class TrackTests
         scrollBar.Measure(new Size(12, 220));
         scrollBar.Arrange(new Rect(0, 0, 12, 220));
 
-        var track = Assert.IsType<Track>(scrollBar.GetVisualChild(1));
+        var track = Assert.IsType<Track>(scrollBar.Track);
         var thumb = Assert.IsType<Thumb>(track.Thumb);
         var expandedWidth = thumb.RenderSize.Width;
 
@@ -298,6 +304,7 @@ public class TrackTests
     [Fact]
     public void ScrollBar_ThumbOvershootAtMaximum_ShouldNotReverseUntilPointerReentersRange()
     {
+        ScrollBarTemplateTestHelper.Register();
         var scrollBar = new ScrollBar
         {
             Orientation = Orientation.Vertical,
@@ -310,7 +317,7 @@ public class TrackTests
         scrollBar.Measure(new Size(16, 200));
         scrollBar.Arrange(new Rect(0, 0, 16, 200));
 
-        var track = Assert.IsType<Track>(scrollBar.GetVisualChild(1));
+        var track = Assert.IsType<Track>(scrollBar.Track);
         var thumb = Assert.IsType<Thumb>(track.Thumb);
         var start = GetAbsoluteCenter(thumb);
 

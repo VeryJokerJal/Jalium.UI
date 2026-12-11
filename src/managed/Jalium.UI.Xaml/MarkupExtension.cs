@@ -176,7 +176,6 @@ public sealed class BindingExtension : MarkupExtension
 
     /// <inheritdoc />
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("Override of a base member that is annotated with RequiresUnreferencedCode.")]
-    [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("Override of a base member that is annotated with RequiresDynamicCode.")]
     public override object? ProvideValue(IServiceProvider serviceProvider)
     {
         var binding = new Binding
@@ -242,7 +241,6 @@ public class StaticResourceExtension : MarkupExtension, IStyleResourceMarkupExte
 
     /// <inheritdoc />
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("Override of a base member that is annotated with RequiresUnreferencedCode.")]
-    [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("Override of a base member that is annotated with RequiresDynamicCode.")]
     public override object? ProvideValue(IServiceProvider serviceProvider)
     {
         if (ResourceKey == null)
@@ -421,7 +419,6 @@ public class DynamicResourceExtension : MarkupExtension, IStyleResourceMarkupExt
 
     /// <inheritdoc />
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("Override of a base member that is annotated with RequiresUnreferencedCode.")]
-    [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("Override of a base member that is annotated with RequiresDynamicCode.")]
     public override object? ProvideValue(IServiceProvider serviceProvider)
     {
         if (ResourceKey == null)
@@ -501,7 +498,6 @@ public sealed class ThemeResourceExtension : MarkupExtension, IStyleResourceMark
 
     /// <inheritdoc />
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("Override of a base member that is annotated with RequiresUnreferencedCode.")]
-    [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("Override of a base member that is annotated with RequiresDynamicCode.")]
     public override object? ProvideValue(IServiceProvider serviceProvider)
     {
         if (ResourceKey == null)
@@ -537,7 +533,6 @@ public sealed class NullExtension : MarkupExtension
 {
     /// <inheritdoc />
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("Override of a base member that is annotated with RequiresUnreferencedCode.")]
-    [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("Override of a base member that is annotated with RequiresDynamicCode.")]
     public override object? ProvideValue(IServiceProvider serviceProvider) => null;
 }
 
@@ -576,7 +571,6 @@ public sealed class StaticExtension : MarkupExtension
 
     /// <inheritdoc />
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("StaticExtension reads public static fields/properties via reflection on the resolved Type. Owner types reachable from XAML are preserved via XamlTypeRegistry registrations with DAM annotations.")]
-    [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("Override of MarkupExtension.ProvideValue annotated with RequiresDynamicCode.")]
     public override object? ProvideValue(IServiceProvider serviceProvider)
     {
         if (string.IsNullOrWhiteSpace(Member))
@@ -678,11 +672,13 @@ public sealed class ArrayExtension : MarkupExtension, IAddChild
 
     /// <inheritdoc />
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("Override of a base member that is annotated with RequiresUnreferencedCode.")]
-    [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("Override of a base member that is annotated with RequiresDynamicCode.")]
     public override object? ProvideValue(IServiceProvider serviceProvider)
     {
         var elementType = Type ?? typeof(object);
-        var array = Array.CreateInstance(elementType, _items.Count);
+        if (!AotTypeRegistry.TryCreateArray(elementType, _items.Count, out var array))
+        {
+            array = CreateUnregisteredArray(elementType, _items.Count);
+        }
 
         for (int i = 0; i < _items.Count; i++)
         {
@@ -696,6 +692,22 @@ public sealed class ArrayExtension : MarkupExtension, IAddChild
         }
 
         return array;
+    }
+
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage(
+        "AOT",
+        "IL3050:RequiresDynamicCode",
+        Justification = "This fallback is executed only when dynamic code is supported. NativeAOT requires a generic AotTypeRegistry.Register<T>() registration, which supplies a statically compiled T[] factory.")]
+    private static Array CreateUnregisteredArray(Type elementType, int length)
+    {
+        if (!System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
+        {
+            throw new InvalidOperationException(
+                $"Cannot create an x:Array for unregistered element type '{elementType}'. " +
+                "Register the type with AotTypeRegistry.Register<T>() before evaluating the markup extension.");
+        }
+
+        return Array.CreateInstance(elementType, length);
     }
 }
 
@@ -741,7 +753,6 @@ public sealed class TypeExtension : MarkupExtension
 
     /// <inheritdoc />
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("Override of a base member that is annotated with RequiresUnreferencedCode.")]
-    [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("Override of a base member that is annotated with RequiresDynamicCode.")]
     public override object? ProvideValue(IServiceProvider serviceProvider)
     {
         if (Type != null)
@@ -784,7 +795,6 @@ internal sealed class TemplateBindingExtension : MarkupExtension
 
     /// <inheritdoc />
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("Override of a base member that is annotated with RequiresUnreferencedCode.")]
-    [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("Override of a base member that is annotated with RequiresDynamicCode.")]
     public override object? ProvideValue(IServiceProvider serviceProvider)
     {
         if (string.IsNullOrEmpty(Property))
@@ -854,6 +864,7 @@ internal sealed class DeferredTemplateBindingExpression : BindingExpressionBase
         : base(binding, target, targetProperty)
     {
         _binding = binding;
+        TargetValueLayer = DependencyObject.LayerValueSource.ParentTemplate;
     }
 
     internal override void Activate()
@@ -1118,8 +1129,6 @@ internal static class MarkupExtensionParser
     /// <c>{Binding ...}</c>.
     /// </summary>
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("MarkupExtension.ProvideValue may reflect on resolved types.")]
-    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("AOT", "IL3050:RequiresDynamicCode",
-        Justification = "This is the runtime XAML markup-extension parser; invoking it is the documented consumer responsibility under AOT. The base MarkupExtension.ProvideValue carries RequiresDynamicCode only because 'some extensions (e.g. x:Array) construct arrays of a runtime-supplied element Type' — that single extension is the dynamic-code case. The built-in extensions reachable through TryParse here (Binding/StaticResource/DynamicResource/x:Static etc.) construct no runtime-typed arrays, so no dynamic code is emitted at this call site.")]
     internal static object? ProvideExtensionValue(
         MarkupExtension extension,
         object targetObject,
@@ -1140,8 +1149,6 @@ internal static class MarkupExtensionParser
     }
 
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("MarkupExtension.ProvideValue may reflect on resolved types.")]
-    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("AOT", "IL3050:RequiresDynamicCode",
-        Justification = "This is the runtime XAML markup-extension parser; invoking it is the documented consumer responsibility under AOT. The base MarkupExtension.ProvideValue carries RequiresDynamicCode only because 'some extensions (e.g. x:Array) construct arrays of a runtime-supplied element Type' — that single extension is the dynamic-code case. The built-in extensions reachable through TryParse here (Binding/StaticResource/DynamicResource/x:Static etc.) construct no runtime-typed arrays, so no dynamic code is emitted at this call site.")]
     internal static object? ProvideExtensionValueForDependencyProperty(
         MarkupExtension extension,
         object targetObject,
@@ -1405,8 +1412,6 @@ internal static class MarkupExtensionParser
     /// Resolves a nested markup extension value (e.g., {StaticResource BoolToVis}) or returns null if not a markup extension.
     /// </summary>
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("Some markup extensions (e.g. x:Static) reflect on the resolved Type to read fields/properties.")]
-    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("AOT", "IL3050:RequiresDynamicCode",
-        Justification = "This resolves a nested binding-parameter markup extension (e.g. {StaticResource X}, {x:Static}) for the runtime XAML parser — the documented consumer responsibility under AOT. The base MarkupExtension.ProvideValue carries RequiresDynamicCode only because 'some extensions (e.g. x:Array) construct arrays of a runtime-supplied element Type'; the nested extensions valid as Binding parameters here construct no runtime-typed arrays, so no dynamic code is emitted at this call site.")]
     private static object? ResolveNestedValue(string value, IAmbientResourceProvider? ambientProvider)
     {
         var trimmed = value.Trim();
@@ -1537,24 +1542,32 @@ internal static class MarkupExtensionParser
         return XamlTypeRegistry.GetType(cleanName);
     }
 
+    [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode(
+        "Typed resource keys may use x:Static and reflect over the resolved owner type.")]
     private static StaticResourceExtension CreateStaticResourceExtension(string parameters, IAmbientResourceProvider? ambientProvider)
     {
         var key = ParseResourceKey(parameters, ambientProvider);
         return new StaticResourceExtension(key);
     }
 
+    [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode(
+        "Typed resource keys may use x:Static and reflect over the resolved owner type.")]
     private static DynamicResourceExtension CreateDynamicResourceExtension(string parameters, IAmbientResourceProvider? ambientProvider)
     {
         var key = ParseResourceKey(parameters, ambientProvider);
         return new DynamicResourceExtension(key);
     }
 
+    [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode(
+        "Typed resource keys may use x:Static and reflect over the resolved owner type.")]
     private static ThemeResourceExtension CreateThemeResourceExtension(string parameters, IAmbientResourceProvider? ambientProvider)
     {
         var key = ParseResourceKey(parameters, ambientProvider);
         return new ThemeResourceExtension(key);
     }
 
+    [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode(
+        "Typed resource keys may use x:Static and reflect over the resolved owner type.")]
     private static object ParseResourceKey(string parameters, IAmbientResourceProvider? ambientProvider)
     {
         var trimmed = parameters.Trim();

@@ -789,23 +789,23 @@ public sealed partial class ItemCollection : Jalium.UI.Data.CollectionView, ILis
 
     private void HookActiveView(ICollectionView view)
     {
-        view.CollectionChanged += OnActiveViewCollectionChanged;
-        view.CurrentChanging += OnActiveViewCurrentChanging;
-        view.CurrentChanged += OnActiveViewCurrentChanged;
+        CollectionChangedEventManager.AddHandler(view, OnActiveViewCollectionChanged);
+        CurrentChangingEventManager.AddHandler(view, OnActiveViewCurrentChanging);
+        CurrentChangedEventManager.AddHandler(view, OnActiveViewCurrentChanged);
         if (view is INotifyPropertyChanged propertyChanged)
         {
-            propertyChanged.PropertyChanged += OnActiveViewPropertyChanged;
+            PropertyChangedEventManager.AddHandler(propertyChanged, OnActiveViewPropertyChanged, string.Empty);
         }
     }
 
     private void UnhookActiveView(ICollectionView view)
     {
-        view.CollectionChanged -= OnActiveViewCollectionChanged;
-        view.CurrentChanging -= OnActiveViewCurrentChanging;
-        view.CurrentChanged -= OnActiveViewCurrentChanged;
+        CollectionChangedEventManager.RemoveHandler(view, OnActiveViewCollectionChanged);
+        CurrentChangingEventManager.RemoveHandler(view, OnActiveViewCurrentChanging);
+        CurrentChangedEventManager.RemoveHandler(view, OnActiveViewCurrentChanged);
         if (view is INotifyPropertyChanged propertyChanged)
         {
-            propertyChanged.PropertyChanged -= OnActiveViewPropertyChanged;
+            PropertyChangedEventManager.RemoveHandler(propertyChanged, OnActiveViewPropertyChanged, string.Empty);
         }
 
         ClearLiveItemSubscriptions();
@@ -1170,7 +1170,7 @@ public sealed partial class ItemCollection : Jalium.UI.Data.CollectionView, ILis
                 return null;
             }
 
-            var descriptors = TypeDescriptor.GetProperties(itemType);
+            var descriptors = BindingItemMetadata.GetProperties(itemType);
             var properties = new List<ItemPropertyInfo>(descriptors.Count);
             foreach (PropertyDescriptor descriptor in descriptors)
             {

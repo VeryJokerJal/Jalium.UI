@@ -50,7 +50,8 @@ internal sealed partial class AutomationPeerProvider :
     IRawElementProviderFragment,
     IRawElementProviderFragmentRoot
 {
-    private readonly AutomationPeer _peer;
+    private WeakReference<AutomationPeer>? _peer;
+    private WeakReference<Visual>? _visualOwner;
     private readonly bool _isRoot;
     private readonly int _runtimeId;
     private nint _hwnd;
@@ -58,13 +59,22 @@ internal sealed partial class AutomationPeerProvider :
 
     internal AutomationPeerProvider(AutomationPeer peer, nint hwnd)
     {
-        _peer = peer;
+        _peer = new(peer);
         _hwnd = hwnd;
         _isRoot = peer.GetAutomationControlType() == AutomationControlType.Window;
         _runtimeId = RuntimeHelpers.GetHashCode(peer);
     }
 
-    internal AutomationPeer Peer => _peer;
+    internal AutomationPeer Peer => ManagedPeer ?? throw new COMException(
+        "The automation element is no longer available.", unchecked((int)0x80040201));
+    internal AutomationPeer? ManagedPeer
+        => _peer?.TryGetTarget(out var peer) == true ? peer : null;
+    internal Visual? VisualOwner
+    {
+        get => _visualOwner?.TryGetTarget(out var owner) == true ? owner : null;
+        set => _visualOwner = value is null ? null : new(value);
+    }
+    internal bool IsDisconnecting { get; set; }
     internal nint Hwnd => Volatile.Read(ref _hwnd);
     internal int[] GetRuntimeIdArray() => [UiaConstants.AppendRuntimeId, _runtimeId];
 
@@ -107,8 +117,18 @@ internal sealed partial class AutomationPeerProvider :
 
     internal void ReleaseProviderPointerForWindow(nint hwnd)
     {
-        ReleaseProviderPointer();
-        _ = Interlocked.CompareExchange(ref _hwnd, nint.Zero, hwnd);
+        if (DetachFromWindow(hwnd))
+            ReleaseProviderPointer();
+    }
+
+    internal bool DetachFromWindow(nint hwnd)
+        => Interlocked.CompareExchange(ref _hwnd, nint.Zero, hwnd) == hwnd;
+
+    internal void ClearManagedOwner()
+    {
+        // An external COM reference may outlive UIAutomationCore's disconnection attempt.
+        VisualOwner = null;
+        _peer = null;
     }
 
     // ========================================================================
@@ -149,7 +169,7 @@ internal sealed partial class AutomationPeerProvider :
                 return 0;
             }
 
-            var pattern = _peer.GetPattern(patternInterface.Value);
+            var pattern = Peer.GetPattern(patternInterface.Value);
             if (pattern == null)
             {
                 UiaTrace.Log($"GetPatternProvider S_OK no-provider peer={PeerLabel()} pattern={patternInterface.Value} id=0x{patternId:X8}");
@@ -259,26 +279,30 @@ internal sealed partial class AutomationPeerProvider :
         }
     }
 
-    private object? GetPropertyValueCore(int propertyId) => propertyId switch
+    private object? GetPropertyValueCore(int propertyId)
     {
-        UiaConstants.UIA_ControlTypePropertyId => UiaConstants.MapControlType(_peer.GetAutomationControlType()),
-        UiaConstants.UIA_NamePropertyId => NullIfEmpty(_peer.GetName()),
-        UiaConstants.UIA_AutomationIdPropertyId => NullIfEmpty(_peer.GetAutomationId()),
-        UiaConstants.UIA_ClassNamePropertyId => NullIfEmpty(_peer.GetClassName()),
-        UiaConstants.UIA_HelpTextPropertyId => NullIfEmpty(_peer.GetHelpText()),
-        UiaConstants.UIA_LocalizedControlTypePropertyId => NullIfEmpty(_peer.GetLocalizedControlType()),
-        UiaConstants.UIA_IsEnabledPropertyId => _peer.IsEnabled(),
-        UiaConstants.UIA_IsKeyboardFocusablePropertyId => _peer.IsKeyboardFocusable(),
-        UiaConstants.UIA_HasKeyboardFocusPropertyId => _peer.HasKeyboardFocus(),
-        UiaConstants.UIA_IsContentElementPropertyId => _peer.IsContentElement(),
-        UiaConstants.UIA_IsControlElementPropertyId => _peer.IsControlElement(),
-        UiaConstants.UIA_IsOffscreenPropertyId => IsActuallyOffscreen(),
-        UiaConstants.UIA_ProcessIdPropertyId => Environment.ProcessId,
-        UiaConstants.UIA_FrameworkIdPropertyId => "Jalium",
-        UiaConstants.UIA_NativeWindowHandlePropertyId => _isRoot ? _hwnd.ToInt32() : 0,
-        UiaConstants.UIA_ProviderDescriptionPropertyId => "Jalium.UI UIA Provider",
-        _ => GetPatternAvailability(propertyId),
-    };
+        var peer = Peer;
+        return propertyId switch
+        {
+            UiaConstants.UIA_ControlTypePropertyId => UiaConstants.MapControlType(peer.GetAutomationControlType()),
+            UiaConstants.UIA_NamePropertyId => NullIfEmpty(peer.GetName()),
+            UiaConstants.UIA_AutomationIdPropertyId => NullIfEmpty(peer.GetAutomationId()),
+            UiaConstants.UIA_ClassNamePropertyId => NullIfEmpty(peer.GetClassName()),
+            UiaConstants.UIA_HelpTextPropertyId => NullIfEmpty(peer.GetHelpText()),
+            UiaConstants.UIA_LocalizedControlTypePropertyId => NullIfEmpty(peer.GetLocalizedControlType()),
+            UiaConstants.UIA_IsEnabledPropertyId => peer.IsEnabled(),
+            UiaConstants.UIA_IsKeyboardFocusablePropertyId => peer.IsKeyboardFocusable(),
+            UiaConstants.UIA_HasKeyboardFocusPropertyId => peer.HasKeyboardFocus(),
+            UiaConstants.UIA_IsContentElementPropertyId => peer.IsContentElement(),
+            UiaConstants.UIA_IsControlElementPropertyId => peer.IsControlElement(),
+            UiaConstants.UIA_IsOffscreenPropertyId => IsActuallyOffscreen(),
+            UiaConstants.UIA_ProcessIdPropertyId => Environment.ProcessId,
+            UiaConstants.UIA_FrameworkIdPropertyId => "Jalium",
+            UiaConstants.UIA_NativeWindowHandlePropertyId => _isRoot ? _hwnd.ToInt32() : 0,
+            UiaConstants.UIA_ProviderDescriptionPropertyId => "Jalium.UI UIA Provider",
+            _ => GetPatternAvailability(propertyId),
+        };
+    }
 
     /// <summary>
     /// Answers the boolean <c>IsXxxPatternAvailable</c> properties by asking the peer whether it
@@ -294,7 +318,7 @@ internal sealed partial class AutomationPeerProvider :
         if (patternInterface == null)
             return null;
 
-        return _peer.GetPattern(patternInterface.Value) != null;
+        return Peer.GetPattern(patternInterface.Value) != null;
     }
 
     public unsafe int get_HostRawElementProvider(nint* pRetVal)
@@ -336,15 +360,15 @@ internal sealed partial class AutomationPeerProvider :
         {
             case NavigateDirection.Parent:
                 if (_isRoot) return null;
-                var parentPeer = _peer.GetParent();
+                var parentPeer = Peer.GetParent();
                 return parentPeer != null ? UiaAccessibilityBridge.GetOrCreateProvider(parentPeer, _hwnd) : null;
 
             case NavigateDirection.FirstChild:
-                var children = _peer.GetChildren();
+                var children = Peer.GetChildren();
                 return children.Count > 0 ? UiaAccessibilityBridge.GetOrCreateProvider(children[0], _hwnd) : null;
 
             case NavigateDirection.LastChild:
-                var kids = _peer.GetChildren();
+                var kids = Peer.GetChildren();
                 return kids.Count > 0 ? UiaAccessibilityBridge.GetOrCreateProvider(kids[^1], _hwnd) : null;
 
             case NavigateDirection.NextSibling:
@@ -362,7 +386,7 @@ internal sealed partial class AutomationPeerProvider :
 
     public UiaRect get_BoundingRectangle()
     {
-        var bounds = _peer.GetBoundingRectangle();
+        var bounds = Peer.GetBoundingRectangle();
         if (bounds.IsEmpty) return default;
         // The element's own bounds sit at its local origin; map the (0,0,W,H) local rect to screen.
         return LocalRectToScreen(new Rect(0, 0, bounds.Width, bounds.Height));
@@ -378,7 +402,7 @@ internal sealed partial class AutomationPeerProvider :
         if (localBounds.IsEmpty)
             return default;
 
-        if (_peer.Owner is UIElement element)
+        if (Peer.Owner is UIElement element)
         {
             var windowRect = element.MapLocalRectToScreen(localBounds);
             var window = FindOwnerWindow(element);
@@ -399,13 +423,13 @@ internal sealed partial class AutomationPeerProvider :
 
     private bool IsActuallyOffscreen()
     {
-        if (_peer.IsOffscreen())
+        if (Peer.IsOffscreen())
             return true;
 
-        if (_peer.Owner is not UIElement element)
+        if (Peer.Owner is not UIElement element)
             return false;
 
-        var bounds = _peer.GetBoundingRectangle();
+        var bounds = Peer.GetBoundingRectangle();
         if (bounds.IsEmpty)
             return true;
 
@@ -432,12 +456,13 @@ internal sealed partial class AutomationPeerProvider :
     // marshaller.
     public IRawElementProviderSimple[]? GetEmbeddedFragmentRoots() => null;
 
-    public void SetFocus() => _peer.SetFocus();
+    public void SetFocus() => Peer.SetFocus();
 
     public IRawElementProviderFragmentRoot? get_FragmentRoot()
     {
+        var current = Peer;
         if (_isRoot) return this;
-        var current = _peer;
+        if (UiaAccessibilityBridge.GetWindowRoot(_hwnd) is { } root) return root;
         AutomationPeer? parent;
         while ((parent = current.GetParent()) != null)
             current = parent;
@@ -450,7 +475,7 @@ internal sealed partial class AutomationPeerProvider :
 
     public IRawElementProviderFragment? ElementProviderFromPoint(double x, double y)
     {
-        if (_peer.Owner is not FrameworkElement rootElement) return this;
+        if (Peer.Owner is not FrameworkElement rootElement) return this;
         var window = FindOwnerWindow(rootElement);
         if (window == null) return this;
 
@@ -513,12 +538,13 @@ internal sealed partial class AutomationPeerProvider :
 
     private IRawElementProviderFragment? GetSibling(int offset)
     {
-        var parentPeer = _peer.GetParent();
+        var peer = Peer;
+        var parentPeer = peer.GetParent();
         if (parentPeer == null) return null;
         var siblings = parentPeer.GetChildren();
         int index = -1;
         for (int i = 0; i < siblings.Count; i++)
-            if (ReferenceEquals(siblings[i], _peer)) { index = i; break; }
+            if (ReferenceEquals(siblings[i], peer)) { index = i; break; }
         if (index < 0) return null;
         int target = index + offset;
         if (target < 0 || target >= siblings.Count) return null;
@@ -582,7 +608,9 @@ internal sealed partial class AutomationPeerProvider :
 
     private static string? NullIfEmpty(string? s) => string.IsNullOrEmpty(s) ? null : s;
 
-    private string PeerLabel() => $"{_peer.GetType().Name}/{_peer.GetAutomationControlType()}";
+    private string PeerLabel() => ManagedPeer is { } peer
+        ? $"{peer.GetType().Name}/{peer.GetAutomationControlType()}"
+        : "disconnected";
 
     private static unsafe string FormatPointer<T>(T* pointer) where T : unmanaged
         => ((nuint)pointer).ToString("X");

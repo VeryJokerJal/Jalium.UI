@@ -930,7 +930,7 @@ public class ListCollectionView : CollectionView,
         PropertyDescriptorCollection? descriptors = _sourceList is ITypedList typedList
             ? typedList.GetItemProperties(null)
             : GetItemType() is { } itemType
-                ? TypeDescriptor.GetProperties(itemType)
+                ? BindingItemMetadata.GetProperties(itemType)
                 : null;
 
         if (descriptors == null)

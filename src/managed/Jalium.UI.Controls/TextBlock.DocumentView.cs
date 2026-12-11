@@ -45,7 +45,7 @@ public partial class TextBlock
         FontStyle = (FontStyle)source.GetValue(TextElement.FontStyleProperty)!;
         FontStretch = (FontStretch)source.GetValue(TextElement.FontStretchProperty)!;
         CopyCssFontState(source, this);
-        Foreground = source.GetValue(TextElement.ForegroundProperty) as Brush ?? defaultForeground;
+        PresentDocumentForeground(source.GetValue(TextElement.ForegroundProperty) as Brush ?? defaultForeground);
         FlowDirection = (FlowDirection)source.GetValue(FrameworkElement.FlowDirectionProperty)!;
         var height = (double)source.GetValue(Block.LineHeightProperty)!;
         if (!double.IsFinite(height)) height = document.LineHeight;
@@ -78,7 +78,7 @@ public partial class TextBlock
         FontStyle = paragraph.FontStyle;
         FontStretch = paragraph.FontStretch;
         CopyCssFontState(paragraph, this);
-        Foreground = paragraph.Foreground ?? defaultForeground;
+        PresentDocumentForeground(paragraph.Foreground ?? defaultForeground);
         FlowDirection = paragraph.FlowDirection;
         PresentDocumentAlignment(paragraph, document);
         PresentDocumentLineHeight(paragraph, document);
@@ -97,6 +97,28 @@ public partial class TextBlock
             SetValue(CssFlowProperties.TextIndentProperty,
                 new CssTextIndent(CssLayoutLength.Px(paragraph.TextIndent), false, false));
     }
+
+    private void PresentDocumentForeground(Brush? foreground)
+    {
+        // This private projection receives typography from the document. The
+        // ordinary TextBlock theme's Foreground setter would otherwise outrank
+        // its inherited viewer color even after the local value is cleared.
+        OverridesDefaultStyle = true;
+        // An unauthored document color is supplied by the viewer's visual ancestry.
+        // A local null would mask that inheritance and leave a correctly laid out
+        // paragraph with no paint. Explicit document colors and the editor's default
+        // foreground still take precedence, and clearing either restores inheritance.
+        if (foreground is null) ClearValue(ForegroundProperty);
+        else Foreground = foreground;
+        // Inheritance resolves lazily: an ancestor's new brush can already be
+        // returned by GetValue without invoking this proxy's property callback.
+        // Refresh paint caches even when clearing an already absent local value.
+        _foregroundCacheNeedsSync = true;
+        InvalidateVisual();
+    }
+
+    internal void RefreshDocumentForeground(Brush? defaultForeground) =>
+        PresentDocumentForeground(DocumentFontSource?.GetValue(TextElement.ForegroundProperty) as Brush ?? defaultForeground);
 
     private void PresentDocumentLineHeight(Paragraph paragraph, FlowDocument document)
     {

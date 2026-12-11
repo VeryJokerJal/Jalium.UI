@@ -635,8 +635,10 @@ public class EditControlTests
     [Fact]
     public void MinimapTooltip_MouseMoveWithinMinimap_ShouldFollowPointerLine()
     {
+        ScrollBarTemplateTestHelper.Register();
         var editor = new EditControl { ShowMinimap = true };
         editor.LoadText(string.Join("\n", Enumerable.Range(1, 500).Select(i => $"line{i}")));
+        editor.Measure(new Size(320, 180));
         editor.Arrange(new Rect(0, 0, 320, 180));
         editor.UpdateScrollBarsForTesting(new Size(320, 180));
 
@@ -665,8 +667,10 @@ public class EditControlTests
     [Fact]
     public void MinimapTooltip_MouseLeave_ShouldClosePointerPopup()
     {
+        ScrollBarTemplateTestHelper.Register();
         var editor = new EditControl { ShowMinimap = true };
         editor.LoadText(string.Join("\n", Enumerable.Range(1, 500).Select(i => $"line{i}")));
+        editor.Measure(new Size(320, 180));
         editor.Arrange(new Rect(0, 0, 320, 180));
         editor.UpdateScrollBarsForTesting(new Size(320, 180));
 

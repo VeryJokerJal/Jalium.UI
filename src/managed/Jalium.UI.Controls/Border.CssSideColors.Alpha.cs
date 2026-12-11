@@ -5,8 +5,7 @@ namespace Jalium.UI.Controls;
 
 public partial class Border
 {
-    private MixedAlphaSideImageKey? _mixedAlphaSideImageKey;
-    private ImageBrush? _mixedAlphaSideImageBrush;
+    private RenderCache<MixedAlphaSideImageKey, ImageBrush>? _mixedAlphaSideImageCache;
 
     private readonly record struct MixedAlphaSideImageKey(
         Rect Bounds, Rect Inner,
@@ -28,21 +27,22 @@ public partial class Border
         var key = new MixedAlphaSideImageKey(bounds, inner,
             left.Color, top.Color, right.Color, bottom.Color,
             leftAlpha, topAlpha, rightAlpha, bottomAlpha, pixelWidth, pixelHeight);
-        if (_mixedAlphaSideImageBrush is null || _mixedAlphaSideImageKey != key)
+        var brush = RenderCache<MixedAlphaSideImageKey, ImageBrush>.Find(_mixedAlphaSideImageCache, key);
+        if (brush is null)
         {
             var pixels = BuildMixedAlphaSidePixels(key);
             var source = BitmapSource.Create(pixelWidth, pixelHeight, 96, 96,
                 PixelFormat.Bgra32, null, pixels, pixelWidth * 4);
-            _mixedAlphaSideImageBrush = new ImageBrush(source)
+            brush = new ImageBrush(source)
             {
                 Stretch = Stretch.Fill,
                 ViewportUnits = BrushMappingMode.Absolute,
                 Viewport = bounds,
             };
-            _mixedAlphaSideImageKey = key;
+            RenderCache<MixedAlphaSideImageKey, ImageBrush>.Store(ref _mixedAlphaSideImageCache, key, brush);
         }
 
-        return _mixedAlphaSideImageBrush;
+        return brush;
     }
 
     private static byte[] BuildMixedAlphaSidePixels(MixedAlphaSideImageKey key)

@@ -548,21 +548,12 @@
 
       <JaliumIncludeBrowserAot Condition="'$(JaliumIncludeBrowserAot)' == ''">false</JaliumIncludeBrowserAot>
       <!-- Opt-in: include the Vulkan rendering backend in the AOT image alongside D3D12.
-           When enabled, jalium.native.vulkan.static.lib is linked, vulkan-1.lib (the
-           Vulkan loader import library, shipped with the Vulkan SDK) must be on the
-           linker's lib search path, and at runtime the managed-side NativeMethods
-           static ctor will invoke jalium_vulkan_init() so RenderBackend.Vulkan
-           becomes selectable.
-           Default off — most Windows AOT consumers ship D3D12-only and don't want
-           a hard dependency on the Vulkan SDK at link time. -->
+           The static backend is registered when requested by NativeMethods. On Windows
+           it resolves vulkan-1.dll at the first Vulkan availability/creation query,
+           so including the backend does not load the Vulkan runtime during D3D12 startup.
+           The prebuilt archive needs no Vulkan SDK import library at application link time.
+           Default off keeps the optional backend out of consumers that only use D3D12. -->
       <JaliumIncludeVulkanAot Condition="'$(JaliumIncludeVulkanAot)' == ''">false</JaliumIncludeVulkanAot>
-      <!-- Resolve the Vulkan SDK Lib directory (holds vulkan-1.lib, the loader
-           import library). The Vulkan SDK does NOT put its Lib folder on the
-           default MSVC/link.exe LIB search path, so the ILC link step can't find
-           vulkan-1.lib by bare name unless we hand it an explicit /LIBPATH. This
-           mirrors AdditionalLibraryDirectories=$(VulkanSdkRoot)\Lib in the dynamic
-           jalium.native.vulkan.vcxproj. -->
-      <_JaliumVulkanSdkLibDir Condition="'$(JaliumIncludeVulkanAot)' == 'true' and '$(VULKAN_SDK)' != ''">$([System.IO.Path]::GetFullPath('$(VULKAN_SDK)\Lib'))</_JaliumVulkanSdkLibDir>
 
       <!-- WebView2LoaderStatic.lib resolution: prefer the copy shipped inside
            Jalium.UI.Build's package, fall back to the source-tree third_party
@@ -584,8 +575,6 @@
            Text="Missing jalium.native.aot.static.lib at '$(_JaliumNativeAotAssetDirectory)'. The package is older than the AOT-aware Jalium.UI.Build — bump Jalium.UI.Build to a version that ships the aggregator archive." />
     <Error Condition="'$(JaliumIncludeVulkanAot)' == 'true' and !Exists('$(_JaliumNativeAotAssetDirectory)jalium.native.vulkan.static.lib')"
            Text="JaliumIncludeVulkanAot=true requires jalium.native.vulkan.static.lib at '$(_JaliumNativeAotAssetDirectory)'. Build the Vulkan static archive (samples\build-native-static.ps1) or restore a Jalium.UI.Build package that ships it." />
-    <Error Condition="'$(JaliumIncludeVulkanAot)' == 'true' and ('$(_JaliumVulkanSdkLibDir)' == '' or !Exists('$(_JaliumVulkanSdkLibDir)\vulkan-1.lib'))"
-           Text="JaliumIncludeVulkanAot=true requires vulkan-1.lib (the Vulkan loader import library), but it was not found. Set the VULKAN_SDK environment variable to your LunarG Vulkan SDK install root so its \Lib\vulkan-1.lib can be linked into the AOT image. Looked in '$(_JaliumVulkanSdkLibDir)'." />
 
     <ItemGroup>
       <!-- Managed-side P/Invoke hooks. The strings here MUST match the DLL
@@ -596,7 +585,7 @@
       <DirectPInvoke Include="jalium.native.software" />
       <DirectPInvoke Include="jalium.native.platform" />
       <DirectPInvoke Include="jalium.native.browser" Condition="'$(JaliumIncludeBrowserAot)' == 'true'" />
-      <!-- NativeMethods.cs's static ctor P/Invokes VulkanInit; registering the import
+      <!-- NativeMethods.cs P/Invokes VulkanInit when the backend is requested; registering the import
            lets ILC resolve it as a direct static-symbol call instead of LoadLibrary. -->
       <DirectPInvoke Include="jalium.native.vulkan" Condition="'$(JaliumIncludeVulkanAot)' == 'true'" />
       <!-- NativeMediaInterop's [LibraryImport("jalium.native.media")] resolves to
@@ -670,13 +659,6 @@
       <NativeLibrary Include="mf.lib" />
       <NativeLibrary Include="mfuuid.lib" />
       <NativeLibrary Include="shlwapi.lib" />
-      <!-- Vulkan loader (vulkan-1.dll) import library. Ships with the LunarG Vulkan SDK
-           or VS Vulkan workload. The accompanying /LIBPATH LinkerArg puts the SDK's
-           Lib folder on link.exe's search path (it is not there by default), so the
-           bare-name reference resolves during the ILC link step. -->
-      <LinkerArg Include="/LIBPATH:$(_JaliumVulkanSdkLibDir)"
-                 Condition="'$(JaliumIncludeVulkanAot)' == 'true' and '$(_JaliumVulkanSdkLibDir)' != ''" />
-      <NativeLibrary Include="vulkan-1.lib" Condition="'$(JaliumIncludeVulkanAot)' == 'true'" />
     </ItemGroup>
   </Target>
 

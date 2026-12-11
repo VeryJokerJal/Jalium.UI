@@ -25,14 +25,19 @@ public static class ThemeLoader
     /// </summary>
     [ModuleInitializer]
     [SuppressMessage("Usage", "CA2255:The 'ModuleInitializer' attribute should not be used in libraries")]
-    [SuppressMessage("Trimming", "IL2026:ModuleInitializer cannot declare RequiresUnreferencedCode by design.", Justification = "Module initializer is invoked by the runtime; downstream public callers (XamlReader.Load, ThemeManager.Initialize) carry the RUC contract.")]
     public static void Initialize()
     {
-        ThemeManager.XamlLoader = LoadResourceDictionaryFromStream;
-        ResourceDictionary.SourceLoader = LoadReferencedResourceDictionary;
-        Application.StartupObjectLoader = LoadStartupObjectFromUri;
-        Application.ComponentLoader = LoadComponentIntoExistingObject;
-        Application.ComponentObjectLoader = LoadApplicationComponentFromUri;
+        ThemeManager.XamlLoader = LoadRuntimeDictionary;
+        ThemeManager.PrebuiltThemeLoader = static (resourceName, sourceAssembly) =>
+            TryBuildFromPrebuiltRegistryByResourceName(resourceName, sourceAssembly, out var dictionary) ? dictionary : null;
+        ResourceDictionary.SourceLoader = LoadReferencedRuntimeDictionary;
+        Application.StartupObjectLoader = LoadRuntimeStartupObject;
+        Application.ComponentLoader = LoadRuntimeComponent;
+        Application.ComponentObjectLoader = LoadRuntimeApplicationComponent;
+        Application.GeneratedStartupObjectLoader = LoadGeneratedStartupObject;
+        Application.GeneratedComponentLoader = InitializeGeneratedComponent;
+        Application.GeneratedComponentObjectLoader = static uri =>
+            LoadGeneratedStartupObject(Application.Current, uri);
 
         // Register AOT-safe type resolver for PropertyPath and other Core types
         TypeResolver.ResolveTypeByName = XamlTypeRegistry.GetType;
@@ -75,6 +80,86 @@ public static class ThemeLoader
         // registered" when LoadGenericTheme tries to materialize the prebuilt dictionary.
         // Theme loading is owned by Application.ctor → ThemeManager.Initialize, which calls
         // EnsureXamlLoaderRegistered first; that path is the single, ordered driver.
+    }
+
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Implements the RequiresUnreferencedCode contract on ThemeManager.XamlLoader's getter. Framework theme initialization uses the separate generated-only callback.")]
+    private static ResourceDictionary? LoadRuntimeDictionary(Stream stream, string resourceName, Assembly sourceAssembly)
+        => LoadResourceDictionaryFromStream(stream, resourceName, sourceAssembly);
+
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Implements the RequiresUnreferencedCode contract on ResourceDictionary.SourceLoader's getter. Its framework callers are the annotated runtime XAML reader and generated builders with preserved metadata.")]
+    private static ResourceDictionary? LoadReferencedRuntimeDictionary(ResourceDictionary owner, Uri sourceUri, Assembly? sourceAssembly)
+        => LoadReferencedResourceDictionary(owner, sourceUri, sourceAssembly);
+
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Delegate adapter for Application.StartupObjectLoader's RequiresUnreferencedCode getter. Public StartupUri and navigation URI inputs declare the same runtime-XAML metadata contract; generated URIs have a separate typed callback.")]
+    private static object? LoadRuntimeStartupObject(Application? app, Uri uri)
+        => LoadStartupObjectFromUri(app, uri);
+
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Delegate adapter for the RequiresUnreferencedCode contracts on Application.LoadComponent and ComponentLoader's getter. Generated existing roots have a separate typed initializer callback.")]
+    private static void LoadRuntimeComponent(object component, Uri uri)
+        => LoadComponentIntoExistingObject(component, uri);
+
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Delegate adapter for the RequiresUnreferencedCode contracts on Application.LoadComponent and ComponentObjectLoader's getter. Generated roots have a separate typed constructor/initializer callback.")]
+    private static object? LoadRuntimeApplicationComponent(Uri uri)
+        => LoadApplicationComponentFromUri(uri);
+
+    private static object? LoadGeneratedStartupObject(Application? app, Uri uri)
+    {
+        ArgumentNullException.ThrowIfNull(uri);
+        if (!TryResolveGeneratedComponentUri(uri, app?.GetType().Assembly ?? Application.ResourceAssembly,
+            out var assembly, out var candidates))
+            return null;
+        foreach (var candidate in candidates)
+        {
+            var type = XamlTypeRegistry.GetStartupTypeByUriInAssembly(candidate, assembly);
+            if (type == null) continue;
+            var component = CreateStartupInstance(type);
+            XamlTypeRegistry.TryInitializeComponentInAssembly(candidate, assembly, component);
+            return component;
+        }
+        return null;
+    }
+
+    private static bool InitializeGeneratedComponent(object component, Uri uri)
+    {
+        ArgumentNullException.ThrowIfNull(component);
+        ArgumentNullException.ThrowIfNull(uri);
+        if (!TryResolveGeneratedComponentUri(uri, component.GetType().Assembly,
+            out var assembly, out var candidates))
+            return false;
+        foreach (var candidate in candidates)
+            if (XamlTypeRegistry.TryInitializeComponentInAssembly(candidate, assembly, component))
+                return true;
+        return false;
+    }
+
+    // URI resolution itself needs no XAML parsing or reflected member discovery.
+    // The generated callbacks deliberately stop at the registry boundary; the
+    // annotated runtime adapters retain the existing embedded-XAML fallback.
+    private static bool TryResolveGeneratedComponentUri(Uri uri, Assembly defaultAssembly,
+        out Assembly assembly, out IReadOnlyList<string> candidates)
+    {
+        assembly = defaultAssembly;
+        candidates = Array.Empty<string>();
+        var path = uri.IsAbsoluteUri ? uri.AbsoluteUri : uri.OriginalString;
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        string? requestedAssembly = null;
+        if (TryParsePackComponentUri(path, out var packAssembly, out var componentPath))
+        {
+            requestedAssembly = packAssembly;
+            path = componentPath;
+        }
+        else if (uri.IsAbsoluteUri && uri.Scheme.Equals("resource", StringComparison.OrdinalIgnoreCase))
+        {
+            (requestedAssembly, path) = ParseResourceUri(uri.AbsoluteUri);
+        }
+        if (requestedAssembly != null)
+        {
+            var resolved = ResolveAssembly(requestedAssembly, defaultAssembly);
+            if (resolved == null) return false;
+            assembly = resolved;
+        }
+        candidates = BuildPathCandidates(path).ToArray();
+        return candidates.Count != 0;
     }
 
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("Defers to LoadResourceDictionaryFromPayload which uses XamlReader (RUC).")]
@@ -463,10 +548,15 @@ public static class ThemeLoader
         // tree. This is the preferred path now that .jalxaml is no longer embedded.
         foreach (var candidate in pathCandidates)
         {
-            var registered = XamlTypeRegistry.GetStartupTypeByUri(candidate);
+            var registered = XamlTypeRegistry.GetStartupTypeByUriInAssembly(candidate, assembly);
             if (registered != null)
             {
-                return CreateStartupInstance(registered);
+                var component = CreateStartupInstance(registered);
+                // Generated initializers are idempotent. Calling the registered
+                // delegate also supports components whose constructor leaves the
+                // generated body to Application.LoadComponent.
+                XamlTypeRegistry.TryInitializeComponentInAssembly(candidate, assembly, component);
+                return component;
             }
         }
 
@@ -556,6 +646,10 @@ public static class ThemeLoader
         }
 
         var candidates = BuildPathCandidates(resourcePath).ToArray();
+        foreach (var candidate in candidates)
+            if (XamlTypeRegistry.TryInitializeComponentInAssembly(candidate, assembly, component))
+                return;
+
         var attemptedNames = new List<string>();
         using var probe = TryOpenEmbeddedResource(assembly, candidates, attemptedNames, out var resolvedResourceName);
         if (probe == null || string.IsNullOrEmpty(resolvedResourceName))

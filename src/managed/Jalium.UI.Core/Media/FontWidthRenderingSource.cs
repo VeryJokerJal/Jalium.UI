@@ -39,10 +39,13 @@ internal static class FontWidthRenderingSource
 
     internal static string ForFormattedText(string source, int stretch)
     {
+        // Only a non-default macOS width can change the rendering source.
+        if (!OperatingSystem.IsMacOS() || Percentage(stretch) == 100) return source;
+
         if (FontFeatureRenderingSource.TryUnwrap(source, out var features, out var family, out var caps, out var capsContext))
             return FontFeatureRenderingSource.Wrap(ForFormattedText(
                 (CssFontFaces.IsBlocked(source) ? CssFontFaces.BlockPrefix : "") + family, stretch), features, caps, capsContext);
-        return !OperatingSystem.IsMacOS() || stretch == 5 || TryUnwrap(source, out _, out _) || CssFontRenderingPlan.TryDecode(source, out _)
+        return TryUnwrap(source, out _, out _) || CssFontRenderingPlan.TryDecode(source, out _)
             ? source : Wrap(source, Percentage(stretch));
     }
 

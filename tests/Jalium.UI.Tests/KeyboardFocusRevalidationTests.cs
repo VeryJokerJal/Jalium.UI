@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Jalium.UI.Controls;
 using Jalium.UI.Documents;
 using Jalium.UI.Input;
@@ -15,6 +16,126 @@ namespace Jalium.UI.Tests;
 [Collection("Application")]
 public class KeyboardFocusRevalidationTests
 {
+    [Fact]
+    public void FocusWithin_TracksBothVisualAndInputAncestorsThroughAnOwnerChange()
+    {
+        var firstOwner = new Border();
+        var nextOwner = new Border();
+        var focus = new BridgedFocusProbe { InputRouteParent = firstOwner };
+        var visualParent = new Border { Child = focus };
+        try
+        {
+            KeyboardFocusWithinState.Update(null, focus);
+            Assert.True(visualParent.IsKeyboardFocusWithin);
+            Assert.True(firstOwner.IsKeyboardFocusWithin);
+            Assert.False(nextOwner.IsKeyboardFocusWithin);
+
+            focus.InputRouteParent = nextOwner;
+            KeyboardFocusWithinState.Update(focus, focus);
+            Assert.True(focus.IsKeyboardFocusWithin);
+            Assert.True(visualParent.IsKeyboardFocusWithin);
+            Assert.False(firstOwner.IsKeyboardFocusWithin);
+            Assert.True(nextOwner.IsKeyboardFocusWithin);
+        }
+        finally
+        {
+            KeyboardFocusWithinState.Update(null, null);
+        }
+    }
+
+    [Fact]
+    public void FocusWithin_CallbackCanSwitchFocusBeforeTheOuterUpdateFinishes()
+    {
+        var first = new FocusProbe();
+        var firstParent = new Border { Child = first };
+        var skipped = new FocusProbe();
+        var destination = new FocusProbe();
+        var destinationParent = new Border { Child = destination };
+        void Redirect(object sender, DependencyPropertyChangedEventArgs change)
+        {
+            if (change.NewValue is false)
+                KeyboardFocusWithinState.Update(skipped, destination);
+        }
+
+        first.IsKeyboardFocusWithinChanged += Redirect;
+        try
+        {
+            KeyboardFocusWithinState.Update(null, first);
+            KeyboardFocusWithinState.Update(first, skipped);
+
+            Assert.False(first.IsKeyboardFocusWithin);
+            Assert.False(firstParent.IsKeyboardFocusWithin);
+            Assert.False(skipped.IsKeyboardFocusWithin);
+            Assert.True(destination.IsKeyboardFocusWithin);
+            Assert.True(destinationParent.IsKeyboardFocusWithin);
+        }
+        finally
+        {
+            first.IsKeyboardFocusWithinChanged -= Redirect;
+            KeyboardFocusWithinState.Update(null, null);
+        }
+    }
+
+    [Fact]
+    public void FocusWithin_ReusableTraversalReleasesItsFocusTarget()
+    {
+        try
+        {
+            var target = TrackTemporaryFocusTarget();
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            Assert.False(target.IsAlive);
+        }
+        finally
+        {
+            KeyboardFocusWithinState.Update(null, null);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference TrackTemporaryFocusTarget()
+    {
+        var target = new UIElement();
+        KeyboardFocusWithinState.Update(null, target);
+        return new WeakReference(target);
+    }
+
+    [Fact]
+    public void RetainedPageSwitch_HiddenEditorCannotKeepKeyboardFocus()
+    {
+        ResetInputState();
+        try
+        {
+            var first = new FocusProbe();
+            var second = new FocusProbe();
+            RetainedContentPresenter.SetKeepAlive(first, true);
+            RetainedContentPresenter.SetKeepAlive(second, true);
+            var host = new RetainedContentPresenter { Content = first };
+            var window = CreateWindow(host);
+            Assert.True(first.Focus());
+
+            host.Content = second;
+            Assert.True(second.Focus());
+            PumpDispatcher();
+
+            Assert.Same(second, Keyboard.FocusedElement);
+            Assert.False(first.Focus());
+            Assert.False(first.IsKeyboardFocusWithin);
+            Assert.True(window.IsKeyboardFocusWithin);
+
+            host.Content = first;
+            Assert.True(first.Focus());
+            PumpDispatcher();
+
+            Assert.Same(first, Keyboard.FocusedElement);
+        }
+        finally
+        {
+            ResetInputState();
+        }
+    }
+
     [Fact]
     public void PageSwap_DetachedFocusedElement_LosesKeyboardFocusOnNextDispatcherTurn()
     {
@@ -493,6 +614,11 @@ public class KeyboardFocusRevalidationTests
         Keyboard.ClearFocus();
         UIElement.ForceReleaseMouseCapture();
         PumpDispatcher();
+    }
+
+    private sealed class BridgedFocusProbe : FrameworkElement, IInputRouteParentProvider
+    {
+        public Visual? InputRouteParent { get; set; }
     }
 
     private sealed class FocusProbe : FrameworkElement

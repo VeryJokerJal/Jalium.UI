@@ -28,7 +28,8 @@ internal sealed partial class CssFlowLayout
             {
                 var start = i;
                 while (i < entries.Count && (entries[i].Inline || entries[i].Float != CssFloatSide.None)) i++;
-                if (entries.GetRange(start, i - start).Any(static entry => TextBlock.CssTextFlowLayout.HasNestedBlocks(entry.Box.Element)))
+                if (entries.GetRange(start, i - start).Any(static entry =>
+                    entry.Float == CssFloatSide.None && TextBlock.CssTextFlowLayout.HasNestedBlocks(entry.Box.Element)))
                 {
                     var nested = FormatSharedRun(entries.GetRange(start, i - start), containing.Width, cursor,
                         atStart, true, null, inlineLines, space, new(containing, pending, atStart && topEscapes));

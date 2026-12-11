@@ -400,6 +400,11 @@ public class DocumentPageView : FrameworkElement, IServiceProvider, IDisposable
 
     #region Rendering
 
+    // A fixed paginator owns its visual outside our visual ancestry. Recording
+    // that visual into this element's retained command list would freeze its
+    // content until the page number changed. Flow pages remain real children.
+    protected override bool ParticipatesInRenderCache => _flowVisual is not null;
+
     /// <inheritdoc />
     protected override void OnRender(DrawingContext drawingContext)
     {
@@ -420,13 +425,20 @@ public class DocumentPageView : FrameworkElement, IServiceProvider, IDisposable
         var pageRect = new Rect(0, 0, RenderSize.Width, RenderSize.Height);
         dc.DrawRectangle(ResolvePageBrush(), null, pageRect);
 
-        // Composite the paginator's actual visual into the page surface.  A VisualBrush keeps
-        // the source visual live, so text/selection invalidation is reflected without replacing
-        // the DocumentPageView or rasterizing the document into a stale bitmap.
-        if (_flowVisual is null)
+        // Draw the paginator-owned page in its original coordinates. Native
+        // drawing contexts do not materialize VisualBrush, so using one here
+        // painted only the paper and border. Rendering directly also preserves
+        // the source visual's identity, parent and layout at every display zoom.
+        if (_flowVisual is null && _documentPage.Size is { Width: > 0, Height: > 0 } pageSize)
         {
-            var documentVisualBrush = new VisualBrush(_documentPage.Visual) { Stretch = Stretch.Fill };
-            dc.DrawRectangle(documentVisualBrush, null, pageRect);
+            dc.PushClip(new RectangleGeometry(pageRect));
+            try
+            {
+                dc.PushTransform(new ScaleTransform(pageRect.Width / pageSize.Width, pageRect.Height / pageSize.Height));
+                try { _documentPage.Visual.Render(dc); }
+                finally { dc.Pop(); }
+            }
+            finally { dc.Pop(); }
         }
 
         // Draw border

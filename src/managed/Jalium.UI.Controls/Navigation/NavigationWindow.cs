@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Diagnostics.CodeAnalysis;
 using System.Windows.Input;
 using Jalium.UI.Input;
 using Jalium.UI.Controls;
@@ -119,6 +120,7 @@ public class NavigationWindow : Window, IUriContext
     public Uri? Source
     {
         get => (Uri?)GetValue(SourceProperty);
+        [RequiresUnreferencedCode(Application.XamlUriReflectionContract)]
         set => SetValue(SourceProperty, value);
     }
 
@@ -254,6 +256,7 @@ public class NavigationWindow : Window, IUriContext
     /// </summary>
     /// <param name="source">The URI of the content to navigate to.</param>
     /// <returns>True if navigation is not canceled; otherwise, false.</returns>
+    [RequiresUnreferencedCode(Application.XamlUriReflectionContract)]
     public bool Navigate(Uri source)
     {
         bool navigated = NavigationService.Navigate(
@@ -270,6 +273,7 @@ public class NavigationWindow : Window, IUriContext
     /// <param name="source">The URI of the content to navigate to.</param>
     /// <param name="extraData">Additional data for use by the target.</param>
     /// <returns>True if navigation is not canceled; otherwise, false.</returns>
+    [RequiresUnreferencedCode(Application.XamlUriReflectionContract)]
     public bool Navigate(Uri source, object? extraData)
     {
         bool navigated = NavigationService.Navigate(
@@ -516,6 +520,7 @@ public class NavigationWindow : Window, IUriContext
         e.Handled = true;
     }
 
+    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Dependency-property callback implementing the RequiresUnreferencedCode Source setter contract. Runtime XAML assignments carry the same metadata contract; object navigation does not enter this path.")]
     private static void OnSourceChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         var window = (NavigationWindow)d;

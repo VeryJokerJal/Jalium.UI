@@ -10,6 +10,7 @@
 #include "d3d12_backend.h"
 #include "d3d12_coverage_rect.h"
 #include "d3d12_stroke_mask_cache.h"
+#include "d3d12_stroke_mesh.h"
 #include "d3d12_triangulate.h"
 #include <vector>
 #include <cstdint>
@@ -46,11 +47,13 @@ struct ImpellerVertex {
 static_assert(sizeof(ImpellerVertex) == 24, "ImpellerVertex must be 24 bytes");
 
 /// A batch of triangles to draw with a single PSO.
-/// pipelineType: 0=solid fill, 1=stencil-then-cover, 2=shared analytic coverage masks
+/// pipelineType: 0=solid fill, 1=stencil-then-cover, 2=analytic masks, 3=cached stroke mesh
 struct ImpellerDrawBatch {
     std::vector<ImpellerVertex> vertices;
     std::vector<uint32_t> indices;
     std::vector<D3D12CoverageMaskRun> coverageMaskRuns;
+    std::shared_ptr<const D3D12StrokeMesh> strokeMesh;
+    std::vector<D3D12StrokeMeshInstance> strokeMeshInstances;
     uint32_t pipelineType = 0;
 
     // --- Per-batch scissor (snapshot at encode time) ---
@@ -154,6 +157,7 @@ public:
     // Only the hybrid DirectRenderer executor consumes rectangle batches.
     // The standalone engine keeps its existing triangle representation.
     void SetCoverageRectBatches(bool enabled) { coverageRectBatches_ = enabled; }
+    void SetStrokeMeshBatches(bool enabled) { strokeMeshBatches_ = enabled; }
     void ReclaimBatchBuffers() {
         std::vector<RecycledBatchBuffers>().swap(recycledBatchBuffers_);
         recycledBatchBytes_ = 0;
@@ -484,21 +488,25 @@ private:
     float roundedClipCornerRadii_[4] = { 0, 0, 0, 0 };
 
     std::vector<float> flatPoints_;
+    std::vector<float> rebasedStrokeCommands_;
 
     std::vector<ImpellerDrawBatch> batches_;
     struct RecycledBatchBuffers {
         std::vector<ImpellerVertex> vertices;
         std::vector<uint32_t> indices;
         std::vector<D3D12CoverageMaskRun> coverageMaskRuns;
+        std::vector<D3D12StrokeMeshInstance> strokeMeshInstances;
         size_t CapacityBytes() const {
             return vertices.capacity() * sizeof(ImpellerVertex) + indices.capacity() * sizeof(uint32_t)
-                 + coverageMaskRuns.capacity() * sizeof(D3D12CoverageMaskRun);
+                 + coverageMaskRuns.capacity() * sizeof(D3D12CoverageMaskRun)
+                 + strokeMeshInstances.capacity() * sizeof(D3D12StrokeMeshInstance);
         }
     };
     std::vector<RecycledBatchBuffers> recycledBatchBuffers_;
     size_t recycledBatchBytes_ = 0;
     ImpellerDrawBatch& EmplaceBatch();
     bool coverageRectBatches_ = false;
+    bool strokeMeshBatches_ = false;
     uint32_t encodedPathCount_ = 0;
 
     float flattenTolerance_ = 0.25f;
@@ -581,16 +589,7 @@ private:
     // For Antialiased (the default), strokes route through the analytic
     // cache below — PixelRect list with per-rect alpha, ~6000 rects per long
     // bezier wave but smooth edges and identical algorithm to fill.
-    struct CachedStrokeRects {
-        std::vector<float> positions;   // 2 floats per vertex, origin-relative
-        std::vector<uint8_t> coverage;  // 0..255 per-vertex AA coverage mask
-                                        //   (outer feather = 0, inner solid = 255)
-                                        //   emit multiplies the premultiplied brush
-                                        //   color by coverage/255 to reproduce the
-                                        //   vertex-feather AA at draw time.
-        std::vector<uint32_t> indices;
-        float bboxL = 0, bboxT = 0, bboxR = 0, bboxB = 0;
-    };
+    using CachedStrokeRects = D3D12StrokeMesh;
 
     struct StrokeRectsNode {
         uint64_t key;
@@ -605,7 +604,7 @@ private:
     // populated by RasterizePathToRects on the expanded stroke contours. Used
     // when EdgeMode == Antialiased (default) so stroke edges get the same per-
     // rect alpha coverage that fill already gets — matches Vulkan stroke
-    // exactly. HashStrokeInputs is shared with the binary cache; the cache key
+    // exactly. The cache key shares the stroke hash with the binary cache and
     // partitions Antialiased vs Aliased entries via the trailing edgeMode byte.
     using CachedStrokeAnalyticRects = D3D12CoverageMask;
 
@@ -622,15 +621,6 @@ private:
     std::shared_ptr<CachedStrokeAnalyticRects> recycledStrokeAnalyticEntry_;
 
     jalium::StrokeContourBuffer strokeContourBuffer_;
-
-    static uint64_t HashStrokeInputs(
-        float startX, float startY,
-        const float* commands, uint32_t commandLength,
-        float strokeWidth, bool closed,
-        int32_t lineJoin, float miterLimit, int32_t lineCap,
-        const float* dashPattern, uint32_t dashCount, float dashOffset,
-        const EngineTransform& transform,
-        int32_t edgeMode) noexcept;
 
     std::shared_ptr<const CachedStrokeRects> StrokeCacheFind(uint64_t key);
     void StrokeCacheInsert(uint64_t key, std::shared_ptr<const CachedStrokeRects> entry);

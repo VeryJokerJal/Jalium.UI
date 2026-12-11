@@ -1,4 +1,5 @@
 using System.Globalization;
+using Jalium.UI.Data;
 using Jalium.UI.Media;
 using Jalium.UI.Styling;
 
@@ -33,6 +34,93 @@ public class GeometryImplementationTests
         context.BeginFigure(new Point(0, 0), true, true);
         context.BezierTo(new Point(0, 20), new Point(20, 20), new Point(20, 0), true, false);
         return geometry;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RectangleConstructorSetsALocalValue(bool empty)
+    {
+        Rect rect = empty ? Rect.Empty : new Rect(3, 5, 13, 21);
+        var geometry = new RectangleGeometry(rect);
+        var property = RectangleGeometry.RectProperty;
+
+        Assert.Equal(rect, geometry.Rect);
+        Assert.Equal(BaseValueSource.Local, DependencyPropertyHelper.GetValueSource(geometry, property).BaseValueSource);
+        Assert.Equal(rect, Assert.IsType<Rect>(geometry.GetValue(property)));
+        Assert.Equal(rect, Assert.IsType<Rect>(geometry.ReadLocalValue(property)));
+        var entries = new RectangleGeometry(rect).GetLocalValueEnumerator();
+        Assert.Equal(1, entries.Count);
+        Assert.True(entries.MoveNext());
+        Assert.Same(property, entries.Current.Property);
+        Assert.Equal(rect, Assert.IsType<Rect>(entries.Current.Value));
+
+        var current = new RectangleGeometry(rect);
+        current.SetCurrentValue(property, new Rect(1, 2, 3, 4));
+        Assert.Equal(new Rect(1, 2, 3, 4), current.Rect);
+        Assert.True(current.HasLocalValue(property));
+
+        geometry = new RectangleGeometry(rect);
+        geometry.ClearValue(property);
+        Assert.False(geometry.HasLocalValue(property));
+        Assert.Equal(Rect.Empty, geometry.Rect);
+    }
+
+    [Fact]
+    public async Task RectangleConstructorValueSurvivesCloningAndFreezing()
+    {
+        var rect = new Rect(3, 5, 13, 21);
+        Assert.Equal(rect, Assert.IsType<RectangleGeometry>(new RectangleGeometry(rect).Clone()).Rect);
+        Assert.Equal(rect, Assert.IsType<RectangleGeometry>(new RectangleGeometry(rect).CloneCurrentValue()).Rect);
+
+        var geometry = new RectangleGeometry(rect);
+        geometry.Freeze();
+        Assert.Throws<InvalidOperationException>(() => geometry.Rect = Rect.Empty);
+        await Task.Run(() =>
+        {
+            Assert.Equal(rect, geometry.Rect);
+            Assert.Equal(rect, Assert.IsType<Rect>(geometry.ReadLocalValue(RectangleGeometry.RectProperty)));
+        });
+    }
+
+    [Fact]
+    public void RectangleConstructorValueParticipatesInAnimationAndBinding()
+    {
+        var rect = new Rect(3, 5, 13, 21);
+        var updated = new Rect(1, 2, 3, 4);
+        var property = RectangleGeometry.RectProperty;
+        var animated = new RectangleGeometry(rect);
+        Assert.True(animated.SetAnimatedValue(property, updated, holdEndValue: false));
+        Assert.Equal(updated, animated.Rect);
+        Assert.Equal(rect, Assert.IsType<Rect>(animated.GetAnimationBaseValue(property)));
+        animated.ClearAnimatedValue(property);
+        Assert.Equal(rect, animated.Rect);
+
+        var bound = new RectangleGeometry(rect);
+        bound.SetBinding(property, new Binding(nameof(RectangleGeometry.Rect))
+        {
+            Source = new RectangleGeometry(updated),
+            Mode = BindingMode.OneWay,
+        });
+        Assert.Equal(updated, bound.Rect);
+    }
+
+    [Fact]
+    public void RectangleConstructorValueIsIndependentOfLayoutClipBounds()
+    {
+        var rect = new Rect(3, 5, 13, 21);
+        var bounds = new Rect(1, 2, 3, 4);
+        var geometry = new RectangleGeometry(rect);
+
+        Assert.Equal(Rect.Empty, geometry.BoundsClipRect);
+        geometry.BoundsClipRect = bounds;
+        Assert.Equal(rect, geometry.Rect);
+        Assert.Equal(bounds, geometry.BoundsClipRect);
+        geometry.RadiusX = 6;
+        Assert.Equal(rect, geometry.Rect);
+        Assert.Equal(bounds, geometry.BoundsClipRect);
+        Assert.Equal(bounds, Assert.IsType<RectangleGeometry>(geometry.Clone()).BoundsClipRect);
+        Assert.Equal(bounds, Assert.IsType<RectangleGeometry>(geometry.CloneCurrentValue()).BoundsClipRect);
     }
 
     [Theory]
