@@ -10,6 +10,8 @@ public sealed class WindowInputLifecycleTests
 {
     private static readonly FieldInfo FrameStartingField = typeof(CompositionTarget)
         .GetField("FrameStarting", BindingFlags.Static | BindingFlags.NonPublic)!;
+    private static readonly FieldInfo FrameReadyField = typeof(CompositionTarget)
+        .GetField("FrameReady", BindingFlags.Static | BindingFlags.NonPublic)!;
 
     [RequiresWindowsBackendFact(RenderBackend.Software)]
     public void RepeatedShowAndHide_KeepsOneFrameSubscription_AndCloseRemovesIt()
@@ -107,8 +109,14 @@ public sealed class WindowInputLifecycleTests
     }
 
     internal static int CountFrameSubscriptions(Window window)
-        => (FrameStartingField.GetValue(null) as Delegate)?.GetInvocationList()
+    {
+        int Count(FieldInfo field) => (field.GetValue(null) as Delegate)?.GetInvocationList()
             .Count(callback => ReferenceEquals(callback.Target, window)) ?? 0;
+
+        int starting = Count(FrameStartingField);
+        Assert.Equal(starting, Count(FrameReadyField));
+        return starting;
+    }
 
     [Fact]
     public void ClosedWindow_CannotResurrectNativeResourcesOrFrameSubscription()
@@ -132,6 +140,11 @@ public sealed class WindowInputLifecycleTests
         {
             if (ReferenceEquals(callback.Target, window))
                 CompositionTarget.FrameStarting -= (Action)callback;
+        }
+        foreach (var callback in (FrameReadyField.GetValue(null) as Delegate)?.GetInvocationList() ?? [])
+        {
+            if (ReferenceEquals(callback.Target, window))
+                CompositionTarget.FrameReady -= (Action)callback;
         }
     }
 }

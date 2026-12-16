@@ -186,6 +186,30 @@ public class AutomationPeerTests
     }
 
     [Fact]
+    public void ExplicitContainerSemanticsRefreshFlattenedChildrenWithoutLosingPeerIdentity()
+    {
+        var child = new TextBlock { Text = "Child" };
+        var container = new Border { Child = child };
+        var root = new ContentControl { Content = container };
+        var rootPeer = root.GetAutomationPeer()!;
+        var childPeer = child.GetAutomationPeer()!;
+        rootPeer.GetChildren();
+
+        AutomationProperties.SetAutomationId(container, "container");
+        var peer = container.GetAutomationPeer()!;
+        Assert.True(peer.IsControlElement());
+        Assert.Equal("container", peer.GetAutomationId());
+        Assert.Same(peer, Assert.Single(rootPeer.GetChildren()));
+        Assert.Same(childPeer, Assert.Single(peer.GetChildren()));
+
+        AutomationProperties.SetAutomationId(container, "");
+        Assert.Same(peer, container.GetAutomationPeer());
+        Assert.False(peer.IsControlElement());
+        Assert.False(peer.IsContentElement());
+        Assert.Same(childPeer, Assert.Single(peer.GetChildren()));
+    }
+
+    [Fact]
     public void ItemsControl_GetAutomationPeer_ReturnsItemsControlPeer()
     {
         Assert.IsAssignableFrom<ItemsControlAutomationPeer>(new ItemsControl().GetAutomationPeer());

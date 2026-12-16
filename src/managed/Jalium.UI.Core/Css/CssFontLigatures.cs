@@ -68,21 +68,31 @@ internal static class CssFontLigatures
 
     internal static FontFeature[] Features(DependencyObject owner)
     {
-        var result = new List<FontFeature>(6);
         var kerning = (CssFontKerning)owner.GetValue(KerningProperty)!;
-        if (kerning != CssFontKerning.Auto) result.Add(new(FontFeature.TagOf("kern"), kerning == CssFontKerning.None ? 0u : 1u));
         var flags = (CssLigatureVariant)owner.GetValue(VariantProperty)!;
-        Pair(CssLigatureVariant.Common, CssLigatureVariant.NoCommon, "liga", "clig");
-        Pair(CssLigatureVariant.Discretionary, CssLigatureVariant.NoDiscretionary, "dlig");
-        Pair(CssLigatureVariant.Historical, CssLigatureVariant.NoHistorical, "hlig");
-        Pair(CssLigatureVariant.Contextual, CssLigatureVariant.NoContextual, "calt");
-        return result.ToArray();
+        if (kerning == CssFontKerning.Auto && flags == CssLigatureVariant.Normal)
+            return [];
 
-        void Pair(CssLigatureVariant enabled, CssLigatureVariant disabled, params string[] tags)
+        Span<FontFeature> result = stackalloc FontFeature[6];
+        int count = 0;
+        if (kerning != CssFontKerning.Auto)
+            result[count++] = new(FontFeature.TagOf("kern"), kerning == CssFontKerning.None ? 0u : 1u);
+        AddFeature(result, ref count, flags, CssLigatureVariant.Common, CssLigatureVariant.NoCommon, "liga");
+        AddFeature(result, ref count, flags, CssLigatureVariant.Common, CssLigatureVariant.NoCommon, "clig");
+        AddFeature(result, ref count, flags, CssLigatureVariant.Discretionary, CssLigatureVariant.NoDiscretionary, "dlig");
+        AddFeature(result, ref count, flags, CssLigatureVariant.Historical, CssLigatureVariant.NoHistorical, "hlig");
+        AddFeature(result, ref count, flags, CssLigatureVariant.Contextual, CssLigatureVariant.NoContextual, "calt");
+        return result[..count].ToArray();
+    }
+
+    private static void AddFeature(
+        Span<FontFeature> result, ref int count, CssLigatureVariant flags,
+        CssLigatureVariant enabled, CssLigatureVariant disabled, string tag)
+    {
+        if (flags == CssLigatureVariant.None || (flags & (enabled | disabled)) != 0)
         {
-            if (flags != CssLigatureVariant.None && (flags & (enabled | disabled)) == 0) return;
             uint value = flags == CssLigatureVariant.None || (flags & disabled) != 0 ? 0u : 1u;
-            foreach (string tag in tags) result.Add(new(FontFeature.TagOf(tag), value));
+            result[count++] = new(FontFeature.TagOf(tag), value);
         }
     }
 

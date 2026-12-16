@@ -352,7 +352,16 @@ public abstract class WeakEventManager : Jalium.UI.Threading.DispatcherObject
     private void CleanupOperation()
     {
         Interlocked.Exchange(ref _cleanupRequests, 0);
+        PurgeStaleEntries();
+    }
 
+    /// <summary>
+    /// Removes stale source and listener entries without changing the pending
+    /// dispatcher cleanup request. Specialized managers may use this after a
+    /// collection when their sources are used without a running dispatcher pump.
+    /// </summary>
+    protected void PurgeStaleEntries()
+    {
         using (WriteLock)
         {
             WeakReference<object>[] sources = _knownSources.ToArray();

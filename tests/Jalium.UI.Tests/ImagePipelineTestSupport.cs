@@ -57,6 +57,8 @@ internal sealed class RecordingImageDecoder : INativeImageDecoder
     /// </summary>
     internal byte[]? FirstPixelBytes { get; set; }
 
+    internal Action<byte[]>? OnPixelsDecoded { get; set; }
+
     /// <summary>
     /// When set, consulted on every <c>Decode</c>; a non-null result is thrown instead of pixels.
     /// Returning <see langword="null"/> lets that call succeed, which is how a TRANSIENT fault —
@@ -179,6 +181,7 @@ internal sealed class RecordingImageDecoder : INativeImageDecoder
                 }
             }
 
+            OnPixelsDecoded?.Invoke(buffer);
             _decodedSizes.Enqueue((width, height));
             return new DecodedImage(buffer, width, height, stride, OutputFormat);
         }

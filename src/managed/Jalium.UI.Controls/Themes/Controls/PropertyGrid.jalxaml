@@ -1,7 +1,8 @@
 <ResourceDictionary
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:automation="clr-namespace:Jalium.UI.Automation;assembly=Jalium.UI.Controls">
+    xmlns:automation="clr-namespace:Jalium.UI.Automation;assembly=Jalium.UI.Controls"
+    xmlns:controls="clr-namespace:Jalium.UI.Controls">
 
     <ResourceDictionary.ThemeDictionaries>
         <ResourceDictionary x:Key="Dark">
@@ -254,7 +255,7 @@
             NameColumnWidth="{Binding NameColumnWidth, RelativeSource={RelativeSource AncestorType=PropertyGrid}}"
             NameForeground="{Binding PropertyNameForeground, RelativeSource={RelativeSource AncestorType=PropertyGrid}}" />
     </DataTemplate>
-    <DataTemplate x:Key="PropertyGrid.CategoryTemplate">
+    <DataTemplate x:Key="PropertyGrid.CategoryTemplate" DataType="controls:PropertyGridCategory">
         <Expander Header="{Binding Name}" IsExpanded="{Binding IsExpanded, Mode=TwoWay}"
                   HeaderBackground="{Binding CategoryHeaderBackground, RelativeSource={RelativeSource AncestorType=PropertyGrid}}"
                   Foreground="{Binding CategoryHeaderForeground, RelativeSource={RelativeSource AncestorType=PropertyGrid}}"

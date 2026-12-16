@@ -3,6 +3,7 @@ using Jalium.UI.Controls;
 using Jalium.UI.Controls.Primitives;
 using Jalium.UI.Input;
 using Jalium.UI.Media;
+using Jalium.UI.Tests.RenderThread;
 using System.Reflection;
 
 namespace Jalium.UI.Tests;
@@ -474,6 +475,84 @@ public class TextBoxTests
         Assert.True(textBox.DetectUrls);
     }
 
+    [Theory]
+    [InlineData(TextAlignment.Right, true, 54)]
+    [InlineData(TextAlignment.Center, false, 31)]
+    public void TextBox_CtrlA_HighlightsAlignedTextAndTypingReplacesIt(TextAlignment alignment, bool useContentHost, double expectedAnchor)
+    {
+        var textBox = new TextBox
+        {
+            Text = "0.70",
+            TextAlignment = alignment,
+            FontFamily = new FontFamily("Segoe UI Variable Text"),
+            FontSize = 14,
+            Padding = new Thickness(8, 2, 8, 2),
+            VerticalContentAlignment = VerticalAlignment.Center,
+            IsInactiveSelectionHighlightEnabled = true,
+            SelectionBrush = Brushes.Blue,
+            SelectionTextBrush = Brushes.White,
+        };
+        if (useContentHost)
+        {
+            var template = new ControlTemplate(typeof(TextBox));
+            template.SetVisualTree(() => new Grid { Name = "PART_ContentHost", Margin = textBox.Padding });
+            textBox.Template = template;
+        }
+
+        textBox.Measure(new Size(62, 28));
+        textBox.Arrange(new Rect(0, 0, 62, 28));
+
+        var beforeSelection = new SelectionDrawing();
+        textBox.Render(beforeSelection);
+        var textOrigin = Assert.Single(beforeSelection.TextOrigins);
+        var selectAll = new KeyEventArgs(UIElement.KeyDownEvent, Key.A, ModifierKeys.Control, isDown: true, isRepeat: false, timestamp: 0);
+        textBox.RaiseEvent(selectAll);
+        Assert.True(selectAll.Handled);
+        Assert.Equal("0.70", textBox.SelectedText);
+
+        var drawing = new SelectionDrawing();
+        textBox.Render(drawing);
+        var selection = Assert.Single(drawing.SelectionBounds);
+        double anchor = alignment == TextAlignment.Right ? selection.Right : selection.Left + selection.Width / 2;
+        Assert.InRange(anchor, expectedAnchor - 1, expectedAnchor + 1);
+        Assert.NotEmpty(drawing.TextOrigins);
+        Assert.All(drawing.TextOrigins, origin =>
+        {
+            Assert.Equal(textOrigin, origin);
+            Assert.InRange(selection.Left - origin.X, -1, 1);
+        });
+        var leading = textBox.GetRectFromCharacterIndex(0);
+        var trailing = textBox.GetRectFromCharacterIndex(textBox.Text.Length - 1, trailingEdge: true);
+        Assert.InRange(selection.Left - leading.X, -1, 1);
+        Assert.InRange(selection.Right - trailing.X, -1, 1);
+        Assert.Equal(0, textBox.GetCharacterIndexFromPoint(new Point(leading.X + 0.5, leading.Y + leading.Height / 2), snapToText: true));
+
+        textBox.RaiseEvent(new TextCompositionEventArgs(UIElement.TextInputEvent, "1.25", timestamp: 1));
+        Assert.Equal("1.25", textBox.Text);
+        Assert.Equal(0, textBox.SelectionLength);
+    }
+
+    [Fact]
+    public void TextBox_SelectingToEnd_KeepsFittingRightAlignedTextInPlace()
+    {
+        var textBox = new TextBox
+        {
+            Text = "70",
+            TextAlignment = TextAlignment.Right,
+            FontSize = 14,
+            Padding = new Thickness(8, 2, 8, 2),
+        };
+        textBox.Measure(new Size(62, 28));
+        textBox.Arrange(new Rect(0, 0, 62, 28));
+        double leadingX = textBox.GetRectFromCharacterIndex(0).X;
+
+        textBox.RaiseEvent(new KeyEventArgs(UIElement.KeyDownEvent, Key.End, ModifierKeys.Shift, isDown: true, isRepeat: false, timestamp: 0));
+
+        Assert.Equal("70", textBox.SelectedText);
+        Assert.Equal(0, textBox.HorizontalOffset);
+        Assert.Equal(leadingX, textBox.GetRectFromCharacterIndex(0).X);
+    }
+
     [Fact]
     public void TextBox_DeleteSelection_ShouldBeUndoable()
     {
@@ -507,6 +586,24 @@ public class TextBoxTests
 
         // Assert
         Assert.Equal("Hello World", textBox.Text);
+    }
+
+    private sealed class SelectionDrawing : RecordingRenderSink
+    {
+        public List<Point> TextOrigins { get; } = [];
+        public List<Rect> SelectionBounds { get; } = [];
+
+        public override void DrawText(FormattedText formattedText, Point origin) =>
+            TextOrigins.Add(new Point(origin.X + Offset.X, origin.Y + Offset.Y));
+
+        public override void DrawGeometry(Brush? brush, Pen? pen, Geometry geometry)
+        {
+            if (ReferenceEquals(brush, Brushes.Blue))
+            {
+                var bounds = geometry.Bounds;
+                SelectionBounds.Add(new Rect(bounds.X + Offset.X, bounds.Y + Offset.Y, bounds.Width, bounds.Height));
+            }
+        }
     }
 
     private static MouseWheelEventArgs CreateMouseWheel(Point position, int delta)

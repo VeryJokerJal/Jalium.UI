@@ -4,7 +4,7 @@
 
     <Style TargetType="MediaElement">
         <Setter Property="Background" Value="Black" />
-        <Setter Property="Foreground" Value="#FFC8C8C8" />
+        <Setter Property="Foreground" Value="{ThemeResource MediaStatusForeground}" />
         <Setter Property="Focusable" Value="False" />
         <Setter Property="Template"><ControlTemplate TargetType="MediaElement">
             <Grid Name="PART_Root" ClipToBounds="True">

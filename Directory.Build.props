@@ -109,6 +109,7 @@
     <CompilerVisibleProperty Include="MSBuildProjectDirectory" />
     <CompilerVisibleProperty Include="RootNamespace" />
     <CompilerVisibleProperty Include="AssemblyName" />
+    <CompilerVisibleProperty Include="JalxamlDeferResourceConstruction" />
     <!--
       Surface the JalxamlSourceRelativePath metadata to the SG so it can compute the
       original (pre-Razor-transform) jalxaml path for each AdditionalFiles entry. The

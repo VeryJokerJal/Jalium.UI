@@ -19,7 +19,7 @@ public interface IDynamicResourceReference
 /// </summary>
 internal static class DynamicResourceBindingOperations
 {
-    private sealed class DynamicResourceTargetRegistration
+    internal sealed class DynamicResourceTargetRegistration
     {
         public DynamicResourceTargetRegistration(FrameworkElement target)
         {
@@ -31,7 +31,7 @@ internal static class DynamicResourceBindingOperations
         public volatile bool IsActive = true;
     }
 
-    private sealed class DynamicResourceSubscription
+    internal sealed class DynamicResourceSubscription
     {
         public required DependencyProperty Property { get; init; }
         public required object ResourceKey { get; init; }
@@ -51,7 +51,7 @@ internal static class DynamicResourceBindingOperations
     /// 是一定会漏的设计。这里改为在使用时按「注册仍活跃 / 目标仍在 / 该订阅仍存在且键未变」
     /// 三重校验剔除失效槽位，并在扫描时顺手压缩列表。
     /// </remarks>
-    private sealed class KeyIndexEntry
+    internal sealed class KeyIndexEntry
     {
         public required DynamicResourceTargetRegistration Registration { get; init; }
         public required SubscriptionKey SubscriptionKey { get; init; }
@@ -59,7 +59,7 @@ internal static class DynamicResourceBindingOperations
         public bool IsActive = true;
     }
 
-    private readonly record struct SubscriptionKey(
+    internal readonly record struct SubscriptionKey(
         DependencyProperty Property,
         DependencyObject.LayerValueSource? LayerSource);
 
@@ -68,16 +68,19 @@ internal static class DynamicResourceBindingOperations
     // the normal brush while a StyleTrigger temporarily supplies the hover brush.
     // Keeping only one subscription per property destroys the lower expression
     // when the trigger activates, so it can no longer react to later theme changes.
-    private static readonly ConditionalWeakTable<
-        FrameworkElement,
-        Dictionary<SubscriptionKey, DynamicResourceSubscription>> Subscriptions = new();
-    private static readonly ConditionalWeakTable<FrameworkElement, DynamicResourceTargetRegistration> TargetRegistrations = new();
+    private static Dictionary<SubscriptionKey, DynamicResourceSubscription> EnsureSubscriptions(FrameworkElement target)
+    {
+        ref var subscriptions = ref target.DynamicResourceSubscriptions;
+        return Volatile.Read(ref subscriptions) ??
+            Interlocked.CompareExchange(ref subscriptions, new(), null) ?? subscriptions!;
+    }
+
     private static readonly List<DynamicResourceTargetRegistration> RegisteredTargets = [];
     private static readonly object RegistryGate = new();
     private static int _inactiveTargetCount;
 
-    // Collected targets disappear from the ConditionalWeakTables automatically, but the
-    // process-wide refresh registry and key index deliberately keep only weak registrations.
+    // Subscription state is owned by its target. The process-wide refresh registry and
+    // resource-key index hold weak registrations and can prune them after collection.
     // Without an occasional sweep those small metadata records survive forever even though the
     // visual tree itself is collectible. Piggy-back cleanup on natural GC progress plus registry
     // growth: no forced collection, no timer/thread, and no full-table scan on every registration.
@@ -119,7 +122,7 @@ internal static class DynamicResourceBindingOperations
 
         target.VerifyResourceReferenceAccess(property);
         if (!layerSource.HasValue) target.ClearBinding(property);
-        var subscriptions = Subscriptions.GetOrCreateValue(target);
+        var subscriptions = EnsureSubscriptions(target);
         var subscriptionKey = new SubscriptionKey(property, layerSource);
         if (subscriptions.TryGetValue(subscriptionKey, out var existingSubscription))
         {
@@ -134,9 +137,7 @@ internal static class DynamicResourceBindingOperations
             subscriptions.Remove(subscriptionKey);
         }
 
-        // The event source is the target itself, so use the sender instead of closing over
-        // the target. This keeps the subscription value free of an unnecessary strong edge
-        // back to the ConditionalWeakTable key.
+        // The target raises ResourcesChanged and supplies itself as the sender.
         DynamicResourceSubscription? subscription = null;
         EventHandler handler = (sender, _) =>
         {
@@ -169,7 +170,7 @@ internal static class DynamicResourceBindingOperations
 
         resourceKey = null;
 
-        if (!Subscriptions.TryGetValue(target, out var subscriptions))
+        if (Volatile.Read(ref target.DynamicResourceSubscriptions) is not { } subscriptions)
             return false;
 
         var source = target.GetValueSourceInternal(property).BaseValueSource;
@@ -217,7 +218,7 @@ internal static class DynamicResourceBindingOperations
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(property);
 
-        if (!Subscriptions.TryGetValue(target, out var subscriptions))
+        if (Volatile.Read(ref target.DynamicResourceSubscriptions) is not { } subscriptions)
             return;
 
         var keys = subscriptions.Keys
@@ -250,7 +251,7 @@ internal static class DynamicResourceBindingOperations
         ArgumentNullException.ThrowIfNull(property);
 
         resourceKey = null;
-        if (!Subscriptions.TryGetValue(target, out var subscriptions))
+        if (Volatile.Read(ref target.DynamicResourceSubscriptions) is not { } subscriptions)
             return false;
 
         if (subscriptions.TryGetValue(new SubscriptionKey(property, null), out var subscription))
@@ -275,7 +276,7 @@ internal static class DynamicResourceBindingOperations
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(property);
 
-        if (!Subscriptions.TryGetValue(target, out var subscriptions))
+        if (Volatile.Read(ref target.DynamicResourceSubscriptions) is not { } subscriptions)
             return;
 
         var key = new SubscriptionKey(property, null);
@@ -302,7 +303,7 @@ internal static class DynamicResourceBindingOperations
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(property);
 
-        if (!Subscriptions.TryGetValue(target, out var subscriptions))
+        if (Volatile.Read(ref target.DynamicResourceSubscriptions) is not { } subscriptions)
             return;
 
         var key = new SubscriptionKey(property, layerSource);
@@ -321,7 +322,7 @@ internal static class DynamicResourceBindingOperations
     {
         ArgumentNullException.ThrowIfNull(target);
 
-        if (!Subscriptions.TryGetValue(target, out var subscriptions) || subscriptions.Count == 0)
+        if (Volatile.Read(ref target.DynamicResourceSubscriptions) is not { } subscriptions || subscriptions.Count == 0)
             return;
 
         foreach (var entry in subscriptions
@@ -374,7 +375,7 @@ internal static class DynamicResourceBindingOperations
             hosted.RemoveAll(entry => !entry.Target.TryGetTarget(out _));
         }
 
-        if (!Subscriptions.TryGetValue(target, out var subscriptions) || subscriptions.Count == 0)
+        if (Volatile.Read(ref target.DynamicResourceSubscriptions) is not { } subscriptions || subscriptions.Count == 0)
             return;
 
         foreach (var key in subscriptions.Keys.ToArray())
@@ -437,7 +438,7 @@ internal static class DynamicResourceBindingOperations
             if (unloadedOnly && target.IsLoaded)
                 continue;
 
-            if (!Subscriptions.TryGetValue(target, out var subscriptions) || subscriptions.Count == 0)
+            if (Volatile.Read(ref target.DynamicResourceSubscriptions) is not { } subscriptions || subscriptions.Count == 0)
             {
                 UnregisterTarget(target);
                 continue;
@@ -484,7 +485,7 @@ internal static class DynamicResourceBindingOperations
 
                 // 索引条目只增不删，所以这里必须校验它描述的订阅仍然存在且键没被改过，
                 // 否则会去刷一个早已被换掉的槽位。
-                if (!Subscriptions.TryGetValue(target, out var subscriptions) ||
+                if (Volatile.Read(ref target.DynamicResourceSubscriptions) is not { } subscriptions ||
                     !subscriptions.TryGetValue(entry.SubscriptionKey, out var subscription) ||
                     !Equals(subscription.ResourceKey, resourceKey))
                 {
@@ -549,7 +550,7 @@ internal static class DynamicResourceBindingOperations
             if (!registration.IsActive || !registration.Target.TryGetTarget(out var target))
                 continue;
 
-            if (!Subscriptions.TryGetValue(target, out var subscriptions) || subscriptions.Count == 0)
+            if (Volatile.Read(ref target.DynamicResourceSubscriptions) is not { } subscriptions || subscriptions.Count == 0)
             {
                 UnregisterTarget(target);
                 continue;
@@ -579,10 +580,12 @@ internal static class DynamicResourceBindingOperations
             foreach (var registration in registrations)
             {
                 registration.IsActive = false;
+                if (registration.Target.TryGetTarget(out var target) &&
+                    ReferenceEquals(target.DynamicResourceRegistration, registration))
+                    target.DynamicResourceRegistration = null;
             }
 
             RegisteredTargets.Clear();
-            TargetRegistrations.Clear();
             KeyIndex.Clear();
             _inactiveTargetCount = 0;
             _lastRegistryCompactionGen0Count = GC.CollectionCount(0);
@@ -592,7 +595,7 @@ internal static class DynamicResourceBindingOperations
         foreach (var registration in registrations)
         {
             if (!registration.Target.TryGetTarget(out var target) ||
-                !Subscriptions.TryGetValue(target, out var subscriptions))
+                Volatile.Read(ref target.DynamicResourceSubscriptions) is not { } subscriptions)
             {
                 continue;
             }
@@ -603,9 +606,9 @@ internal static class DynamicResourceBindingOperations
             }
 
             subscriptions.Clear();
+            Interlocked.CompareExchange(ref target.DynamicResourceSubscriptions, null, subscriptions);
         }
 
-        Subscriptions.Clear();
 
         // Non-visual subscriptions hang their handler on a FrameworkElement host, so they
         // must be explicitly detached as well; clearing only their CWT would leave those
@@ -628,16 +631,11 @@ internal static class DynamicResourceBindingOperations
     {
         lock (RegistryGate)
         {
-            if (TargetRegistrations.TryGetValue(target, out var existingRegistration))
-            {
-                if (existingRegistration.IsActive)
-                    return existingRegistration;
-
-                TargetRegistrations.Remove(target);
-            }
+            if (target.DynamicResourceRegistration is { IsActive: true } existingRegistration)
+                return existingRegistration;
 
             var registration = new DynamicResourceTargetRegistration(target);
-            TargetRegistrations.Add(target, registration);
+            target.DynamicResourceRegistration = registration;
             RegisteredTargets.Add(registration);
 
             if ((_inactiveTargetCount >= 64 && _inactiveTargetCount * 2 >= RegisteredTargets.Count) ||
@@ -741,10 +739,10 @@ internal static class DynamicResourceBindingOperations
     {
         lock (RegistryGate)
         {
-            if (!TargetRegistrations.TryGetValue(target, out var registration))
+            if (target.DynamicResourceRegistration is not { } registration)
                 return;
 
-            TargetRegistrations.Remove(target);
+            target.DynamicResourceRegistration = null;
             DeactivateRegistrationNoLock(registration);
 
             if (_inactiveTargetCount >= 64 && _inactiveTargetCount * 2 >= RegisteredTargets.Count)
@@ -771,7 +769,7 @@ internal static class DynamicResourceBindingOperations
             var registration = RegisteredTargets[readIndex];
             if (!registration.IsActive ||
                 !registration.Target.TryGetTarget(out var target) ||
-                !Subscriptions.TryGetValue(target, out var subscriptions) ||
+                Volatile.Read(ref target.DynamicResourceSubscriptions) is not { } subscriptions ||
                 subscriptions.Count == 0)
             {
                 registration.IsActive = false;
@@ -852,7 +850,7 @@ internal static class DynamicResourceBindingOperations
             return false;
         }
 
-        if (!Subscriptions.TryGetValue(target, out var subscriptions) ||
+        if (Volatile.Read(ref target.DynamicResourceSubscriptions) is not { } subscriptions ||
             !subscriptions.TryGetValue(entry.SubscriptionKey, out var subscription) ||
             !ReferenceEquals(subscription.IndexEntry, entry) ||
             !Equals(subscription.ResourceKey, entry.ResourceKey))
@@ -875,7 +873,7 @@ internal static class DynamicResourceBindingOperations
 
     private static void RefreshDynamicResource(FrameworkElement target, SubscriptionKey key)
     {
-        if (!Subscriptions.TryGetValue(target, out var subscriptions))
+        if (Volatile.Read(ref target.DynamicResourceSubscriptions) is not { } subscriptions)
             return;
 
         if (!subscriptions.TryGetValue(key, out var subscription))
@@ -938,7 +936,8 @@ internal static class DynamicResourceBindingOperations
         if (subscriptions.Count != 0)
             return;
 
-        Subscriptions.Remove(target);
+        if (!ReferenceEquals(Interlocked.CompareExchange(ref target.DynamicResourceSubscriptions, null, subscriptions), subscriptions))
+            return;
         UnregisterTarget(target);
     }
 
@@ -1031,8 +1030,19 @@ internal static class DynamicResourceBindingOperations
         {
             host.ResourcesChanged -= subscription.Handler;
             if (NonVisualHostSubscriptions.TryGetValue(host, out var hosted))
-                hosted.RemoveAll(entry => !entry.Target.TryGetTarget(out var currentTarget) ||
-                    (ReferenceEquals(currentTarget, target) && ReferenceEquals(entry.Subscription, subscription)));
+            {
+                int next = 0;
+                for (int i = 0; i < hosted.Count; i++)
+                {
+                    var entry = hosted[i];
+                    if (!entry.Target.TryGetTarget(out var currentTarget) ||
+                        (ReferenceEquals(currentTarget, target) && ReferenceEquals(entry.Subscription, subscription)))
+                        continue;
+                    if (next != i) hosted[next] = entry;
+                    next++;
+                }
+                hosted.RemoveRange(next, hosted.Count - next);
+            }
         }
     }
 

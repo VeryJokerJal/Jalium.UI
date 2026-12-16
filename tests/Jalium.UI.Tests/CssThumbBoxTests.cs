@@ -2,6 +2,7 @@ using System.Reflection;
 using Jalium.UI.Controls;
 using Jalium.UI.Controls.Primitives;
 using Jalium.UI.Controls.Themes;
+using Jalium.UI.Data;
 using Jalium.UI.Media;
 using Jalium.UI.Styling;
 
@@ -162,6 +163,46 @@ public sealed class CssThumbBoxTests
         {
             ResetApplicationState();
         }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void UnnamedTemplateChromeCompositesTranslucentPaintOnlyOnce(bool wrapped, bool borderOnly)
+    {
+        var thumb = DirectThumb();
+        var template = new ControlTemplate(typeof(Thumb));
+        template.SetVisualTree(() =>
+        {
+            var chrome = new Border();
+            chrome.SetTemplateBinding(Border.BackgroundProperty, Control.BackgroundProperty);
+            chrome.SetTemplateBinding(Border.BorderBrushProperty, Control.BorderBrushProperty);
+            chrome.SetTemplateBinding(Border.BorderThicknessProperty, Control.BorderThicknessProperty);
+            if (!wrapped) return chrome;
+            var root = new Grid();
+            root.Children.Add(chrome);
+            return root;
+        });
+        thumb.Template = template;
+        Css.SetStyle(thumb, borderOnly
+            ? "background:none;border:8px solid rgb(0 255 0 / 50%)"
+            : "background-color:rgb(255 0 0 / 50%);border:0");
+        CssBorderRadiusTests.Layout(thumb, Width, Height);
+        Assert.Null(thumb.FindName("ThumbBorder"));
+
+        var pixels = CssBorderRadiusTests.Pixels(thumb, Width, Height);
+        int x = borderOnly ? 4 : 50;
+        Assert.Equal((byte)128, Channel(pixels, x, 30, 3));
+        Assert.True(Channel(pixels, x, 30, borderOnly ? 1 : 2) > 0);
+
+        // Removing the template restores the direct renderer, still with one
+        // compositing pass for the exact same CSS brush.
+        thumb.Template = null;
+        CssBorderRadiusTests.Layout(thumb, Width, Height);
+        var direct = CssBorderRadiusTests.Pixels(thumb, Width, Height);
+        Assert.Equal((byte)128, Channel(direct, x, 30, 3));
     }
 
     private static Thumb DirectThumb() => new()

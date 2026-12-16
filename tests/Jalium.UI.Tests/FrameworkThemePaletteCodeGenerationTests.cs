@@ -36,10 +36,10 @@ public sealed class FrameworkThemePaletteCodeGenerationTests
         Assert.Equal(2, Count(code, ".AddDeferredLiteralSolidColorBrush("));
         Assert.DoesNotContain("new global::Jalium.UI.Media.SolidColorBrush()", code);
         Assert.Contains(
-            ".AddDeferredLiteralSolidColorBrush(\"DarkBrush\", 0xFF102030u);",
+            ", \"DarkBrush\", 0xFF102030u);",
             code);
         Assert.Contains(
-            ".AddDeferredLiteralSolidColorBrush(\"LightBrush\", 0xFFF0F0F0u);",
+            ", \"LightBrush\", 0xFFF0F0F0u);",
             code);
 
         // Every theme variant still registers all of its keys. Only the exact literal brushes
@@ -63,13 +63,13 @@ public sealed class FrameworkThemePaletteCodeGenerationTests
             optimizeFrameworkTheme: true);
 
         var before = code.IndexOf(
-            ".AddDeferredLiteralSolidColorBrush(\"Before\", 0xFF112233u);",
+            ".AddDeferredLiteralSolidColorBrush(__target, \"Before\", 0xFF112233u);",
             StringComparison.Ordinal);
         var middle = code.LastIndexOf(
             "new global::Jalium.UI.Media.Color()",
             StringComparison.Ordinal);
         var after = code.IndexOf(
-            ".AddDeferredLiteralSolidColorBrush(\"After\", 0x88112233u);",
+            ".AddDeferredLiteralSolidColorBrush(__target, \"After\", 0x88112233u);",
             StringComparison.Ordinal);
 
         Assert.True(before >= 0 && middle > before && after > middle);
@@ -77,7 +77,7 @@ public sealed class FrameworkThemePaletteCodeGenerationTests
     }
 
     [Fact]
-    public void PaletteCompactionIsLimitedToFrameworkThemeGeneration()
+    public void PaletteCompactionRequiresOptIn()
     {
         const string body =
             """

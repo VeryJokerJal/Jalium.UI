@@ -41,7 +41,7 @@ public sealed class FrameworkThemeLiteralColorCodeGenerationTests
             "__AddLiteralColor(__target, __ctx, \"Color07\"",
             StringComparison.Ordinal);
         var brushA = code.IndexOf(
-            ".AddDeferredLiteralSolidColorBrush(\"BrushA\", 0xFF445566u)",
+            ".AddDeferredLiteralSolidColorBrush(__target, \"BrushA\", 0xFF445566u)",
             StringComparison.Ordinal);
         var color08 = code.IndexOf(
             "__AddLiteralColor(__target, __ctx, \"Color08\"",
@@ -118,6 +118,7 @@ public sealed class FrameworkThemeLiteralColorCodeGenerationTests
         Assert.Equal(0, Assert.IsType<int>(snapshot[13]));
         Assert.Equal(2, Assert.IsType<int>(snapshot[14]));
         Assert.True(Assert.IsType<bool>(snapshot[15]));
+        Assert.True(Assert.IsType<bool>(snapshot[16]));
     }
 
     private static string CreateBulkPaletteBody(bool includeBrushes)
@@ -355,12 +356,41 @@ public sealed class FrameworkThemeLiteralColorCodeGenerationTests
                     public List<object> SourceTokens { get; } = new List<object>();
                     public int Depth { get; set; }
                     public int SetContentTextCalls { get; set; }
+                    public IReadOnlyDictionary<string, string>? NamespaceMappings { get; set; }
                 }
 
                 public static class XamlBuilder
                 {
                     public static int XmlIdentityCalls { get; private set; }
                     public static int RecordedAttributeCalls { get; private set; }
+
+                    public static void AddDeferredLiteralSolidColorBrush(
+                        global::Jalium.UI.ResourceDictionary owner,
+                        string key,
+                        uint argb)
+                        => owner.AddDeferredLiteralSolidColorBrush(key, argb);
+
+                    public static IReadOnlyDictionary<string, string>? PushNamespaces(
+                        XamlBuildContext context,
+                        string[] prefixes,
+                        string[] namespaceUris)
+                    {
+                        if (prefixes.Length != namespaceUris.Length)
+                            throw new ArgumentException("Namespace arrays must have equal lengths.");
+                        var previous = context.NamespaceMappings;
+                        var next = previous == null
+                            ? new Dictionary<string, string>(StringComparer.Ordinal)
+                            : new Dictionary<string, string>(previous, StringComparer.Ordinal);
+                        for (var index = 0; index < prefixes.Length; index++)
+                            next[prefixes[index]] = namespaceUris[index];
+                        context.NamespaceMappings = next;
+                        return previous;
+                    }
+
+                    public static void PopNamespaces(
+                        XamlBuildContext context,
+                        IReadOnlyDictionary<string, string>? previous)
+                        => context.NamespaceMappings = previous;
 
                     public static void Reset()
                     {
@@ -439,6 +469,11 @@ public sealed class FrameworkThemeLiteralColorCodeGenerationTests
                         global::Jalium.UI.Markup.XamlBuilder.Reset();
                         var sourceToken = new object();
                         var context = new global::Jalium.UI.Markup.XamlBuildContext(sourceToken);
+                        var initialNamespaces = new Dictionary<string, string>(StringComparer.Ordinal)
+                        {
+                            ["retained"] = "urn:test:retained",
+                        };
+                        context.NamespaceMappings = initialNamespaces;
                         var dictionary = new global::Jalium.UI.ResourceDictionary();
                         Build(dictionary, context);
 
@@ -470,6 +505,7 @@ public sealed class FrameworkThemeLiteralColorCodeGenerationTests
                             realizedBeforeBrushRead,
                             dictionary.RealizedBrushCount,
                             ReferenceEquals(brushA, brushASecond),
+                            ReferenceEquals(context.NamespaceMappings, initialNamespaces),
                         };
                     }
 

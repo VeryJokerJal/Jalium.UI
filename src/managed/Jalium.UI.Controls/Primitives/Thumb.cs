@@ -480,8 +480,10 @@ public class Thumb : Control
     /// <inheritdoc />
     protected override void OnRender(DrawingContext drawingContext)
     {
-        // If using template, let the template handle rendering
-        if (_thumbBorder != null)
+        // Any authored template owns the chrome. The plain scrollbar template
+        // and user templates need not name their border ThumbBorder; painting
+        // the fallback over them would composite translucent brushes twice.
+        if (TemplateRootInternal is not null)
         {
             return;
         }
@@ -552,7 +554,7 @@ public class Thumb : Control
     protected override void OnPostRender(DrawingContext drawingContext)
     {
         base.OnPostRender(drawingContext);
-        if (_thumbBorder is null &&
+        if (TemplateRootInternal is null &&
             (CssBorderPaintProperties.Get(this) is not null ||
              CssBorderStyleProperties.Get(this) is not null ||
              CssBorderRadiusProperties.Get(this) is not null))

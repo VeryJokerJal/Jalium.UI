@@ -77,7 +77,7 @@
                             </Button>
                             <StackPanel Name="PART_Direction" Grid.Column="1" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="4">
                                 <TextBlock Text="{Binding Item.Mode, RelativeSource={RelativeSource TemplatedParent}}" Style="{StaticResource DevTools.Eyebrow}" HorizontalAlignment="Center" />
-                                <Grid Height="32"><Path Name="PART_FlowArrow" Width="32" Height="16" Stretch="Fill" Stroke="{DynamicResource DevTools.TextSecondary}" StrokeThickness="1.5" Data="M 2,8 L 28,8 M 22,2 L 28,8 L 22,14">
+                                <Grid Height="32"><Path Name="PART_FlowArrow" Width="32" Height="16" Stretch="Fill" Stroke="{DynamicResource DevTools.Accent}" StrokeThickness="1.6" Data="M 2,8 L 28,8 M 22,2 L 28,8 L 22,14">
                                     <Path.RenderTransform><RotateTransform Name="PART_ArrowRotation" CenterX="16" CenterY="8" /></Path.RenderTransform>
                                 </Path></Grid>
                                 <WrapPanel HorizontalAlignment="Center">
@@ -140,43 +140,50 @@
             <Grid Background="{TemplateBinding Background}">
                 <VisualStateManager.VisualStateGroups>
                     <VisualStateGroup x:Name="RecordingStates"><VisualState x:Name="Idle" /><VisualState x:Name="Recording"><VisualState.Setters>
-                        <Setter TargetName="PART_RecordButton" Property="Label" Value="Stop recording" /><Setter TargetName="PART_RecordButton" Property="Icon" Value="■" />
+                        <Setter TargetName="PART_RecordButton" Property="Label" Value="Stop recording" /><Setter TargetName="PART_RecordButton" Property="IconKind" Value="Stop" />
+                        <Setter TargetName="PART_RecordButton" Property="Variant" Value="Danger" />
                         <Setter TargetName="PART_RecordingTag" Property="Text" Value="REC" /><Setter TargetName="PART_RecordingTag" Property="Foreground" Value="{DynamicResource DevTools.Error}" />
                     </VisualState.Setters></VisualState></VisualStateGroup>
-                    <VisualStateGroup x:Name="BindingsStates"><VisualState x:Name="BindingsAvailable" /><VisualState x:Name="BindingsEmpty"><VisualState.Setters><Setter TargetName="PART_BindingsList" Property="Visibility" Value="Collapsed" /><Setter TargetName="PART_BindingsEmpty" Property="Visibility" Value="Visible" /></VisualState.Setters></VisualState></VisualStateGroup>
-                    <VisualStateGroup x:Name="EventStates"><VisualState x:Name="EventsAvailable" /><VisualState x:Name="EventsEmpty"><VisualState.Setters><Setter TargetName="PART_EventsList" Property="Visibility" Value="Collapsed" /><Setter TargetName="PART_EventsEmpty" Property="Visibility" Value="Visible" /></VisualState.Setters></VisualState></VisualStateGroup>
+                    <VisualStateGroup x:Name="BindingsStates"><VisualState x:Name="BindingsAvailable" /><VisualState x:Name="BindingsEmpty"><VisualState.Setters><Setter TargetName="PART_BindingsList" Property="Visibility" Value="Collapsed" /><Setter TargetName="PART_BindingsEmptyPrompt" Property="Visibility" Value="Visible" /><Setter TargetName="PART_BindingsEmpty" Property="Visibility" Value="Visible" /></VisualState.Setters></VisualState></VisualStateGroup>
+                    <VisualStateGroup x:Name="EventStates"><VisualState x:Name="EventsAvailable" /><VisualState x:Name="EventsEmpty"><VisualState.Setters><Setter TargetName="PART_EventsList" Property="Visibility" Value="Collapsed" /><Setter TargetName="PART_EventsEmptyPrompt" Property="Visibility" Value="Visible" /><Setter TargetName="PART_EventsEmpty" Property="Visibility" Value="Visible" /></VisualState.Setters></VisualState></VisualStateGroup>
                     <VisualStateGroup x:Name="SelectionStates"><VisualState x:Name="Selected" /><VisualState x:Name="NoSelection"><VisualState.Setters><Setter TargetName="PART_BindingsEmpty" Property="Text" Value="Select an element in Inspector." /></VisualState.Setters></VisualState></VisualStateGroup>
                     <VisualStateGroup x:Name="CommonStates"><VisualState x:Name="Normal" /><VisualState x:Name="Disabled"><VisualState.Setters><Setter Property="Opacity" Value="0.6" /></VisualState.Setters></VisualState></VisualStateGroup>
                 </VisualStateManager.VisualStateGroups>
-                <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+                <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
                 <dev:DevToolsSurface Kind="Toolbar"><WrapPanel>
-                    <dev:DevToolsActionButton Name="PART_RecordButton" Label="Start recording" Icon="●" Variant="Primary" Command="{TemplateBinding ToggleRecordingCommand}" />
-                    <dev:DevToolsActionButton Name="PART_ResetButton" Label="Reset" Icon="↺" Command="{TemplateBinding ResetCommand}" />
+                    <dev:DevToolsActionButton Name="PART_RecordButton" Label="Start recording" IconKind="Record" Variant="Primary" Command="{TemplateBinding ToggleRecordingCommand}" />
+                    <dev:DevToolsActionButton Name="PART_ResetButton" Label="Reset" IconKind="Reset" Command="{TemplateBinding ResetCommand}" />
                     <dev:DevToolsTag Name="PART_RecordingTag" Text="IDLE" Margin="4,0" />
                 </WrapPanel></dev:DevToolsSurface>
-                <dev:DevToolsSurface Grid.Row="1" Kind="Panel" Heading="Active bindings" IndicatorBrush="{DynamicResource DevTools.Accent}" Margin="8,8,8,4" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
-                    <Grid>
-                        <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
-                        <TextBlock Text="{TemplateBinding SelectedElementName}" ToolTip="{TemplateBinding SelectedElementName}" Style="{StaticResource DevTools.MonoText}" FontSize="11" TextTrimming="CharacterEllipsis" Margin="4,0,4,8" />
-                        <ListBox Name="PART_BindingsList" Grid.Row="1" Style="{StaticResource DevTools.BindingsList}" ItemsSource="{TemplateBinding BindingsSource}" ItemTemplate="{TemplateBinding BindingItemTemplate}" automation:AutomationProperties.Name="Active bindings" />
-                        <TextBlock Name="PART_BindingsEmpty" Grid.Row="1" Text="No active bindings." Style="{StaticResource DevTools.MutedText}" TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" Margin="12" Visibility="Collapsed" />
-                    </Grid>
-                </dev:DevToolsSurface>
-                <dev:DevToolsSurface Grid.Row="2" Margin="8,4,8,8" Padding="12,8,12,12" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
-                    <Grid>
-                        <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
-                        <Grid Margin="0,0,0,8"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                            <TextBlock Text="EVENT LOG" Style="{StaticResource DevTools.Eyebrow}" /><dev:DevToolsTag Name="PART_EventCount" Grid.Column="1" Text="{Binding EventCount, RelativeSource={RelativeSource TemplatedParent}}" Foreground="{DynamicResource DevTools.Info}" />
+                <dev:DevToolsCaptureGrid Grid.Row="1" Margin="12" RowSpacing="10" ColumnSpacing="10">
+                    <dev:DevToolsSurface Kind="Panel" Heading="Active bindings" IndicatorBrush="{DynamicResource DevTools.Accent}" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
+                        <Grid>
+                            <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+                            <TextBlock Text="{TemplateBinding SelectedElementName}" ToolTip="{TemplateBinding SelectedElementName}" Style="{StaticResource DevTools.MonoText}" FontSize="11" TextTrimming="CharacterEllipsis" Margin="4,0,4,8" />
+                            <ListBox Name="PART_BindingsList" Grid.Row="1" Style="{StaticResource DevTools.BindingsList}" ItemsSource="{TemplateBinding BindingsSource}" ItemTemplate="{TemplateBinding BindingItemTemplate}" automation:AutomationProperties.Name="Active bindings" />
+                            <ContentControl Name="PART_BindingsEmptyPrompt" Grid.Row="1" Style="{StaticResource DevTools.EmptyMessage}" Tag="{x:Static dev:DevToolsIconKind.Link}" Visibility="Collapsed">
+                                <TextBlock Name="PART_BindingsEmpty" Text="No active bindings." Style="{StaticResource DevTools.MutedText}" TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" Visibility="Collapsed" />
+                            </ContentControl>
                         </Grid>
-                        <Border Grid.Row="1" BorderBrush="{DynamicResource DevTools.BorderSubtle}" BorderThickness="0,1,0,0" Padding="16,8,16,4">
-                            <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="90" /><ColumnDefinition Width="110" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                                <TextBlock Text="TIME" Style="{StaticResource DevTools.Eyebrow}" /><TextBlock Grid.Column="1" Text="KIND" Style="{StaticResource DevTools.Eyebrow}" /><TextBlock Grid.Column="2" Text="TARGET / SOURCE" Style="{StaticResource DevTools.Eyebrow}" TextTrimming="CharacterEllipsis" />
+                    </dev:DevToolsSurface>
+                    <dev:DevToolsSurface Padding="12,8,12,12" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
+                        <Grid>
+                            <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+                            <Grid Margin="0,0,0,8"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                <TextBlock Text="Binding events" Style="{StaticResource DevTools.PaneTitle}" /><dev:DevToolsTag Name="PART_EventCount" Grid.Column="1" Text="{Binding EventCount, RelativeSource={RelativeSource TemplatedParent}}" Foreground="{DynamicResource DevTools.Info}" />
                             </Grid>
-                        </Border>
-                        <ListBox Name="PART_EventsList" Grid.Row="2" Style="{StaticResource DevTools.BindingsList}" ItemsSource="{TemplateBinding EventsSource}" ItemTemplate="{TemplateBinding EventItemTemplate}" automation:AutomationProperties.Name="Binding events" />
-                        <TextBlock Name="PART_EventsEmpty" Grid.Row="2" Text="No binding events recorded." Style="{StaticResource DevTools.MutedText}" TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" Margin="12" Visibility="Collapsed" />
-                    </Grid>
-                </dev:DevToolsSurface>
+                            <Border Grid.Row="1" BorderBrush="{DynamicResource DevTools.BorderSubtle}" BorderThickness="0,1,0,0" Padding="16,8,16,4">
+                                <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="90" /><ColumnDefinition Width="110" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                    <TextBlock Text="TIME" Style="{StaticResource DevTools.Eyebrow}" /><TextBlock Grid.Column="1" Text="KIND" Style="{StaticResource DevTools.Eyebrow}" /><TextBlock Grid.Column="2" Text="TARGET / SOURCE" Style="{StaticResource DevTools.Eyebrow}" TextTrimming="CharacterEllipsis" />
+                                </Grid>
+                            </Border>
+                            <ListBox Name="PART_EventsList" Grid.Row="2" Style="{StaticResource DevTools.BindingsList}" ItemsSource="{TemplateBinding EventsSource}" ItemTemplate="{TemplateBinding EventItemTemplate}" automation:AutomationProperties.Name="Binding events" />
+                            <ContentControl Name="PART_EventsEmptyPrompt" Grid.Row="2" Style="{StaticResource DevTools.EmptyMessage}" Tag="{x:Static dev:DevToolsIconKind.Clock}" Visibility="Collapsed">
+                                <TextBlock Name="PART_EventsEmpty" Text="No binding events recorded." Style="{StaticResource DevTools.MutedText}" TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" Visibility="Collapsed" />
+                            </ContentControl>
+                        </Grid>
+                    </dev:DevToolsSurface>
+                </dev:DevToolsCaptureGrid>
             </Grid>
         </ControlTemplate></Setter>
     </Style>

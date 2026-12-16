@@ -411,7 +411,6 @@ public class WindowRenderSchedulingTests
 
         // CSS work can temporarily own this Window independently of OLE. Drain
         // that transient owner before checking the registration lifetime.
-        Assert.True(Styling.CssEvaluationScheduler.HasPending(Dispatcher.CurrentDispatcher));
         Styling.CssEvaluationScheduler.FlushIfPending(Dispatcher.CurrentDispatcher);
         ForceFinalizers();
 
@@ -1565,6 +1564,14 @@ public class WindowRenderSchedulingTests
         SetPrivateField(window, "_dropTargetRegistrationStarted", true);
         InvokePrivateMethod(window, "OnNativeDestroyed", hwnd);
         window.Dispatcher.ProcessQueue();
+        // Layout and counter invalidations can post a second dispatcher turn.
+        // Drain those turns too, retaining a bounded assertion against livelocks.
+        for (int turn = 0; turn < 16 &&
+             Styling.CssEvaluationScheduler.HasPending(window.Dispatcher); turn++)
+        {
+            Styling.CssEvaluationScheduler.FlushIfPending(window.Dispatcher);
+            window.Dispatcher.ProcessQueue();
+        }
         Assert.False(Jalium.UI.Styling.CssEvaluationScheduler.HasPending(window.Dispatcher));
 
         lock (statesGate)

@@ -59,6 +59,84 @@ public class TemplateBindingPrecedenceTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void ClearingALocalOverridePreservesTheTemplateBinding(bool deferred)
+    {
+        var (parent, child) = CreateTemplatedControl("First", deferred);
+        var expression = BindingOperations.GetBindingExpressionBase(child, TextBlock.TextProperty);
+        Assert.NotNull(expression);
+        child.Text = "Local";
+        parent.Tag = "Second";
+        Assert.Equal("Local", child.Text);
+
+        child.ClearValue(TextBlock.TextProperty);
+
+        Assert.Equal("Second", child.Text);
+        Assert.False(child.HasLocalValue(TextBlock.TextProperty));
+        Assert.Same(expression, BindingOperations.GetBindingExpressionBase(child, TextBlock.TextProperty));
+        Assert.Equal(BaseValueSource.ParentTemplate,
+            DependencyPropertyHelper.GetValueSource(child, TextBlock.TextProperty).BaseValueSource);
+        parent.Tag = "Third";
+        Assert.Equal("Third", child.Text);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ExplicitClearBindingRemovesTheTemplateExpressionAndItsValue(bool deferred)
+    {
+        var (parent, child) = CreateTemplatedControl("First", deferred);
+
+        BindingOperations.ClearBinding(child, TextBlock.TextProperty);
+
+        Assert.Null(BindingOperations.GetBindingExpressionBase(child, TextBlock.TextProperty));
+        Assert.Equal(string.Empty, child.Text);
+        Assert.Equal(BaseValueSource.Default,
+            DependencyPropertyHelper.GetValueSource(child, TextBlock.TextProperty).BaseValueSource);
+        parent.Tag = "Second";
+        Assert.Equal(string.Empty, child.Text);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void ClearingLocalValuesPreservesStandaloneTemplateBindings(int declaration)
+    {
+        var parent = new Control { Tag = "First" };
+        var child = new TextBlock();
+        child.SetTemplatedParent(parent);
+        if (declaration == 0)
+            child.SetTemplateBinding(TextBlock.TextProperty, FrameworkElement.TagProperty);
+        else if (declaration == 1)
+            child.SetBinding(TextBlock.TextProperty, new DeferredTemplateBinding(nameof(FrameworkElement.Tag)));
+        else
+            child.SetBinding(TextBlock.TextProperty, new Binding(nameof(FrameworkElement.Tag))
+            {
+                RelativeSource = RelativeSource.TemplatedParent,
+                TemplateSourceProperty = FrameworkElement.TagProperty,
+                Mode = BindingMode.OneWay,
+            });
+        var expression = BindingOperations.GetBindingExpressionBase(child, TextBlock.TextProperty);
+        Assert.Equal("First", child.Text);
+        child.Text = "Local";
+        parent.Tag = "Second";
+        Assert.Equal("Local", child.Text);
+
+        child.ClearValue(TextBlock.TextProperty);
+
+        Assert.Equal("Second", child.Text);
+        Assert.Same(expression, BindingOperations.GetBindingExpressionBase(child, TextBlock.TextProperty));
+        Assert.Equal(BaseValueSource.ParentTemplate,
+            DependencyPropertyHelper.GetValueSource(child, TextBlock.TextProperty).BaseValueSource);
+        BindingOperations.ClearBinding(child, TextBlock.TextProperty);
+        Assert.Equal(string.Empty, child.Text);
+        parent.Tag = "Third";
+        Assert.Equal(string.Empty, child.Text);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void InheritedContextRefresh_ReplacesCurrentValue(bool deferred)
     {
         var value = new string('a', 4);

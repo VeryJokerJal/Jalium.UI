@@ -40,10 +40,10 @@ internal sealed class DevToolsOverlay
     private float _rippleProgress; // 0-1, ripple expansion progress
     private bool _isRippling;
 
-    // Glow effect parameters - signal amber (#FFB22E) normalized to 0..1
-    private const float GlowColorR = 1.0f;
-    private const float GlowColorG = 0.698f;
-    private const float GlowColorB = 0.18f;
+    // The native effect consumes normalized RGB, the managed renderer uses the same brush color.
+    private static readonly float GlowColorR = DevToolsTheme.AccentColor.R / 255f;
+    private static readonly float GlowColorG = DevToolsTheme.AccentColor.G / 255f;
+    private static readonly float GlowColorB = DevToolsTheme.AccentColor.B / 255f;
     private const float StrokeWidth = 2.0f;   // Thinner base stroke
     private const float TrailLength = 0.44f;  // 24% of perimeter (increased by 20%)
     private const float DimOpacity = 0.35f;   // Slightly less dimming
@@ -446,68 +446,43 @@ internal sealed class DevToolsOverlay
     {
         if (_highlightedElement == null) return;
 
-        // Get element type name
-        var typeName = _highlightedElement.GetType().Name;
-
-        // Create formatted text for type name (blue accent color)
-        var typeText = new FormattedText(typeName, "Bahnschrift SemiBold", 11)
+        var typeText = new FormattedText(_highlightedElement.GetType().Name, FrameworkElement.DefaultFontFamilyName, 12)
         {
-            Foreground = new SolidColorBrush(DevToolsTheme.AccentColor)
+            Foreground = DevToolsTheme.TextPrimary,
+            FontWeight = FontWeights.SemiBold.ToOpenTypeWeight(),
+        };
+        var sizeText = new FormattedText($"{elementBounds.Width:F0} × {elementBounds.Height:F0}", ThemeManager.CurrentMonospaceFontFamily, 11)
+        {
+            Foreground = DevToolsTheme.Accent,
         };
         TextMeasurement.MeasureText(typeText);
-
-        // Create formatted text for size (white). elementBounds is the on-screen
-        // axis-aligned bounding box (GetRenderBounds), so this is the real size the
-        // user sees — it equals the element's layout ActualWidth/Height only when no
-        // ancestor scales/rotates it, and reports the AABB for a rotated element.
-        var sizeText = new FormattedText($"{elementBounds.Width:F0} × {elementBounds.Height:F0}", ThemeManager.CurrentMonospaceFontFamily, 10)
-        {
-            Foreground = new SolidColorBrush(DevToolsTheme.TextSecondaryColor)
-        };
         TextMeasurement.MeasureText(sizeText);
 
-        // Calculate panel dimensions
-        double panelWidth = Math.Max(typeText.Width, sizeText.Width) + 16;
-        double panelHeight = typeText.Height + sizeText.Height + 10;
+        const double padding = 8;
+        double availableWidth = _targetWindow.RenderSize.Width;
+        double availableHeight = _targetWindow.RenderSize.Height;
+        bool stacked = typeText.Width + sizeText.Width + padding * 4 > availableWidth - 8;
+        double width = stacked ? Math.Max(typeText.Width, sizeText.Width) + padding * 2 : typeText.Width + sizeText.Width + padding * 4;
+        double height = stacked ? typeText.Height + sizeText.Height + 10 : Math.Max(typeText.Height, sizeText.Height) + 10;
+        double x = Math.Clamp(elementBounds.Left, 4, Math.Max(4, availableWidth - width - 4));
+        double y = elementBounds.Bottom + 6;
+        if (y + height > availableHeight - 4)
+            y = Math.Max(4, elementBounds.Top - height - 6);
 
-        // Position panel below or above the element
-        double panelX = elementBounds.X;
-        double panelY = elementBounds.Bottom + 6;
-
-        // If panel would go off screen, place it above
-        if (panelY + panelHeight > _targetWindow.Height)
+        var bounds = new Rect(x, y, width, height);
+        dc.DrawRoundedRectangle(DevToolsTheme.Chrome, new Pen(DevToolsTheme.BorderStrong, 1), bounds, 6, 6);
+        if (stacked)
         {
-            panelY = elementBounds.Y - panelHeight - 6;
+            dc.DrawText(typeText, new Point(x + padding, y + 4));
+            dc.DrawText(sizeText, new Point(x + padding, y + typeText.Height + 5));
         }
-
-        // Adjust horizontal position if needed
-        if (panelX + panelWidth > _targetWindow.Width)
+        else
         {
-            panelX = _targetWindow.Width - panelWidth - 4;
+            double divider = x + typeText.Width + padding * 2;
+            dc.DrawLine(new Pen(DevToolsTheme.BorderStrong, 1), new Point(divider, y + 5), new Point(divider, y + height - 5));
+            dc.DrawText(typeText, new Point(x + padding, y + (height - typeText.Height) / 2));
+            dc.DrawText(sizeText, new Point(divider + padding, y + (height - sizeText.Height) / 2));
         }
-
-        var panelBounds = new Rect(panelX, panelY, panelWidth, panelHeight);
-
-        // Draw premium dark background with subtle blur effect simulation
-        dc.DrawRoundedRectangle(
-            new SolidColorBrush(Color.FromArgb(240, DevToolsTheme.ChromeColor.R, DevToolsTheme.ChromeColor.G, DevToolsTheme.ChromeColor.B)),
-            null,
-            panelBounds,
-            6, 6);
-
-        // Draw subtle amber glow border matching the animation
-        var borderPen = new Pen(new SolidColorBrush(Color.FromArgb(120, DevToolsTheme.AccentColor.R, DevToolsTheme.AccentColor.G, DevToolsTheme.AccentColor.B)), 1);
-        dc.DrawRoundedRectangle(
-            null,
-            borderPen,
-            panelBounds,
-            6, 6);
-
-        // Draw type name
-        dc.DrawText(typeText, new Point(panelX + 8, panelY + 4));
-
-        // Draw size below type name
-        dc.DrawText(sizeText, new Point(panelX + 8, panelY + typeText.Height + 6));
     }
 
     private static bool HasNonZeroMargin(Thickness thickness)
@@ -639,7 +614,6 @@ internal sealed class DevToolsOverlay
         _targetWindow.InvalidateWindow();
     }
 
-    // Ruler palette — a cool cyan/blue with pop.
     private static readonly Color RulerColor         = DevToolsTheme.AccentColor;
     private static readonly Color RulerColorLight    = DevToolsTheme.AccentHoverColor;
     private static readonly Color RulerShadow        = Color.FromArgb(0x60, 0x00, 0x00, 0x00);
@@ -707,7 +681,7 @@ internal sealed class DevToolsOverlay
         // Solid fill + ring.
         dc.DrawEllipse(fill, stroke, p, 5, 5);
         // Inner dark center.
-        dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(0x10, 0x22, 0x35)), null, p, 2, 2);
+        dc.DrawEllipse(DevToolsTheme.Chrome, null, p, 2, 2);
     }
 
     private static void DrawCrossAxes(DrawingContext dc, Point p, Pen pen)
@@ -756,7 +730,7 @@ internal sealed class DevToolsOverlay
             new Rect(rect.X + 1, rect.Y + 2, rect.Width, rect.Height), 6, 6);
         // Background with accent border.
         dc.DrawRoundedRectangle(
-            new SolidColorBrush(Color.FromRgb(0x18, 0x20, 0x2C)),
+            DevToolsTheme.SurfaceAlt,
             new Pen(new SolidColorBrush(accent), 1),
             rect, 6, 6);
         // Text.
@@ -765,7 +739,7 @@ internal sealed class DevToolsOverlay
 
     private static void DrawInlineChip(DrawingContext dc, string text, Point anchor, Color accent)
     {
-        var ft = new FormattedText(text, FrameworkElement.DefaultFontFamilyName, 10)
+        var ft = new FormattedText(text, ThemeManager.CurrentMonospaceFontFamily, 10)
         {
             Foreground = new SolidColorBrush(accent),
         };
@@ -774,7 +748,7 @@ internal sealed class DevToolsOverlay
         double h = ft.Height + 4;
         var rect = new Rect(anchor.X - w / 2, anchor.Y - h / 2, w, h);
         dc.DrawRoundedRectangle(
-            new SolidColorBrush(Color.FromArgb(0xB0, 0x10, 0x18, 0x24)),
+            DevToolsTheme.Chrome,
             null,
             rect, 4, 4);
         dc.DrawText(ft, new Point(rect.X + 5, rect.Y + 2));

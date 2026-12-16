@@ -2848,14 +2848,27 @@ public class DataGrid : MultiSelector, IColumnHeaderHost
         return prop;
     }
 
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026:RequiresUnreferencedCode",
+        Justification = "DataGrid property paths prefer PropertyAccessorRegistry registrations and use the existing cached reflection fallback only for unregistered runtime item types.")]
+    internal static bool TryReadPropertyValue(object source, string name, out object? value)
+    {
+        var type = source.GetType();
+        if (PropertyAccessorRegistry.TryGet(type, name, out var accessor))
+        {
+            value = accessor(source);
+            return true;
+        }
+
+        return PropertyAccessorRegistry.TryReadProperty(source, name, out value, GetCachedProperty(type, name));
+    }
+
     private static object? GetPropertyValue(object obj, string propertyPath)
     {
-        var current = obj;
+        object? current = obj;
         foreach (var part in propertyPath.Split('.'))
         {
-            if (current == null) return null;
-            var prop = GetCachedProperty(current.GetType(), part);
-            current = prop?.GetValue(current);
+            if (current == null || !TryReadPropertyValue(current, part, out current))
+                return null;
         }
         return current;
     }
@@ -7113,17 +7126,17 @@ public abstract class DataGridColumn : DependencyObject
         object? current = item;
         foreach (var part in binding.Path.CachedPathSegments)
         {
-            if (current == null)
+            if (current == null || !DataGrid.TryReadPropertyValue(current, part, out current))
             {
                 return null;
             }
-
-            current = DataGrid.GetCachedProperty(current.GetType(), part)?.GetValue(current);
         }
 
         return current;
     }
 
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026:RequiresUnreferencedCode",
+        Justification = "DataGrid binding writes use PropertyAccessorRegistry typed setters when registered and retain the existing reflection fallback for unregistered runtime item types.")]
     protected static bool SetBindingValue(BindingBase? bindingBase, object item, object? value)
     {
         if (bindingBase is not Binding binding || binding.Path == null ||
@@ -7141,7 +7154,10 @@ public abstract class DataGridColumn : DependencyObject
                 return false;
             }
 
-            target = DataGrid.GetCachedProperty(target.GetType(), parts[index])?.GetValue(target);
+            if (!DataGrid.TryReadPropertyValue(target, parts[index], out target))
+            {
+                return false;
+            }
         }
 
         if (target == null)
@@ -7149,21 +7165,29 @@ public abstract class DataGridColumn : DependencyObject
             return false;
         }
 
-        var property = DataGrid.GetCachedProperty(target.GetType(), parts[^1]);
-        if (property?.CanWrite != true)
-        {
-            return false;
-        }
+        var propertyName = parts[^1];
+        PropertyAccessorRegistry.TryGetSetter(target.GetType(), propertyName, out var setter, out var setterType);
+        var property = DataGrid.GetCachedProperty(target.GetType(), propertyName);
 
         try
         {
-            var converted = BindingValueCoercion.Coerce(value, property.PropertyType, CultureInfo.CurrentCulture);
-            if (converted != null && !property.PropertyType.IsInstanceOfType(converted))
+            var converted = value;
+            var targetType = setterType ?? (property?.CanWrite == true ? property.PropertyType : null);
+            if (targetType != null)
             {
-                return false;
+                converted = BindingValueCoercion.Coerce(value, targetType, CultureInfo.CurrentCulture);
+                if (converted != null && !targetType.IsInstanceOfType(converted))
+                {
+                    return false;
+                }
             }
-            property.SetValue(target, converted);
-            return true;
+
+            if (setter != null)
+            {
+                setter(target, converted);
+                return true;
+            }
+            return PropertyAccessorRegistry.TryWriteProperty(target, propertyName, converted);
         }
         catch (Exception exception) when (exception is InvalidCastException or FormatException or ArgumentException)
         {
@@ -7255,18 +7279,17 @@ public abstract class DataGridBoundColumn : DataGridColumn
     {
         if (Binding is not Binding binding || binding.Path == null) return null;
 
-        var current = item;
+        object? current = item;
         foreach (var part in binding.Path.CachedPathSegments)
         {
-            if (current == null) return null;
-            var prop = DataGrid.GetCachedProperty(current.GetType(), part);
-            current = prop?.GetValue(current);
+            if (current == null || !DataGrid.TryReadPropertyValue(current, part, out current))
+                return null;
         }
         return current;
     }
 
     /// <summary>
-    /// Writes a value back to the data item using the column's Binding.Path via reflection.
+    /// Writes a value back to the data item using the column's Binding.Path.
     /// </summary>
     /// <param name="dataItem">The data item to write to.</param>
     /// <param name="value">The value to set.</param>

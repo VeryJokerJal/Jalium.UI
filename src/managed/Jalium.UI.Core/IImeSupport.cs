@@ -18,18 +18,18 @@ namespace Jalium.UI;
 /// selected they identify its active end and opposite anchor respectively.
 /// </para>
 /// </remarks>
-internal readonly record struct ImeSurroundingTextSnapshot(
+public readonly record struct ImeSurroundingTextSnapshot(
     string Text,
     int CursorIndex,
     int AnchorIndex);
 
 /// <summary>The first visual line of a UTF-16 range, in element-local DIPs.</summary>
-internal readonly record struct ImeTextRangeGeometry(Rect Rectangle, int Start, int Length);
+public readonly record struct ImeTextRangeGeometry(Rect Rectangle, int Start, int Length);
 
 /// <summary>
 /// Interface for elements that support IME (Input Method Editor) input.
 /// </summary>
-internal interface IImeSupport
+public interface IImeSupport
 {
     /// <summary>
     /// Gets whether the element currently accepts IME composition input.

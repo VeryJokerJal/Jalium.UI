@@ -30,7 +30,6 @@ public class Reference : MarkupExtension
     public string? Name { get; set; }
 
     [RequiresUnreferencedCode("The MarkupExtension contract permits services that resolve user supplied types.")]
-    [RequiresDynamicCode("The MarkupExtension contract permits services that construct runtime supplied types.")]
     public override object? ProvideValue(IServiceProvider serviceProvider)
     {
         ArgumentNullException.ThrowIfNull(serviceProvider);

@@ -22,6 +22,8 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
 {
     internal CssXmlIdentity.Metadata? CssMarkupMetadata;
     internal CssNode? CssStyleNode;
+    internal Dictionary<DynamicResourceBindingOperations.SubscriptionKey, DynamicResourceBindingOperations.DynamicResourceSubscription>? DynamicResourceSubscriptions;
+    internal DynamicResourceBindingOperations.DynamicResourceTargetRegistration? DynamicResourceRegistration;
 
     private static readonly ConditionalWeakTable<
         Jalium.UI.Threading.Dispatcher,
@@ -613,6 +615,8 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
             return element;
         }
 
+        ApplyPendingStyleTemplate();
+
         // Compiled templates keep every named object in their instance scope,
         // including nonvisual ColumnDefinitions and content projected into named
         // regions. A visual-tree-only part walk cannot discover those objects.
@@ -1010,7 +1014,7 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
             if (_resources == null)
             {
                 _resources = new ResourceDictionary();
-                _resources.Changed += OnLocalResourcesDictionaryChanged;
+                ResourceDictionaryChangedEventManager.AddHandler(_resources, OnLocalResourcesDictionaryChanged);
                 Diagnostics.ResourceDictionaryDiagnosticsStore.RegisterOwner(
                     _resources,
                     this,
@@ -1025,16 +1029,21 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
             {
                 if (_resources != null)
                 {
-                    _resources.Changed -= OnLocalResourcesDictionaryChanged;
+                    ResourceDictionaryChangedEventManager.RemoveHandler(_resources, OnLocalResourcesDictionaryChanged);
                     Diagnostics.ResourceDictionaryDiagnosticsStore.UnregisterOwner(_resources, this);
                 }
 
                 _resources = value ?? new ResourceDictionary();
-                _resources.Changed += OnLocalResourcesDictionaryChanged;
+                ResourceDictionaryChangedEventManager.AddHandler(_resources, OnLocalResourcesDictionaryChanged);
                 Diagnostics.ResourceDictionaryDiagnosticsStore.RegisterOwner(
                     _resources,
                     this,
                     Diagnostics.ResourceDictionaryOwnerKind.FrameworkElement);
+                // Replacing a dictionary does not mutate either dictionary's
+                // entries, but cached lookups in this scope must see the new one.
+                // This advances lookup generations; it does not broadcast to
+                // or re-evaluate unrelated resource owners.
+                ResourceLookup.InvalidateResourceCache();
                 OnResourcesChanged();
             }
         }
@@ -2528,6 +2537,12 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
     private Style? _appliedExplicitStyle;
     private Style? _pendingExplicitStyle;
 
+    internal bool IsUpdatingStyleStack => _updatingStyleStack;
+
+    internal virtual void ApplyPendingStyleTemplate()
+    {
+    }
+
     private void UpdateStyleStack(Style? oldExplicit, Style? newExplicit)
     {
         if (!_styleStackInitialized)
@@ -2557,6 +2572,8 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
             _styleStackRefreshPending = false;
             _pendingExplicitStyle = null;
         }
+
+        ApplyPendingStyleTemplate();
     }
 
     private void UpdateStyleStackCore(Style? oldExplicit, Style? newExplicit)

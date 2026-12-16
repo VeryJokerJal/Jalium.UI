@@ -52,13 +52,22 @@ public class DevToolsBreadcrumb : ItemsControl
     public static readonly DependencyProperty NavigateCommandProperty = DependencyProperty.Register(nameof(NavigateCommand), typeof(ICommand), typeof(DevToolsBreadcrumb), new PropertyMetadata(null));
     private static readonly DependencyPropertyKey ItemMaxWidthPropertyKey = DependencyProperty.RegisterReadOnly(nameof(ItemMaxWidth), typeof(double), typeof(DevToolsBreadcrumb), new PropertyMetadata(double.PositiveInfinity));
     public static readonly DependencyProperty ItemMaxWidthProperty = ItemMaxWidthPropertyKey.DependencyProperty;
+    private static readonly DependencyPropertyKey IsLongPathPropertyKey = DependencyProperty.RegisterReadOnly(
+        nameof(IsLongPath), typeof(bool), typeof(DevToolsBreadcrumb), new PropertyMetadata(false));
+    public static readonly DependencyProperty IsLongPathProperty = IsLongPathPropertyKey.DependencyProperty;
+    public bool IsLongPath => (bool)GetValue(IsLongPathProperty)!;
     public static readonly RoutedEvent NavigationRequestedEvent = EventManager.RegisterRoutedEvent(nameof(NavigationRequested), RoutingStrategy.Bubble, typeof(EventHandler<DevToolsBreadcrumbNavigationEventArgs>), typeof(DevToolsBreadcrumb));
     public ICommand? NavigateCommand { get => (ICommand?)GetValue(NavigateCommandProperty); set => SetValue(NavigateCommandProperty, value); }
     public double ItemMaxWidth => (double)GetValue(ItemMaxWidthProperty)!;
     public event EventHandler<DevToolsBreadcrumbNavigationEventArgs> NavigationRequested { add => AddHandler(NavigationRequestedEvent, value); remove => RemoveHandler(NavigationRequestedEvent, value); }
     public override void OnApplyTemplate() { base.OnApplyTemplate(); _defaultCommand.RaiseAvailabilityChanged(); }
     internal override void OnTemplateContentClearing() { base.OnTemplateContentClearing(); _defaultCommand.RaiseAvailabilityChanged(); }
-    protected override void OnItemsChanged(NotifyCollectionChangedEventArgs e) { base.OnItemsChanged(e); _defaultCommand?.RaiseAvailabilityChanged(); }
+    protected override void OnItemsChanged(NotifyCollectionChangedEventArgs e)
+    {
+        base.OnItemsChanged(e);
+        SetValue(IsLongPathPropertyKey, Items.Count > 6);
+        _defaultCommand?.RaiseAvailabilityChanged();
+    }
     private bool CanNavigate(object? parameter)
     {
         if (parameter is not DevToolsBreadcrumbNode { IsCurrent: false } node || !Items.Contains(node) || !node.TryGetTarget(out _) || ItemsHost == null) return false;

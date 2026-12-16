@@ -1,3 +1,5 @@
+using Jalium.UI.Input;
+
 namespace Jalium.UI.Controls.DevTools;
 
 /// <summary>The pages in the standard developer-tools workspace.</summary>
@@ -7,6 +9,11 @@ public enum DevToolsPage { Inspector, Layout, Events, Bindings, Resources, Perfo
 [TemplatePart(Name = "PART_Tabs", Type = typeof(TabControl))]
 public class DevToolsWorkspace : Control
 {
+    public static readonly DependencyProperty TargetTitleProperty = DependencyProperty.Register(
+        nameof(TargetTitle), typeof(string), typeof(DevToolsWorkspace), new PropertyMetadata(string.Empty));
+    private static readonly DependencyPropertyKey IsNavigationCompactPropertyKey = DependencyProperty.RegisterReadOnly(
+        nameof(IsNavigationCompact), typeof(bool), typeof(DevToolsWorkspace), new PropertyMetadata(false));
+    public static readonly DependencyProperty IsNavigationCompactProperty = IsNavigationCompactPropertyKey.DependencyProperty;
     public static readonly DependencyProperty SelectedPageProperty = DependencyProperty.Register(
         nameof(SelectedPage), typeof(DevToolsPage), typeof(DevToolsWorkspace),
         new FrameworkPropertyMetadata(DevToolsPage.Inspector, FrameworkPropertyMetadataOptions.BindsTwoWayByDefault, OnSelectedPageChanged),
@@ -29,6 +36,8 @@ public class DevToolsWorkspace : Control
     private static DependencyProperty ContentProperty(string name) => DependencyProperty.Register(name, typeof(object), typeof(DevToolsWorkspace), new PropertyMetadata(null));
 
     public DevToolsPage SelectedPage { get => (DevToolsPage)GetValue(SelectedPageProperty)!; set => SetValue(SelectedPageProperty, value); }
+    public string TargetTitle { get => (string?)GetValue(TargetTitleProperty) ?? string.Empty; set => SetValue(TargetTitleProperty, value); }
+    public bool IsNavigationCompact => (bool)GetValue(IsNavigationCompactProperty)!;
     public object? InspectorContent { get => GetValue(InspectorContentProperty); set => SetValue(InspectorContentProperty, value); }
     public object? LayoutContent { get => GetValue(LayoutContentProperty); set => SetValue(LayoutContentProperty, value); }
     public object? EventsContent { get => GetValue(EventsContentProperty); set => SetValue(EventsContentProperty, value); }
@@ -39,6 +48,29 @@ public class DevToolsWorkspace : Control
     public object? ToolsContent { get => GetValue(ToolsContentProperty); set => SetValue(ToolsContentProperty, value); }
     public object? ReplContent { get => GetValue(ReplContentProperty); set => SetValue(ReplContentProperty, value); }
     public event RoutedEventHandler SelectedPageChanged { add => AddHandler(SelectedPageChangedEvent, value); remove => RemoveHandler(SelectedPageChangedEvent, value); }
+
+    protected override Size MeasureOverride(Size availableSize)
+    {
+        bool compact = availableSize.Width < 940;
+        if (compact != IsNavigationCompact)
+            SetValue(IsNavigationCompactPropertyKey, compact);
+        return base.MeasureOverride(availableSize);
+    }
+
+    protected override void OnPreviewKeyDown(KeyEventArgs e)
+    {
+        base.OnPreviewKeyDown(e);
+        if (e.Handled || !IsEnabled || e.KeyboardModifiers != ModifierKeys.Alt || e.Key is < Key.D1 or > Key.D9)
+            return;
+
+        int index = e.Key - Key.D1;
+        if (_tabs == null || index >= _tabs.Items.Count || _tabs.Items[index] is not TabItem { IsEnabled: true } tab)
+            return;
+
+        SetCurrentValue(SelectedPageProperty, (DevToolsPage)index);
+        tab.Focus();
+        e.Handled = true;
+    }
 
     public override void OnApplyTemplate()
     {

@@ -16,7 +16,7 @@ namespace Jalium.UI.Tests;
 /// </summary>
 // SetDecoder is process-global; serialize with every other decoder-injecting class.
 [Collection("Application")]
-public class SvgEmbeddedImageTests
+public class SvgEmbeddedImageTests : ImageDecoderTestBase
 {
     /// <summary>
     /// A deterministic decoder that ignores the encoded payload and returns a solid

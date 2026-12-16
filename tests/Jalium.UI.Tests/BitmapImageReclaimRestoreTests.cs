@@ -13,7 +13,7 @@ namespace Jalium.UI.Tests;
 /// catalog of images past the bitmap cache made that the steady state.
 /// </summary>
 [Collection("Application")]
-public sealed class BitmapImageReclaimRestoreTests
+public sealed class BitmapImageReclaimRestoreTests : ImageDecoderTestBase
 {
     private sealed class CountingDecoder : INativeImageDecoder
     {

@@ -19,6 +19,12 @@ internal static partial class UiaNativeMethods
     internal static extern nint UiaReturnRawElementProvider(
         nint hwnd, nint wParam, nint lParam, nint el);
 
+    [DllImport("uiautomationcore.dll", ExactSpelling = true)]
+    internal static extern int UiaDisconnectProvider(nint provider);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    internal static extern uint InSendMessageEx(nint reserved);
+
     [DllImport("uiautomationcore.dll", EntryPoint = "UiaHostProviderFromHwnd", CharSet = CharSet.Unicode)]
     internal static extern int UiaHostProviderFromHwnd(nint hwnd, out nint provider);
 

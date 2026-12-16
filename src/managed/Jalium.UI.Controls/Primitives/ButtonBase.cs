@@ -12,6 +12,24 @@ public abstract class ButtonBase : ContentControl, ICommandSource
 {
     private bool _commandCanExecute = true;
 
+    // Register the shared delegates as instance handlers so buttons keep their
+    // existing dispatch order relative to class handlers and app subscriptions.
+    private static readonly (RoutedEvent Event, Delegate Handler)[] s_inputHandlers =
+    [
+        (MouseDownEvent, new MouseButtonEventHandler(static (sender, e) => ((ButtonBase)sender).OnMouseDownHandler(e))),
+        (MouseUpEvent, new MouseButtonEventHandler(static (sender, e) => ((ButtonBase)sender).OnMouseUpHandler(e))),
+        (MouseEnterEvent, new MouseEventHandler(static (sender, e) => ((ButtonBase)sender).OnMouseEnterHandler(e))),
+        (MouseLeaveEvent, new MouseEventHandler(static (sender, e) => ((ButtonBase)sender).OnMouseLeaveHandler(e))),
+        (KeyDownEvent, new KeyEventHandler(static (sender, e) => ((ButtonBase)sender).OnKeyDownHandler(e))),
+        (KeyUpEvent, new KeyEventHandler(static (sender, e) => ((ButtonBase)sender).OnKeyUpHandler(e))),
+        (TouchDownEvent, new RoutedEventHandler(static (sender, e) => ((ButtonBase)sender).OnTouchDownHandler(e))),
+        (TouchMoveEvent, new RoutedEventHandler(static (sender, e) => ((ButtonBase)sender).OnTouchMoveHandler(e))),
+        (TouchUpEvent, new RoutedEventHandler(static (sender, e) => ((ButtonBase)sender).OnTouchUpHandler(e))),
+        (TouchEnterEvent, new RoutedEventHandler(static (sender, e) => ((ButtonBase)sender).OnTouchEnterHandler(e))),
+        (TouchLeaveEvent, new RoutedEventHandler(static (sender, e) => ((ButtonBase)sender).OnTouchLeaveHandler(e))),
+        (LostTouchCaptureEvent, new RoutedEventHandler(static (sender, e) => ((ButtonBase)sender).OnLostTouchCaptureHandler(e))),
+    ];
+
     static ButtonBase()
     {
         FocusableProperty.OverrideMetadata(typeof(ButtonBase), new PropertyMetadata(true));
@@ -155,30 +173,15 @@ public abstract class ButtonBase : ContentControl, ICommandSource
         // TouchHelper.SetIsRippleEnabled(button, false).
         TouchHelper.SetIsRippleEnabled(this, true);
 
-        // Register mouse event handlers
-        AddHandler(MouseDownEvent, new MouseButtonEventHandler(OnMouseDownHandler));
-        AddHandler(MouseUpEvent, new MouseButtonEventHandler(OnMouseUpHandler));
-        AddHandler(MouseEnterEvent, new MouseEventHandler(OnMouseEnterHandler));
-        AddHandler(MouseLeaveEvent, new MouseEventHandler(OnMouseLeaveHandler));
-        AddHandler(KeyDownEvent, new KeyEventHandler(OnKeyDownHandler));
-        AddHandler(KeyUpEvent, new KeyEventHandler(OnKeyUpHandler));
-
-        // Register touch event handlers. Touch is captured per-contact so a
-        // second simultaneous finger on another button still activates that
-        // button; mouse capture is single-slot and would have blocked it.
-        AddHandler(TouchDownEvent, new RoutedEventHandler(OnTouchDownHandler));
-        AddHandler(TouchMoveEvent, new RoutedEventHandler(OnTouchMoveHandler));
-        AddHandler(TouchUpEvent, new RoutedEventHandler(OnTouchUpHandler));
-        AddHandler(TouchEnterEvent, new RoutedEventHandler(OnTouchEnterHandler));
-        AddHandler(TouchLeaveEvent, new RoutedEventHandler(OnTouchLeaveHandler));
-        AddHandler(LostTouchCaptureEvent, new RoutedEventHandler(OnLostTouchCaptureHandler));
+        foreach (var (routedEvent, handler) in s_inputHandlers)
+            AddHandler(routedEvent, handler);
     }
 
     #endregion
 
     #region Input Handling
 
-    private void OnMouseDownHandler(object sender, MouseButtonEventArgs e)
+    private void OnMouseDownHandler(MouseButtonEventArgs e)
     {
         if (!CanRespondToInput()) return;
 
@@ -205,7 +208,7 @@ public abstract class ButtonBase : ContentControl, ICommandSource
         }
     }
 
-    private void OnMouseUpHandler(object sender, MouseButtonEventArgs e)
+    private void OnMouseUpHandler(MouseButtonEventArgs e)
     {
         if (!CanRespondToInput()) return;
 
@@ -227,7 +230,7 @@ public abstract class ButtonBase : ContentControl, ICommandSource
         }
     }
 
-    private void OnMouseEnterHandler(object sender, MouseEventArgs e)
+    private void OnMouseEnterHandler(MouseEventArgs e)
     {
         // ClickMode.Hover fires on mouse-enter. Gate it through CanRespondToInput so a disabled
         // button no longer auto-activates on hover (it previously had no IsEnabled check at all),
@@ -240,7 +243,7 @@ public abstract class ButtonBase : ContentControl, ICommandSource
         OnMouseEnter(e);
     }
 
-    private void OnMouseLeaveHandler(object sender, MouseEventArgs e)
+    private void OnMouseLeaveHandler(MouseEventArgs e)
     {
         OnMouseLeave(e);
     }
@@ -267,7 +270,7 @@ public abstract class ButtonBase : ContentControl, ICommandSource
     private Point _activeTouchDownPosition;
     private bool _touchClickCandidate;
 
-    private void OnTouchDownHandler(object sender, RoutedEventArgs e)
+    private void OnTouchDownHandler(RoutedEventArgs e)
     {
         if (!CanRespondToInput() || e is not TouchEventArgs touchArgs) return;
         if (!TouchHelper.GetIsTouchInteractive(this)) return;
@@ -293,7 +296,7 @@ public abstract class ButtonBase : ContentControl, ICommandSource
         e.Handled = true;
     }
 
-    private void OnTouchMoveHandler(object sender, RoutedEventArgs e)
+    private void OnTouchMoveHandler(RoutedEventArgs e)
     {
         if (e is not TouchEventArgs touchArgs) return;
         if (touchArgs.TouchDevice.Id != _activeTouchId) return;
@@ -313,7 +316,7 @@ public abstract class ButtonBase : ContentControl, ICommandSource
         }
     }
 
-    private void OnTouchUpHandler(object sender, RoutedEventArgs e)
+    private void OnTouchUpHandler(RoutedEventArgs e)
     {
         if (e is not TouchEventArgs touchArgs) return;
         if (touchArgs.TouchDevice.Id != _activeTouchId)
@@ -346,7 +349,7 @@ public abstract class ButtonBase : ContentControl, ICommandSource
         }
     }
 
-    private void OnTouchEnterHandler(object sender, RoutedEventArgs e)
+    private void OnTouchEnterHandler(RoutedEventArgs e)
     {
         if (e is not TouchEventArgs touchArgs) return;
         if (touchArgs.TouchDevice.Id == _activeTouchId)
@@ -356,7 +359,7 @@ public abstract class ButtonBase : ContentControl, ICommandSource
         }
     }
 
-    private void OnTouchLeaveHandler(object sender, RoutedEventArgs e)
+    private void OnTouchLeaveHandler(RoutedEventArgs e)
     {
         if (e is not TouchEventArgs touchArgs) return;
         if (touchArgs.TouchDevice.Id == _activeTouchId)
@@ -366,7 +369,7 @@ public abstract class ButtonBase : ContentControl, ICommandSource
         }
     }
 
-    private void OnLostTouchCaptureHandler(object sender, RoutedEventArgs e)
+    private void OnLostTouchCaptureHandler(RoutedEventArgs e)
     {
         if (e is not TouchEventArgs touchArgs) return;
         if (touchArgs.TouchDevice.Id != _activeTouchId) return;
@@ -377,7 +380,7 @@ public abstract class ButtonBase : ContentControl, ICommandSource
         }
     }
 
-    private void OnKeyDownHandler(object sender, KeyEventArgs e)
+    private void OnKeyDownHandler(KeyEventArgs e)
     {
         if (IsMacOSPopupKeyboardInput(e)) return;
         if (!CanRespondToInput()) return;
@@ -403,7 +406,7 @@ public abstract class ButtonBase : ContentControl, ICommandSource
         }
     }
 
-    private void OnKeyUpHandler(object sender, KeyEventArgs e)
+    private void OnKeyUpHandler(KeyEventArgs e)
     {
         if (IsMacOSPopupKeyboardInput(e)) return;
         if (!CanRespondToInput()) return;

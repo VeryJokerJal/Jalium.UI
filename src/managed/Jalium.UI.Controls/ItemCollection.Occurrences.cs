@@ -12,9 +12,11 @@ internal sealed class ItemOccurrence(object? item, int index)
     internal bool IsAlive => Index >= 0;
 }
 
-internal sealed class ItemOccurrenceChange(Func<ItemOccurrence, ItemOccurrence?> map)
+internal sealed class ItemOccurrenceChange(Func<ItemOccurrence, ItemOccurrence?>? map = null)
 {
-    internal ItemOccurrence? Map(ItemOccurrence? row) => row is null ? null : row.IsAlive ? row : map(row);
+    internal static ItemOccurrenceChange NoTransfers { get; } = new();
+
+    internal ItemOccurrence? Map(ItemOccurrence? row) => row is null ? null : row.IsAlive ? row : map?.Invoke(row);
 }
 
 public sealed partial class ItemCollection
@@ -22,6 +24,9 @@ public sealed partial class ItemCollection
     // Sparse: selecting and querying an occurrence must not allocate every row.
     private Dictionary<int, ItemOccurrence> _occurrences = [];
     internal ulong OccurrenceVersion { get; private set; }
+
+    internal ItemOccurrence? GetExistingOccurrenceAt(int index) =>
+        (uint)index < (uint)Count ? _occurrences.GetValueOrDefault(index) : null;
 
     internal ItemOccurrence? GetOccurrenceAt(int index)
     {
@@ -44,11 +49,12 @@ public sealed partial class ItemCollection
 
     private ItemOccurrenceChange AdvanceOccurrences(NotifyCollectionChangedEventArgs args)
     {
-        OccurrenceVersion++;
+        ulong version = ++OccurrenceVersion;
         var old = _occurrences.Values.ToArray();
-        var transfers = new Dictionary<ItemOccurrence, ItemOccurrence>();
         int removed = args.OldItems?.Count ?? 0, added = args.NewItems?.Count ?? 0;
         bool reset = args.Action == NotifyCollectionChangedAction.Reset;
+        bool remap = false;
+        int liveCount = 0;
         foreach (var row in old)
         {
             int index = row.Index; row.PreviousIndex = index;
@@ -74,12 +80,23 @@ public sealed partial class ItemCollection
                 default: reset = true; break;
             }
             row.Index = index;
+            remap |= index != row.PreviousIndex;
+            if (index >= 0) liveCount++;
         }
-        if (!reset && old.Any(row => row.IsAlive && ((uint)row.Index >= (uint)Count || !SameData(row.Item, GetItemAt(row.Index))))) reset = true;
+        if (!reset)
+        {
+            foreach (var row in old)
+            {
+                if (!row.IsAlive || (uint)row.Index < (uint)Count && SameData(row.Item, GetItemAt(row.Index))) continue;
+                reset = true;
+                break;
+            }
+        }
         if (reset)
         {
             foreach (var row in old) row.Index = -1;
             _occurrences = [];
+            var transfers = new Dictionary<ItemOccurrence, ItemOccurrence>();
             var assigned = new HashSet<ItemOccurrence>();
             return new(row =>
             {
@@ -96,14 +113,28 @@ public sealed partial class ItemCollection
                 return target;
             });
         }
-        _occurrences = old.Where(row => row.IsAlive).ToDictionary(row => row.Index);
+        // Appending entries usually leaves every materialized occurrence at the
+        // same index. Rebuild only if a tracked index moved or was retired.
+        if (remap || version != OccurrenceVersion)
+        {
+            var updated = new Dictionary<int, ItemOccurrence>(liveCount);
+            foreach (var row in old)
+                if (row.IsAlive) updated.Add(row.Index, row);
+            _occurrences = updated;
+        }
         if (args.Action == NotifyCollectionChangedAction.Replace)
-            foreach (var row in old.Where(row => !row.IsAlive))
+        {
+            Dictionary<ItemOccurrence, ItemOccurrence>? transfers = null;
+            foreach (var row in old)
             {
+                if (row.IsAlive) continue;
                 int offset = row.PreviousIndex - args.OldStartingIndex;
-                if ((uint)offset < (uint)added && GetOccurrenceAt(args.NewStartingIndex + offset) is { } replacement) transfers[row] = replacement;
+                if ((uint)offset < (uint)added && GetOccurrenceAt(args.NewStartingIndex + offset) is { } replacement)
+                    (transfers ??= [])[row] = replacement;
             }
-        return new(row => transfers.GetValueOrDefault(row));
+            if (transfers is not null) return new(row => transfers.GetValueOrDefault(row));
+        }
+        return ItemOccurrenceChange.NoTransfers;
     }
 
     private static bool SameData(object? left, object? right) => ReferenceEquals(left, right) ||

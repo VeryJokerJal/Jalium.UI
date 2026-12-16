@@ -10,6 +10,78 @@ namespace Jalium.UI.Tests;
 public sealed class XamlReaderParityTests
 {
     [Fact]
+    public void JalxamlParserPreservesAttributeValuesAndNamespaceScopes()
+    {
+        const string xaml =
+            """
+            <Root xmlns="urn:root" xmlns:p="urn:outer">
+              <p:Outer Plain='hello' Empty="" p:Value='a&amp;b &quot;Q&quot; &#65;&#x42; &unknown;'>
+                <p:Inner p:Value="inner" xmlns:p="urn:inner" />
+                <p:Sibling />
+                <Default xmlns=""><Child /></Default>
+              </p:Outer>
+              <Last />
+            </Root>
+            """;
+
+        using var reader = JalxamlParser.CreateReader(xaml);
+        AssertNextElement("Root", "urn:root");
+        AssertNextElement("Outer", "urn:outer");
+        Assert.Equal("hello", reader.GetAttribute("Plain", string.Empty));
+        Assert.Equal(string.Empty, reader.GetAttribute("Empty"));
+        Assert.Equal("a&b \"Q\" AB &unknown;", reader.GetAttribute("Value", "urn:outer"));
+        AssertNextElement("Inner", "urn:inner");
+        Assert.Equal("inner", reader.GetAttribute("Value", "urn:inner"));
+        AssertNextElement("Sibling", "urn:outer");
+        Assert.Equal(0, reader.AttributeCount);
+        AssertNextElement("Default", string.Empty);
+        AssertNextElement("Child", string.Empty);
+        AssertNextElement("Last", "urn:root");
+
+        void AssertNextElement(string name, string namespaceUri)
+        {
+            do
+            {
+                Assert.True(reader.Read());
+            } while (reader.NodeType != XmlNodeType.Element);
+
+            Assert.Equal(name, reader.LocalName);
+            Assert.Equal(namespaceUri, reader.NamespaceURI);
+        }
+    }
+
+    [Fact]
+    public void JalxamlParserPreservesScopedWhitespaceAndLinePositions()
+    {
+        const string xaml = "<Root>\n  <Plain />\n  <Keep xml:space='preserve'> \t\n" +
+                            "<Reset xml:space='default'>\n  <Inner />\n</Reset> \r\n</Keep>\n  body &lt; 2\n</Root>\n ";
+        using var reader = JalxamlParser.CreateReader(xaml);
+        var lineInfo = Assert.IsAssignableFrom<IXmlLineInfo>(reader);
+
+        AssertNext(XmlNodeType.Element, "Root");
+        AssertNext(XmlNodeType.Element, "Plain");
+        Assert.Equal((2, 3), (lineInfo.LineNumber, lineInfo.LinePosition));
+        AssertNext(XmlNodeType.Element, "Keep");
+        AssertNext(XmlNodeType.SignificantWhitespace, " \t\n");
+        AssertNext(XmlNodeType.Element, "Reset");
+        AssertNext(XmlNodeType.Element, "Inner");
+        Assert.Equal((5, 3), (lineInfo.LineNumber, lineInfo.LinePosition));
+        AssertNext(XmlNodeType.EndElement, "Reset");
+        AssertNext(XmlNodeType.SignificantWhitespace, " \r\n");
+        AssertNext(XmlNodeType.EndElement, "Keep");
+        AssertNext(XmlNodeType.Text, "\n  body < 2\n");
+        AssertNext(XmlNodeType.EndElement, "Root");
+        Assert.False(reader.Read());
+
+        void AssertNext(XmlNodeType kind, string value)
+        {
+            Assert.True(reader.Read());
+            Assert.Equal(kind, reader.NodeType);
+            Assert.Equal(value, kind is XmlNodeType.Element or XmlNodeType.EndElement ? reader.LocalName : reader.Value);
+        }
+    }
+
+    [Fact]
     public void StaticOverloadsHonorParserContextAndXmlReaders()
     {
         const string xaml = "<Grid />";

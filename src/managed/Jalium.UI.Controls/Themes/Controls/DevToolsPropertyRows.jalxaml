@@ -28,7 +28,7 @@
             <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                 <TextBox Name="PART_TextBox" Style="{StaticResource DevTools.TextInput}" FontSize="11" MinHeight="28" IsReadOnly="{TemplateBinding EffectiveIsReadOnly}" FontFamily="{Binding PreviewFontFamily, RelativeSource={RelativeSource AncestorType=dev:DevToolsPropertyRow}}"
                          Text="{Binding EditText, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" automation:AutomationProperties.Name="{TemplateBinding DisplayName}" automation:AutomationProperties.HelpText="{TemplateBinding ErrorText}" />
-                <dev:DevToolsActionButton Name="PART_ActionButton" Grid.Column="1" Label="Aa…" ToolTip="Choose font" Margin="4,0,0,0" Padding="6,2" IsEnabled="{TemplateBinding CanEdit}" automation:AutomationProperties.Name="Choose font"
+                <dev:DevToolsActionButton Name="PART_ActionButton" Grid.Column="1" Label="Font…" IconKind="Text" ToolTip="Choose font" Margin="4,0,0,0" Padding="6,2" IsEnabled="{TemplateBinding CanEdit}" automation:AutomationProperties.Name="Choose font"
                     Visibility="{Binding HasFontDialog, RelativeSource={RelativeSource AncestorType=dev:DevToolsPropertyRow}, Converter={StaticResource DevTools.PropertyEditorVisibility}}"
                     Command="{TemplateBinding ActionCommand}" CommandParameter="{TemplateBinding ActionCommandParameter}" />
             </Grid>
@@ -73,7 +73,7 @@
             <Expander Name="PART_Expander" Background="Transparent" Foreground="{DynamicResource DevTools.TextPrimary}" Padding="0" automation:AutomationProperties.Name="{TemplateBinding DisplayName}">
                 <Expander.Header><Grid>
                     <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                    <Border Width="14" Height="14" CornerRadius="2" Margin="0,0,6,0" BorderThickness="1" BorderBrush="{DynamicResource DevTools.Border}" Background="{Binding PreviewBrush, RelativeSource={RelativeSource AncestorType=dev:DevToolsPropertyRow}}" />
+                    <Border Width="17" Height="17" CornerRadius="4" Margin="0,0,6,0" BorderThickness="1" BorderBrush="{DynamicResource DevTools.Border}" Background="{Binding PreviewBrush, RelativeSource={RelativeSource AncestorType=dev:DevToolsPropertyRow}}" />
                     <TextBlock Name="PART_ColorValue" Grid.Column="1" Text="{Binding ValueText, RelativeSource={RelativeSource AncestorType=PropertyGridEditor}}" Foreground="{DynamicResource DevTools.TextPrimary}" FontSize="11" TextWrapping="Wrap" VerticalAlignment="Center" />
                 </Grid></Expander.Header>
                 <Viewbox Stretch="Uniform" StretchDirection="DownOnly" HorizontalAlignment="Left" Margin="0,6,0,0">
@@ -115,16 +115,16 @@
                 <Border Name="PART_Background" Background="{TemplateBinding Background}" CornerRadius="3" />
                 <Border Name="PART_Hover" Background="{DynamicResource DevTools.AccentSoft}" Visibility="Collapsed" IsHitTestVisible="False" CornerRadius="3" />
                 <Border Name="PART_Selection" BorderBrush="{DynamicResource DevTools.Accent}" BorderThickness="2,0,0,0" Visibility="Collapsed" IsHitTestVisible="False" />
-                <Grid Name="PART_Content" Margin="4">
+                <Grid Name="PART_Content" Margin="4,5">
                     <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                     <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
-                    <Grid Name="PART_NameContainer" Width="{TemplateBinding EffectiveNameColumnWidth}" VerticalAlignment="Top"><TextBlock Name="PART_Name" Text="{TemplateBinding DisplayName}" ToolTip="{TemplateBinding DisplayName}" Foreground="{TemplateBinding NameForeground}" FontSize="11" TextWrapping="Wrap" Margin="0,6,8,4" /></Grid>
+                    <Grid Name="PART_NameContainer" Width="{TemplateBinding EffectiveNameColumnWidth}" VerticalAlignment="Top"><TextBlock Name="PART_Name" Text="{TemplateBinding DisplayName}" ToolTip="{TemplateBinding DisplayName}" Foreground="{TemplateBinding NameForeground}" FontSize="12" TextWrapping="Wrap" Margin="0,6,8,4" /></Grid>
                     <StackPanel Name="PART_Value" Grid.Column="1">
                         <PropertyGridEditor Name="PART_Editor" Property="{TemplateBinding Property}" Owner="{TemplateBinding Owner}" ActionCommand="{TemplateBinding FontDialogCommand}" ActionCommandParameter="{TemplateBinding Model}" Style="{StaticResource DevTools.PropertyEditor}" />
                         <TextBlock Name="PART_Source" Text="{TemplateBinding SourceText}" FontSize="10" Foreground="{DynamicResource DevTools.TextSecondary}" TextWrapping="Wrap" Margin="0,3,0,0" />
                     </StackPanel>
                 </Grid>
-                <Border Name="PART_Focus" BorderBrush="{DynamicResource DevTools.Accent}" BorderThickness="1" CornerRadius="3" Visibility="Collapsed" IsHitTestVisible="False" />
+                <Border Name="PART_Focus" BorderBrush="{DynamicResource DevTools.Accent}" BorderThickness="1" CornerRadius="5" Visibility="Collapsed" IsHitTestVisible="False" />
             </Grid>
         </ControlTemplate></Setter>
     </Style>

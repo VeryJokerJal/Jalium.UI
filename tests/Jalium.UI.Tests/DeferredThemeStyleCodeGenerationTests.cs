@@ -1,5 +1,7 @@
 extern alias sg;
 
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using sg::Jalium.UI.Xaml.SourceGenerator;
 
 namespace Jalium.UI.Tests;
@@ -57,7 +59,7 @@ public sealed class DeferredThemeStyleCodeGenerationTests
         Assert.DoesNotContain("new global::Jalium.UI.Media.SolidColorBrush()", code);
         var lastStyleRegistration = code.LastIndexOf("AddDeferredResource", StringComparison.Ordinal);
         var brushRegistration = code.IndexOf(
-            ".AddDeferredLiteralSolidColorBrush(\"AccentBrush\", 0xFF0078D4u);",
+            ".AddDeferredLiteralSolidColorBrush(__target, \"AccentBrush\", 0xFF0078D4u);",
             StringComparison.Ordinal);
         Assert.True(lastStyleRegistration >= 0 && brushRegistration > lastStyleRegistration);
     }
@@ -78,9 +80,47 @@ public sealed class DeferredThemeStyleCodeGenerationTests
 
         Assert.Contains("AddDeferredResource", code);
         Assert.Contains("SetVisualTree(() =>", code);
-        Assert.Contains(
-            "XamlBuilder.PushParent(__owner, __deferredCtx0)",
-            code);
+
+        var syntax = CSharpSyntaxTree.ParseText(
+            "class GeneratedTemplateProbe { void Build() {" + code + "} }").GetRoot();
+        var setVisualTree = Assert.Single(
+            syntax.DescendantNodes().OfType<InvocationExpressionSyntax>(),
+            static invocation => invocation.Expression is MemberAccessExpressionSyntax member &&
+                member.Name.Identifier.ValueText == "SetVisualTree");
+        var factory = Assert.IsType<ParenthesizedLambdaExpressionSyntax>(
+            Assert.Single(setVisualTree.ArgumentList.Arguments).Expression);
+        var factoryBody = Assert.IsType<BlockSyntax>(factory.Body);
+
+        // Snapshot the deferred build metadata before capturing the factory, then
+        // create another context inside the lambda for every LoadContent call.
+        var freshContext = Assert.Single(factoryBody.Statements.OfType<LocalDeclarationStatementSyntax>());
+        var contextVariable = Assert.Single(freshContext.Declaration.Variables);
+        var createContext = Assert.IsType<InvocationExpressionSyntax>(contextVariable.Initializer!.Value);
+        Assert.Equal(
+            "global::Jalium.UI.Markup.XamlBuilder.CreateTemplateContext",
+            createContext.Expression.ToString());
+        var seedName = Assert.Single(createContext.ArgumentList.Arguments).Expression.ToString();
+        var seed = Assert.Single(
+            syntax.DescendantNodes().OfType<VariableDeclaratorSyntax>(),
+            variable => variable.Identifier.ValueText == seedName);
+        var createSeed = Assert.IsType<InvocationExpressionSyntax>(seed.Initializer!.Value);
+        Assert.Equal(
+            "global::Jalium.UI.Markup.XamlBuilder.CreateTemplateContext",
+            createSeed.Expression.ToString());
+        Assert.Equal("__deferredCtx0", Assert.Single(createSeed.ArgumentList.Arguments).Expression.ToString());
+        Assert.True(seed.SpanStart < setVisualTree.SpanStart);
+
+        var parentScope = Assert.Single(factoryBody.Statements.OfType<ExpressionStatementSyntax>());
+        Assert.Equal(
+            $"global::Jalium.UI.Markup.XamlBuilder.PushParent(__owner, {contextVariable.Identifier.ValueText})",
+            parentScope.Expression.ToString());
+        var guardedBody = Assert.Single(factoryBody.Statements.OfType<TryStatementSyntax>());
+        Assert.True(freshContext.SpanStart < parentScope.SpanStart && parentScope.SpanStart < guardedBody.SpanStart);
+        Assert.NotNull(guardedBody.Finally);
+        var cleanup = Assert.Single(guardedBody.Finally.Block.Statements.OfType<ExpressionStatementSyntax>());
+        Assert.Equal(
+            $"global::Jalium.UI.Markup.XamlBuilder.PopParent({contextVariable.Identifier.ValueText})",
+            cleanup.Expression.ToString());
         Assert.DoesNotContain(
             "XamlBuilder.PushParent(__target, __deferredCtx0)",
             code);

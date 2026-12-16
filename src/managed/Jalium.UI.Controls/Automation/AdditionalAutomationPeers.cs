@@ -1641,11 +1641,37 @@ public sealed class MenuBarItemAutomationPeer : FrameworkElementAutomationPeer, 
         _ => base.GetPatternCore(patternInterface),
     };
 
-    public void Expand() { /* MenuBarItem opens via click */ }
-    public void Collapse() { /* MenuBarItem closes via click */ }
+    public void Expand()
+    {
+        VerifyEnabled();
+        MenuBarItemOwner.OpenMenu();
+    }
+
+    public void Collapse()
+    {
+        VerifyEnabled();
+        MenuBarItemOwner.CloseMenu();
+    }
+
     public ExpandCollapseState ExpandCollapseState
         => MenuBarItemOwner.IsMenuOpen ? ExpandCollapseState.Expanded : ExpandCollapseState.Collapsed;
-    public void Invoke() { /* trigger click */ }
+
+    public void Invoke()
+    {
+        VerifyEnabled();
+        // Follow the header's pointer action. Opening through the owner also
+        // closes sibling menus and preserves its existing flyout/items.
+        if (MenuBarItemOwner.IsMenuOpen)
+            MenuBarItemOwner.CloseMenu();
+        else
+            MenuBarItemOwner.OpenMenu();
+    }
+
+    private void VerifyEnabled()
+    {
+        if (!IsEnabled())
+            throw new InvalidOperationException("Cannot operate a disabled MenuBarItem.");
+    }
 }
 
 /// <summary>

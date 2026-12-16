@@ -15,7 +15,7 @@ namespace Jalium.UI.Tests;
 /// blocked on a network share must not be able to take the page with it.
 /// </remarks>
 [Collection("Application")]
-public sealed class BitmapDecodeSchedulerTests
+public sealed class BitmapDecodeSchedulerTests : ImageDecoderTestBase
 {
     [Fact]
     public void SchedulerRunsAtLeastTwoWorkersSoOneImageCannotOwnThePool()

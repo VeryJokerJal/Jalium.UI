@@ -12,19 +12,19 @@
         <Setter Property="Template"><ControlTemplate TargetType="dev:DevToolsDetailsList"><Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}"><ItemsPresenter Name="PART_ItemsPresenter" /></Border></ControlTemplate></Setter>
     </Style>
     <Style x:Key="DevTools.PropertyGroupHeader" TargetType="dev:DevToolsActionButton">
-        <Setter Property="IsToggle" Value="True" /><Setter Property="MinHeight" Value="0" /><Setter Property="Padding" Value="0,4" /><Setter Property="FontSize" Value="10" /><Setter Property="Margin" Value="8,8,4,1" />
+        <Setter Property="IsToggle" Value="True" /><Setter Property="MinHeight" Value="0" /><Setter Property="Padding" Value="7,5" /><Setter Property="FontSize" Value="12" /><Setter Property="Margin" Value="8,8,4,1" />
         <Setter Property="Template"><ControlTemplate TargetType="dev:DevToolsActionButton">
             <Grid>
                 <VisualStateManager.VisualStateGroups>
-                    <VisualStateGroup Name="AppearanceStates"><VisualState Name="Normal" /><VisualState Name="Hover"><VisualState.Setters><Setter TargetName="PART_Background" Property="Background" Value="{DynamicResource DevTools.ControlHover}" /></VisualState.Setters></VisualState><VisualState Name="Pressed"><VisualState.Setters><Setter TargetName="PART_Background" Property="Background" Value="{DynamicResource DevTools.ControlPressed}" /></VisualState.Setters></VisualState><VisualState Name="Active"><VisualState.Setters><Setter TargetName="PART_Arrow" Property="Text" Value="▾" /></VisualState.Setters></VisualState></VisualStateGroup>
+                    <VisualStateGroup Name="AppearanceStates"><VisualState Name="Normal" /><VisualState Name="Hover"><VisualState.Setters><Setter TargetName="PART_Background" Property="Background" Value="{DynamicResource DevTools.ControlHover}" /></VisualState.Setters></VisualState><VisualState Name="Pressed"><VisualState.Setters><Setter TargetName="PART_Background" Property="Background" Value="{DynamicResource DevTools.ControlPressed}" /></VisualState.Setters></VisualState><VisualState Name="Active"><VisualState.Setters><Setter TargetName="PART_Arrow" Property="Kind" Value="ChevronDown" /></VisualState.Setters></VisualState></VisualStateGroup>
                     <VisualStateGroup Name="CommonStates"><VisualState Name="Enabled" /><VisualState Name="Disabled"><VisualState.Setters><Setter TargetName="PART_Content" Property="Opacity" Value="0.55" /></VisualState.Setters></VisualState></VisualStateGroup>
                     <VisualStateGroup Name="FocusStates"><VisualState Name="Unfocused" /><VisualState Name="Focused"><VisualState.Setters><Setter TargetName="PART_Focus" Property="Visibility" Value="Visible" /></VisualState.Setters></VisualState></VisualStateGroup>
                     <VisualStateGroup Name="IconStates"><VisualState Name="IconHidden" /><VisualState Name="IconVisible" /></VisualStateGroup>
                 </VisualStateManager.VisualStateGroups>
-                <Border Name="PART_Background" Background="Transparent" CornerRadius="3" />
+                <Border Name="PART_Background" Background="{DynamicResource DevTools.SurfaceAlt}" CornerRadius="5" />
                 <Grid Name="PART_Content" Margin="{TemplateBinding Padding}"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                    <TextBlock Name="PART_Arrow" Text="▸" Foreground="{DynamicResource DevTools.TextSecondary}" FontSize="11" Margin="0,0,6,0" VerticalAlignment="Center" />
-                    <Border Grid.Column="1" Width="6" Height="6" CornerRadius="3" Background="{TemplateBinding Foreground}" Margin="0,0,6,0" VerticalAlignment="Center" />
+                    <dev:DevToolsIcon Name="PART_Arrow" Kind="ChevronRight" Foreground="{DynamicResource DevTools.TextSecondary}" Width="13" Height="13" Margin="0,0,6,0" VerticalAlignment="Center" />
+                    <Border Grid.Column="1" Width="3" Height="12" CornerRadius="1.5" Background="{TemplateBinding Foreground}" Margin="0,0,6,0" VerticalAlignment="Center" />
                     <TextBlock Grid.Column="2" Text="{TemplateBinding Label}" Foreground="{DynamicResource DevTools.TextSecondary}" FontSize="{TemplateBinding FontSize}" TextWrapping="Wrap" VerticalAlignment="Center" />
                 </Grid>
                 <Border Name="PART_Focus" BorderBrush="{DynamicResource DevTools.Accent}" BorderThickness="1" CornerRadius="3" Visibility="Collapsed" IsHitTestVisible="False" />
@@ -93,32 +93,46 @@
             </Grid>
         </DataTemplate></Setter>
         <Setter Property="Template"><ControlTemplate TargetType="dev:DevToolsBreadcrumb"><ItemsPresenter /></ControlTemplate></Setter>
+        <Style.Triggers>
+            <Trigger Property="IsLongPath" Value="True"><Setter Property="Template"><ControlTemplate TargetType="dev:DevToolsBreadcrumb">
+                <StackPanel>
+                    <dev:DevToolsActionButton Name="PART_PathToggle" Label="Element ancestry" IconKind="ChevronRight" IsToggle="True" HorizontalAlignment="Left" ToolTip="Show the complete ancestor path" />
+                    <ItemsPresenter Name="PART_ItemsPresenter" Margin="0,4,0,0" Visibility="Collapsed" />
+                </StackPanel>
+                <ControlTemplate.Triggers>
+                    <DataTrigger Binding="{Binding IsActive, ElementName=PART_PathToggle}" Value="True">
+                        <Setter TargetName="PART_ItemsPresenter" Property="Visibility" Value="Visible" />
+                        <Setter TargetName="PART_PathToggle" Property="IconKind" Value="ChevronDown" />
+                    </DataTrigger>
+                </ControlTemplate.Triggers>
+            </ControlTemplate></Setter></Trigger>
+        </Style.Triggers>
     </Style>
-    <SolidColorBrush x:Key="DevTools.BoxMargin" Color="#1AEDA63C" />
-    <SolidColorBrush x:Key="DevTools.BoxBorder" Color="#1AFFB22E" />
-    <SolidColorBrush x:Key="DevTools.BoxPadding" Color="#1A56D98D" />
-    <SolidColorBrush x:Key="DevTools.BoxSize" Color="#1A5FB7CB" />
+    <SolidColorBrush x:Key="DevTools.BoxMargin" Color="#28EDA63C" />
+    <SolidColorBrush x:Key="DevTools.BoxBorder" Color="#30B5A4FF" />
+    <SolidColorBrush x:Key="DevTools.BoxPadding" Color="#2856D98D" />
+    <SolidColorBrush x:Key="DevTools.BoxSize" Color="#305FB7CB" />
     <Style TargetType="dev:DevToolsElementSummary">
         <Setter Property="Foreground" Value="{DynamicResource DevTools.TextPrimary}" />
         <Setter Property="Template"><ControlTemplate TargetType="dev:DevToolsElementSummary">
-            <StackPanel>
+            <StackPanel MaxWidth="{TemplateBinding AvailableTextWidth}">
                 <VisualStateManager.VisualStateGroups>
                     <VisualStateGroup Name="TypeStates"><VisualState Name="TypeVisible" /><VisualState Name="TypeHidden"><VisualState.Setters><Setter TargetName="PART_TypeDeclaration" Property="Visibility" Value="Collapsed" /></VisualState.Setters></VisualState></VisualStateGroup>
                     <VisualStateGroup Name="NameStates"><VisualState Name="NameVisible" /><VisualState Name="NameHidden"><VisualState.Setters><Setter TargetName="PART_ElementName" Property="Visibility" Value="Collapsed" /></VisualState.Setters></VisualState></VisualStateGroup>
                     <VisualStateGroup Name="BaseTypeStates"><VisualState Name="BaseTypeVisible" /><VisualState Name="BaseTypeHidden"><VisualState.Setters><Setter TargetName="PART_BaseTypeContainer" Property="Visibility" Value="Collapsed" /><Setter TargetName="PART_BaseType" Property="Visibility" Value="Collapsed" /></VisualState.Setters></VisualState></VisualStateGroup>
                     <VisualStateGroup Name="StatisticsStates"><VisualState Name="StatisticsVisible" /><VisualState Name="StatisticsHidden"><VisualState.Setters><Setter TargetName="PART_Statistics" Property="Visibility" Value="Collapsed" /></VisualState.Setters></VisualState></VisualStateGroup>
                 </VisualStateManager.VisualStateGroups>
-                <WrapPanel Name="PART_TypeDeclaration" Margin="0,0,0,4" HorizontalSpacing="6" VerticalSpacing="2">
+                <WrapPanel Name="PART_TypeDeclaration" Margin="0,3,0,6" HorizontalSpacing="6" VerticalSpacing="2">
                     <Grid MaxWidth="{TemplateBinding AvailableTextWidth}"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                         <TextBlock Text="class" Foreground="{DynamicResource DevTools.TokenKeyword}" FontSize="12" VerticalAlignment="Top" Margin="0,0,6,0" />
-                        <TextBlock Name="PART_TypeName" Grid.Column="1" Text="{TemplateBinding TypeName}" Foreground="{DynamicResource DevTools.TokenType}" FontSize="12" FontWeight="SemiBold" TextWrapping="Wrap" />
+                        <TextBlock Name="PART_TypeName" Grid.Column="1" Text="{TemplateBinding TypeName}" Foreground="{DynamicResource DevTools.TextPrimary}" FontSize="16" FontWeight="SemiBold" TextWrapping="Wrap" />
                     </Grid>
                     <Grid Name="PART_BaseTypeContainer" MaxWidth="{TemplateBinding AvailableTextWidth}"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                         <TextBlock Text=":" Foreground="{DynamicResource DevTools.TextSecondary}" FontSize="12" VerticalAlignment="Top" Margin="0,0,4,0" />
                         <TextBlock Name="PART_BaseType" Grid.Column="1" Text="{TemplateBinding BaseTypeName}" Foreground="{DynamicResource DevTools.TextSecondary}" FontSize="12" TextWrapping="Wrap" />
                     </Grid>
                 </WrapPanel>
-                <TextBlock Name="PART_ElementName" Text="{TemplateBinding NameText}" Foreground="{DynamicResource DevTools.Accent}" FontSize="11" TextWrapping="Wrap" Margin="0,0,0,6" />
+                <TextBlock Name="PART_ElementName" Text="{TemplateBinding NameText}" Foreground="{DynamicResource DevTools.Accent}" FontFamily="{ThemeResource MonoFontFamily}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,6" />
                 <WrapPanel Name="PART_Statistics">
                     <dev:DevToolsReadout Label="Depth" ValueText="{TemplateBinding DepthText}" ValueBrush="{DynamicResource DevTools.TextPrimary}" FontSize="10" Margin="0,0,12,4" />
                     <dev:DevToolsReadout Label="Children" ValueText="{TemplateBinding ChildrenText}" ValueBrush="{DynamicResource DevTools.TextPrimary}" FontSize="10" Margin="0,0,12,4" />

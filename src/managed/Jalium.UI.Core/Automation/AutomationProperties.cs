@@ -47,6 +47,8 @@ public static class AutomationProperties
                 AutomationProperty.NameProperty,
                 e.OldValue,
                 e.NewValue);
+            if (peer is Peers.SemanticAutomationPeer)
+                (element.VisualParent as UIElement)?.NotifyAutomationStructureChanged();
         }
     }
 
@@ -219,6 +221,8 @@ public static class AutomationProperties
                 AutomationProperty.AutomationIdProperty,
                 e.OldValue,
                 e.NewValue);
+            if (peer is Peers.SemanticAutomationPeer)
+                (element.VisualParent as UIElement)?.NotifyAutomationStructureChanged();
         }
     }
 
@@ -373,8 +377,11 @@ public static class AutomationProperties
 
     private static void OnLabeledByChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
-        if (d is UIElement element && element.GetExistingAutomationPeer() is Peers.MacOSFallbackAutomationPeer peer)
+        if (d is UIElement element && element.GetAutomationPeer() is Peers.SemanticAutomationPeer peer)
+        {
             peer.RaiseAutomationEvent(Peers.AutomationEvents.StructureChanged);
+            (element.VisualParent as UIElement)?.NotifyAutomationStructureChanged();
+        }
     }
 
     #endregion

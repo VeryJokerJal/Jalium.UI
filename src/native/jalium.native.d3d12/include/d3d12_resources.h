@@ -200,7 +200,7 @@ public:
 };
 
 /// DirectWrite text format wrapper.
-class D3D12TextFormat : public TextFormat, public FontUnitMetricsProvider, public FontMathConstantsProvider, public TextFontFeatureProvider, public TextFontFeatureQueryProvider {
+class D3D12TextFormat : public TextFormat, public FontUnitMetricsProvider, public FontMathConstantsProvider, public TextFontFeatureProvider, public TextFontFeatureQueryProvider, public TextFontInkBoundsProvider {
 public:
     D3D12TextFormat(IDWriteFactory* factory,
                     const wchar_t* fontFamily,
@@ -227,6 +227,7 @@ public:
     JaliumResult GetFontMetrics(JaliumTextMetrics* metrics) override;
     JaliumResult GetFontUnitMetrics(JaliumFontUnitMetrics* metrics) override;
     JaliumResult GetFontMathConstants(JaliumFontMathConstants* constants) override;
+    JaliumResult GetFontInkBounds(const wchar_t* text, uint32_t length, JaliumTextRangeMetrics* bounds) override;
     JaliumResult GetFontFeatureSupport(uint32_t tables, const uint32_t* tags, uint32_t count, uint8_t* supported) const override;
 
     JaliumResult HitTestPoint(

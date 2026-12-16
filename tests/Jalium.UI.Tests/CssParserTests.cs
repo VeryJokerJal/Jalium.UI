@@ -84,7 +84,7 @@ public sealed class CssParserTests
     [Fact]
     public void InvalidSelectorInCommaGroup_InvalidatesWholeGroup()
     {
-        var sheet = CssStyleSheet.Parse("Button, ::before { color: red }");
+        var sheet = CssStyleSheet.Parse("Button, TextBlock[attr=] { color: red }");
         Assert.Empty(sheet.Rules);
     }
 

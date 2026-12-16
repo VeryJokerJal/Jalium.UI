@@ -2,9 +2,9 @@
 // JSON-RPC 2.0 transport layer for LSP communication over stdin/stdout streams.
 
 using System.Collections.Concurrent;
-using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using Jalium.UI.Controls.Editor.LanguageServer.JsonRpc;
 using Jalium.UI.Controls.Editor.LanguageServer.Protocol;
 
@@ -14,12 +14,6 @@ namespace Jalium.UI.Controls.Editor.LanguageServer.Client;
 /// Manages a JSON-RPC 2.0 connection over a pair of streams (typically stdin/stdout of a language server process).
 /// Handles message framing (Content-Length headers), request/response correlation, and notification dispatch.
 /// </summary>
-/// <remarks>
-/// Request/response payloads are serialized via reflection-based <see cref="System.Text.Json.JsonSerializer"/>
-/// overloads. Trim/AOT-safe consumers must register a generated <see cref="System.Text.Json.Serialization.JsonSerializerContext"/>.
-/// </remarks>
-[System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("JSON-RPC payload (de)serialization uses reflection-based System.Text.Json overloads.")]
-[System.Diagnostics.CodeAnalysis.RequiresDynamicCode("JSON-RPC payload (de)serialization may use runtime code generation in System.Text.Json.")]
 internal sealed class JsonRpcConnection : IAsyncDisposable
 {
     private readonly Stream _input;
@@ -52,15 +46,11 @@ internal sealed class JsonRpcConnection : IAsyncDisposable
     /// </summary>
     public event Action? ConnectionClosed;
 
-    public JsonRpcConnection(Stream input, Stream output)
+    public JsonRpcConnection(Stream input, Stream output, IJsonTypeInfoResolver? additionalResolver = null)
     {
         _input = input;
         _output = output;
-        _jsonOptions = new JsonSerializerOptions
-        {
-            DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        };
+        _jsonOptions = LspJson.CreateOptions(additionalResolver);
     }
 
     /// <summary>
@@ -109,7 +99,7 @@ internal sealed class JsonRpcConnection : IAsyncDisposable
         var result = await SendRequestAsync(method, @params, ct).ConfigureAwait(false);
         if (result == null || result.Value.ValueKind == JsonValueKind.Null)
             return default;
-        return result.Value.Deserialize<TResult>(_jsonOptions);
+        return LspJson.Deserialize<TResult>(result.Value, _jsonOptions);
     }
 
     /// <summary>
@@ -130,21 +120,18 @@ internal sealed class JsonRpcConnection : IAsyncDisposable
     /// </summary>
     public Task SendCancelNotificationAsync(long requestId, CancellationToken ct = default)
     {
-        return SendNotificationAsync(LspMethods.CancelRequest, new { id = requestId }, ct);
+        return SendNotificationAsync(LspMethods.CancelRequest, new CancelRequestPayload(requestId), ct);
     }
 
     private JsonElement? SerializeParams(object? @params)
     {
         if (@params == null) return null;
-        if (@params is JsonElement je) return je;
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(@params, @params.GetType(), _jsonOptions);
-        using var doc = JsonDocument.Parse(bytes);
-        return doc.RootElement.Clone();
+        return LspJson.Serialize(@params, _jsonOptions);
     }
 
     private async Task WriteMessageAsync(object message, CancellationToken ct)
     {
-        var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(message, message.GetType(), _jsonOptions);
+        var jsonBytes = LspJson.SerializeBytes(message, _jsonOptions);
         await HeaderParser.WriteMessageAsync(_output, jsonBytes, ct).ConfigureAwait(false);
     }
 
@@ -221,7 +208,7 @@ internal sealed class JsonRpcConnection : IAsyncDisposable
 
         if (root.TryGetProperty("error", out var errorElement))
         {
-            var error = errorElement.Deserialize<ResponseError>(_jsonOptions);
+            var error = LspJson.Deserialize<ResponseError>(errorElement, _jsonOptions);
             tcs.TrySetException(new JsonRpcException(
                 error?.Code ?? LspErrorCodes.InternalError,
                 error?.Message ?? "Unknown error",

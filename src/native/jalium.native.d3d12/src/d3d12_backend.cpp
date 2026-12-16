@@ -1,4 +1,5 @@
 #include "d3d12_backend.h"
+#include "d3d12_startup_trace.h"
 #include "d3d12_ink_layer.h"
 #include "d3d12_render_target.h"
 #include "d3d12_resources.h"
@@ -7,6 +8,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cwchar>
+#include <new>
 #include <vector>
 
 #pragma comment(lib, "d3d12.lib")
@@ -89,6 +91,7 @@ bool AdapterDrivesMonitor(IDXGIAdapter1* adapter, HMONITOR monitor)
         return false;
     }
 
+    startup_trace::Scope monitorTrace("D3D12.Device.AdapterDrivesMonitor");
     for (UINT outputIndex = 0;; ++outputIndex) {
         ComPtr<IDXGIOutput> output;
         if (adapter->EnumOutputs(outputIndex, &output) == DXGI_ERROR_NOT_FOUND) {
@@ -204,16 +207,21 @@ void D3D12Backend::ReclaimRetiredGpuResources(uint64_t completedFenceValue) {
 }
 
 void D3D12Backend::ReleasePartialInit() {
+    // Called only before successful publication, with initializationMutex_ held.
     wicFactory_.Reset();
     dwriteFactory_.Reset();
     commandQueue_.Reset();
     device_.Reset();
     dxgiFactory_.Reset();
+    adapterDesc_ = {};
+    adapterDescValid_ = false;
+    initialized_.store(false, std::memory_order_release);
 }
 
 JaliumResult D3D12Backend::GetAdapterInfo(JaliumAdapterInfo* out) const {
     if (!out) return JALIUM_ERROR_INVALID_ARGUMENT;
     *out = JaliumAdapterInfo{};
+    std::lock_guard<std::mutex> lock(initializationMutex_);
     if (!adapterDescValid_) return JALIUM_ERROR_NOT_SUPPORTED;
 
     // DXGI 提供 wchar_t[128]；公共 ABI 则固定使用两字节 UTF-16。
@@ -256,6 +264,7 @@ JaliumResult D3D12Backend::GetAdapterInfo(JaliumAdapterInfo* out) const {
 }
 
 JaliumResult D3D12Backend::CheckDeviceStatus() {
+    std::lock_guard<std::mutex> lock(initializationMutex_);
     if (!device_) return JALIUM_ERROR_DEVICE_LOST;
 
     HRESULT hr = device_->GetDeviceRemovedReason();
@@ -270,7 +279,8 @@ JaliumResult D3D12Backend::SetGpuPreference(JaliumGpuPreference gpuPreference)
         gpuPreference > JALIUM_GPU_PREFERENCE_MINIMUM_POWER) {
         return JALIUM_ERROR_INVALID_ARGUMENT;
     }
-    if (initialized_ || device_) {
+    std::lock_guard<std::mutex> lock(initializationMutex_);
+    if (initialized_.load(std::memory_order_acquire) || device_) {
         return JALIUM_ERROR_INVALID_STATE;
     }
 
@@ -279,13 +289,11 @@ JaliumResult D3D12Backend::SetGpuPreference(JaliumGpuPreference gpuPreference)
     return JALIUM_OK;
 }
 
-bool D3D12Backend::Initialize(void* preferredWindow) {
-    if (initialized_) return true;
-
+void D3D12Backend::ResolveGpuPreferenceForInitialization() {
     // Native-only hosts can still configure adapter selection through the
     // environment. Managed hosts call SetGpuPreference before device creation,
     // so an API request always wins.
-    if (!gpuPreferenceWasSet_) {
+    if (!gpuPreferenceWasSet_ && !device_) {
         // Prefer a discrete/high-performance adapter for native hosts too.
         // Auto used to follow the monitor's scan-out adapter, which pins hybrid
         // systems to an integrated GPU and recreates a TDR-lost device on that
@@ -308,26 +316,72 @@ bool D3D12Backend::Initialize(void* preferredWindow) {
         }
         if (val) free(val);
     }
+}
 
-    if (!CreateD3D12Device(preferredWindow)) {
-        return false;
+JaliumResult D3D12Backend::PrewarmDevice() {
+    startup_trace::Scope prewarmTrace("D3D12.Backend.PrewarmDevice");
+    std::lock_guard<std::mutex> lock(initializationMutex_);
+    if (device_ && commandQueue_) return JALIUM_OK;
+
+    ResolveGpuPreferenceForInitialization();
+    // Auto needs the eventual window's monitor. Explicit WARP has no monitor
+    // affinity, but a failed WARP attempt must also wait for normal first use.
+    if (gpuPreference_ == JALIUM_GPU_PREFERENCE_AUTO && !IsWarpForced()) {
+        return JALIUM_ERROR_NOT_SUPPORTED;
     }
 
-    if (!CreateDWriteFactory()) {
+    try {
+        startup_trace::Scope deviceTrace("D3D12.Backend.CreateDevice");
+        if (CreateD3D12Device(nullptr, true)) return JALIUM_OK;
+    } catch (const std::bad_alloc&) {
         ReleasePartialInit();
-        return false;
-    }
-
-    if (!CreateWICFactory()) {
+        return JALIUM_ERROR_OUT_OF_MEMORY;
+    } catch (...) {
         ReleasePartialInit();
-        return false;
+        return JALIUM_ERROR_INITIALIZATION_FAILED;
     }
 
-    initialized_ = true;
+    ReleasePartialInit();
+    return JALIUM_ERROR_INITIALIZATION_FAILED;
+}
+
+bool D3D12Backend::Initialize(void* preferredWindow) {
+    if (initialized_.load(std::memory_order_acquire)) return true;
+
+    startup_trace::Scope initializeTrace("D3D12.Backend.Initialize");
+    std::lock_guard<std::mutex> lock(initializationMutex_);
+    if (initialized_.load(std::memory_order_acquire)) return true;
+    ResolveGpuPreferenceForInitialization();
+
+    if (!device_ || !commandQueue_) {
+        startup_trace::Scope deviceTrace("D3D12.Backend.CreateDevice");
+        if (!CreateD3D12Device(preferredWindow)) {
+            ReleasePartialInit();
+            return false;
+        }
+    }
+
+    {
+        startup_trace::Scope dwriteTrace("D3D12.Backend.CreateDWriteFactory");
+        if (!CreateDWriteFactory()) {
+            ReleasePartialInit();
+            return false;
+        }
+    }
+
+    {
+        startup_trace::Scope wicTrace("D3D12.Backend.CreateWICFactory");
+        if (!CreateWICFactory()) {
+            ReleasePartialInit();
+            return false;
+        }
+    }
+
+    initialized_.store(true, std::memory_order_release);
     return true;
 }
 
-bool D3D12Backend::CreateD3D12Device(void* preferredWindow) {
+bool D3D12Backend::CreateD3D12Device(void* preferredWindow, bool prewarm) {
     UINT dxgiFactoryFlags = 0;
 
     // DRED (Device Removed Extended Data) for diagnosing device-lost.
@@ -361,7 +415,9 @@ bool D3D12Backend::CreateD3D12Device(void* preferredWindow) {
 #endif
 
     // Create DXGI factory
+    startup_trace::Scope factoryTrace("D3D12.Device.CreateDXGIFactory2");
     HRESULT hr = CreateDXGIFactory2(dxgiFactoryFlags, IID_PPV_ARGS(&dxgiFactory_));
+    factoryTrace.End();
     if (FAILED(hr)) {
         return false;
     }
@@ -372,12 +428,14 @@ bool D3D12Backend::CreateD3D12Device(void* preferredWindow) {
             return false;
         }
 
+        startup_trace::Scope createTrace("D3D12.Device.D3D12CreateDevice.Warp");
         if (!SUCCEEDED(D3D12CreateDevice(
             warpAdapter.Get(),
             D3D_FEATURE_LEVEL_11_0,
             IID_PPV_ARGS(&device_)))) {
             return false;
         }
+        createTrace.End();
 
         // WARP adapter exposes itself as IDXGIAdapter1 too — capture its desc so
         // GetAdapterInfo can report "Microsoft Basic Render Driver / Software"
@@ -430,10 +488,12 @@ bool D3D12Backend::CreateD3D12Device(void* preferredWindow) {
             return false;
         }
 
+        startup_trace::Scope createTrace("D3D12.Device.D3D12CreateDevice.Hardware");
         HRESULT hrCreate = D3D12CreateDevice(
                 adapter,
                 D3D_FEATURE_LEVEL_11_0,
                 IID_PPV_ARGS(&device_));
+        createTrace.End();
         if (!SUCCEEDED(hrCreate)) {
             return false;
         }
@@ -469,6 +529,11 @@ bool D3D12Backend::CreateD3D12Device(void* preferredWindow) {
     if (IsWarpForced() && tryCreateWarpDevice()) {
         selectedStrategy = L"forced-warp";
         OutputDebugStringA("[D3D12Backend] Using forced WARP adapter.\n");
+    }
+
+    if (prewarm && !device_ && !hasExplicitPreference) {
+        // A failed forced-WARP attempt must not bind Auto to the primary monitor.
+        return false;
     }
 
     // Strategy 1: Monitor-associated adapter selection.
@@ -621,7 +686,9 @@ bool D3D12Backend::CreateD3D12Device(void* preferredWindow) {
     queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     queueDesc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
 
+    startup_trace::Scope queueTrace("D3D12.Device.CreateCommandQueue");
     hr = device_->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&commandQueue_));
+    queueTrace.End();
     if (FAILED(hr)) {
         return false;
     }
@@ -649,7 +716,8 @@ bool D3D12Backend::CreateWICFactory() {
 }
 
 RenderTarget* D3D12Backend::CreateRenderTarget(void* hwnd, int32_t width, int32_t height) {
-    if (!initialized_ && !Initialize(hwnd)) {
+    startup_trace::Scope targetTrace("D3D12.CreateRenderTarget.Hwnd");
+    if (!Initialize(hwnd)) {
         return nullptr;
     }
 
@@ -662,7 +730,8 @@ RenderTarget* D3D12Backend::CreateRenderTarget(void* hwnd, int32_t width, int32_
 }
 
 RenderTarget* D3D12Backend::CreateRenderTargetForComposition(void* hwnd, int32_t width, int32_t height) {
-    if (!initialized_ && !Initialize(hwnd)) {
+    startup_trace::Scope targetTrace("D3D12.CreateRenderTarget.Composition");
+    if (!Initialize(hwnd)) {
         return nullptr;
     }
 
@@ -703,14 +772,14 @@ TextFormat* D3D12Backend::CreateTextFormat(
     const wchar_t* fontFamily, float fontSize,
     int32_t fontWeight, int32_t fontStyle)
 {
-    if (!initialized_ && !Initialize()) {
+    if (!Initialize()) {
         return nullptr;
     }
     return new D3D12TextFormat(dwriteFactory_.Get(), fontFamily, fontSize, fontWeight, fontStyle);
 }
 
 Bitmap* D3D12Backend::CreateBitmapFromMemory(const uint8_t* data, uint32_t dataSize) {
-    if (!initialized_ && !Initialize()) {
+    if (!Initialize()) {
         return nullptr;
     }
 
@@ -776,7 +845,7 @@ Bitmap* D3D12Backend::CreateBitmapFromMemory(const uint8_t* data, uint32_t dataS
 }
 
 Bitmap* D3D12Backend::CreateBitmapFromPixels(const uint8_t* pixels, uint32_t width, uint32_t height, uint32_t stride) {
-    if (!initialized_ && !Initialize()) {
+    if (!Initialize()) {
         return nullptr;
     }
     PackedBgraLayout layout{};

@@ -22,6 +22,8 @@ public sealed class IconHelperResourceTests
         Assert.Equal(
             IconGroupResourceState.Present,
             ProbeLoadedFixture(withIcon.Path));
+        Assert.Equal(0, IconHelper.GetExecutableIconGroupId(withoutIcon.Path));
+        Assert.Equal(PeResourceFixture.IconGroupId, IconHelper.GetExecutableIconGroupId(withIcon.Path));
 
         // A missing or otherwise unavailable module handle is deliberately inconclusive.
         // Production keeps the established extraction chain for every inconclusive result.
@@ -141,8 +143,10 @@ public sealed class IconHelperResourceTests
         Assert.Equal(original.Pixels, actual.Pixels);
     }
 
-    private sealed class PeResourceFixture : IDisposable
+    internal sealed class PeResourceFixture : IDisposable
     {
+        public const int IconGroupId = 37;
+
         private PeResourceFixture(string directory, string path)
         {
             Directory = directory;
@@ -161,7 +165,7 @@ public sealed class IconHelperResourceTests
 
             string path = System.IO.Path.Combine(
                 directory,
-                hasIconGroup ? "WithIconGroup.dll" : "WithoutIconGroup.dll");
+                hasIconGroup ? "WithIconGroup.exe" : "WithoutIconGroup.exe");
             File.Copy(typeof(IconHelperResourceTests).Assembly.Location, path);
 
             nint update = BeginUpdateResourceW(path, deleteExistingResources: true);
@@ -178,7 +182,7 @@ public sealed class IconHelperResourceTests
                     byte[] icon = CreateOnePixelIconResource();
                     byte[] group = CreateOnePixelIconGroup(icon.Length);
                     AddResource(update, resourceType: 3, resourceName: 1, icon);
-                    AddResource(update, resourceType: 14, resourceName: 1, group);
+                    AddResource(update, resourceType: 14, resourceName: IconGroupId, group);
                 }
 
                 if (!EndUpdateResourceW(update, discard: false))

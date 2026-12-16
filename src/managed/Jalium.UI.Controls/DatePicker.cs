@@ -201,6 +201,7 @@ public class DatePicker : Control
         _inputRoot = GetTemplateChild("PART_InputRoot") as FrameworkElement;
         if (_textBox is not null)
         {
+            CssPlaceholder.Bind(_textBox, this);
             _textBox.TextChanged += OnInputTextChanged;
             _textBox.LostKeyboardFocus += OnInputLostFocus;
             _textBox.AddHandler(PreviewKeyDownEvent, new KeyEventHandler(OnInputKeyDown));
@@ -255,6 +256,7 @@ public class DatePicker : Control
     {
         if (_textBox is not null)
         {
+            CssPlaceholder.Unbind(_textBox);
             _textBox.TextChanged -= OnInputTextChanged;
             _textBox.LostKeyboardFocus -= OnInputLostFocus;
             _textBox.RemoveHandler(PreviewKeyDownEvent, new KeyEventHandler(OnInputKeyDown));

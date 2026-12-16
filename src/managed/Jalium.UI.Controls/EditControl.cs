@@ -246,10 +246,6 @@ public partial class EditControl : Control, IImeSupport, IEditorViewMetrics, Sty
             new PropertyMetadata(string.Empty, OnTextChanged));
 
     [DevToolsPropertyCategory(DevToolsPropertyCategory.Other)]
-    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026:RequiresUnreferencedCode",
-        Justification = "This static field initializer only registers the OnLanguageChanged callback as a PropertyMetadata delegate token; no reflection runs here. The RequiresUnreferencedCode contract for the actual reflective work is declared at OnLanguageChanged (and its callee EnsureLspIntegration), whose message documents it as the opt-in LSP editor feature that uses System.Text.Json reflection — preserving the LSP/JSON types is the documented responsibility of consumers that enable that feature.")]
-    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("AOT", "IL3050:RequiresDynamicCode",
-        Justification = "This static field initializer only registers the OnLanguageChanged callback as a PropertyMetadata delegate token; no runtime code generation runs here. The RequiresDynamicCode contract is declared at OnLanguageChanged (and its callee EnsureLspIntegration), documented as the opt-in LSP editor feature that uses System.Text.Json runtime code generation; under AOT consumers either avoid that feature or provide a System.Text.Json source-generated context.")]
     public new static readonly DependencyProperty LanguageProperty =
         DependencyProperty.Register(nameof(Language), typeof(string), typeof(EditControl),
             new PropertyMetadata("plaintext", OnLanguageChanged));
@@ -2781,7 +2777,7 @@ public partial class EditControl : Control, IImeSupport, IEditorViewMetrics, Sty
         // Snap the range outward onto grapheme-cluster boundaries so a
         // programmatic selection never begins or ends inside an emoji.
         int snappedStart = SnapGraphemeOffset(start, forward: false);
-        int snappedEnd = SnapGraphemeOffset(start + length, forward: true);
+        int snappedEnd = length == 0 ? snappedStart : SnapGraphemeOffset(start + length, forward: true);
         start = snappedStart;
         length = snappedEnd - snappedStart;
 
@@ -3833,14 +3829,9 @@ public partial class EditControl : Control, IImeSupport, IEditorViewMetrics, Sty
     public void OnImeCompositionStart()
     {
         _isImeComposing = true;
-        _imeCompositionStart = _caret.Offset;
+        _imeCompositionStart = _selection.HasSelection ? _selection.StartOffset : _caret.Offset;
         _imeCompositionString = string.Empty;
         _imeCompositionCursor = 0;
-
-        if (OperatingSystem.IsMacOS())
-            _imeCompositionStart = _selection.HasSelection ? _selection.StartOffset : _caret.Offset;
-        else if (_selection.HasSelection)
-            DeleteSelection();
 
         UpdateImeWindowIfComposing();
         InvalidateEditorView();
@@ -3997,8 +3988,6 @@ public partial class EditControl : Control, IImeSupport, IEditorViewMetrics, Sty
         editor.SetFollowingBottomState(editor.IsAtBottomWithinTolerance());
     }
 
-    [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("LSP activation uses System.Text.Json reflection — opt-in editor feature.")]
-    [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("LSP activation uses System.Text.Json runtime code generation — opt-in editor feature.")]
     private static void OnLanguageChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         if (d is EditControl editor)
@@ -6651,8 +6640,6 @@ public partial class EditControl : Control, IImeSupport, IEditorViewMetrics, Sty
     /// <summary>
     /// Activates the LSP server for the given language asynchronously.
     /// </summary>
-    [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("LSP integration uses System.Text.Json reflection — opt-in editor feature.")]
-    [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("LSP integration uses System.Text.Json runtime code generation — opt-in editor feature.")]
     private void ActivateLspForLanguage(string language)
     {
         if (!LanguageServerRegistry.TryGetConfig(language, out _))
@@ -6667,8 +6654,6 @@ public partial class EditControl : Control, IImeSupport, IEditorViewMetrics, Sty
         _ = _lspIntegration!.ActivateAsync(language);
     }
 
-    [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("LSP integration uses System.Text.Json reflection — opt-in editor feature.")]
-    [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("LSP integration uses System.Text.Json runtime code generation — opt-in editor feature.")]
     private void EnsureLspIntegration()
     {
         if (_lspIntegration != null) return;
@@ -6721,8 +6706,6 @@ public partial class EditControl : Control, IImeSupport, IEditorViewMetrics, Sty
         Dispatcher.BeginInvoke(() => InvalidateEditorView());
     }
 
-    [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("LspFoldingProvider drives JSON-RPC reflection — opt-in editor feature.")]
-    [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("LspFoldingProvider drives JSON-RPC runtime code generation — opt-in editor feature.")]
     internal void SetLspFoldingProvider(LspFoldingProvider provider)
     {
         _lspFoldingStrategy = provider;

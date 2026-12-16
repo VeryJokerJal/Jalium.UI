@@ -7,6 +7,7 @@
 #include <dwrite_3.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+#include <atomic>
 #include <mutex>
 #include <vector>
 
@@ -15,13 +16,16 @@ namespace jalium {
 using Microsoft::WRL::ComPtr;
 
 /// D3D12 rendering backend implementation.
-class D3D12Backend : public IRenderBackend {
+class D3D12Backend : public IRenderBackend, public DevicePrewarmBackend {
 public:
     D3D12Backend();
     ~D3D12Backend() override;
 
     /// Initializes the D3D12 backend.
     bool Initialize(void* preferredWindow = nullptr);
+
+    /// Prepares only the device and queue; factories remain on the first-use thread.
+    JaliumResult PrewarmDevice() override;
 
     // IRenderBackend implementation
     JaliumBackend GetType() const override { return JALIUM_BACKEND_D3D12; }
@@ -64,13 +68,23 @@ public:
                           const void* constants,
                           const void* extraParams, uint32_t extraParamsSize) override;
 
-    // Accessors for internal components
-    ID3D12Device* GetDevice() const { return device_.Get(); }
-    ID3D12CommandQueue* GetCommandQueue() const { return commandQueue_.Get(); }
-    IDWriteFactory5* GetDWriteFactory() const { return dwriteFactory_.Get(); }
-    IDXGIFactory6* GetDXGIFactory() const { return dxgiFactory_.Get(); }
-
-    IWICImagingFactory* GetWICFactory() const { return wicFactory_.Get(); }
+    // Publish resources only after complete initialization. Once published they
+    // remain unchanged for the backend lifetime, which each caller must retain.
+    ID3D12Device* GetDevice() const {
+        return initialized_.load(std::memory_order_acquire) ? device_.Get() : nullptr;
+    }
+    ID3D12CommandQueue* GetCommandQueue() const {
+        return initialized_.load(std::memory_order_acquire) ? commandQueue_.Get() : nullptr;
+    }
+    IDWriteFactory5* GetDWriteFactory() const {
+        return initialized_.load(std::memory_order_acquire) ? dwriteFactory_.Get() : nullptr;
+    }
+    IDXGIFactory6* GetDXGIFactory() const {
+        return initialized_.load(std::memory_order_acquire) ? dxgiFactory_.Get() : nullptr;
+    }
+    IWICImagingFactory* GetWICFactory() const {
+        return initialized_.load(std::memory_order_acquire) ? wicFactory_.Get() : nullptr;
+    }
 
     // ──────────────────────────────────────────────────────────────────
     // Fence-gated GPU-resource graveyard
@@ -95,7 +109,9 @@ public:
     void ReclaimRetiredGpuResources(uint64_t completedFenceValue);
 
 private:
-    bool CreateD3D12Device(void* preferredWindow = nullptr);
+    // These helpers require initializationMutex_; none acquires it recursively.
+    void ResolveGpuPreferenceForInitialization();
+    bool CreateD3D12Device(void* preferredWindow = nullptr, bool prewarm = false);
     bool CreateDWriteFactory();
     bool CreateWICFactory();
     void ReleasePartialInit();
@@ -113,7 +129,8 @@ private:
 
     JaliumGpuPreference gpuPreference_ = JALIUM_GPU_PREFERENCE_AUTO;
     bool gpuPreferenceWasSet_ = false;
-    bool initialized_ = false;
+    mutable std::mutex initializationMutex_;
+    std::atomic<bool> initialized_{false};
 
     /// Cached description of the adapter currently backing <see cref="device_"/>.<br/>
     /// Captured at the end of <see cref="CreateD3D12Device"/> so <see cref="GetAdapterInfo"/>

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Jalium.UI.Interop;
 using Jalium.UI.Media;
 
@@ -6,17 +7,73 @@ namespace Jalium.UI.Controls;
 /// <summary>Shared geometry queries over the same caret positions used by text rendering.</summary>
 internal static class ImeTextGeometry
 {
+    private readonly record struct LayoutKey(RenderContext? Context, string Text, string Family, double Size,
+        int Weight, int Style, int Stretch, FlowDirection Direction, double Width, TextWrapping Wrap,
+        CssInputTextSpacing Spacing, DpiScale Dpi, long FontEpoch);
+
+    private sealed class LayoutCache
+    {
+        private LayoutKey _key;
+        private bool _initialized;
+        private bool _attached;
+        private TextBlock.EditorLayout? _layout;
+
+        internal void Attach(Control owner)
+        {
+            if (_attached) return;
+            _attached = true;
+            owner.Unloaded += (_, _) => Clear();
+        }
+
+        internal TextBlock.EditorLayout? Get(Control owner, LayoutKey key)
+        {
+            if (_initialized && key == _key) return _layout;
+            Clear(); _key = key; _initialized = true;
+            float width = key.Wrap == TextWrapping.NoWrap ? float.PositiveInfinity : (float)key.Width;
+            if (key.Spacing.Active || !TextMeasurement.TryGetVisualLineMetrics(key.Text, key.Family,
+                key.Size, key.Weight, key.Style, width, 0, false, out _))
+                _layout = new TextBlock.EditorLayout(owner, key.Text, key.Width, key.Wrap, TextAlignment.Left, Brushes.Black);
+            return _layout;
+        }
+
+        internal void Clear() { _layout?.Dispose(); _layout = null; _key = default; _initialized = false; }
+    }
+
+    private static readonly ConditionalWeakTable<Control, LayoutCache> CompositionLayouts = new();
+
+    // Native row queries are optional. The same cached fallback supplies paint,
+    // caret, range and hit-test coordinates when the backend omits them.
+    internal static TextBlock.EditorLayout? GetManagedCompositionLayout(Control owner, string text, double maxWidth)
+    {
+        bool finiteWidth = double.IsFinite(maxWidth) && maxWidth < float.MaxValue;
+        var wrap = finiteWidth && owner is TextBox input ? input.TextWrapping : TextWrapping.NoWrap;
+        double width = finiteWidth ? Math.Max(1, maxWidth) : 100000;
+        var key = new LayoutKey(RenderContext.Current, text,
+            owner.FontFamily?.GetRenderingSource(owner) ?? FrameworkElement.DefaultFontFamilyName,
+            owner.FontSize, owner.FontWeight.ToOpenTypeWeight(), owner.FontStyle.ToOpenTypeStyle(),
+            owner.FontStretch.ToOpenTypeStretch(), owner.FlowDirection, width, wrap,
+            CssInputTextSpacing.For(owner), owner.DpiScale, TextMeasurement.FontCacheEpoch);
+        var cache = CompositionLayouts.GetValue(owner, static _ => new());
+        cache.Attach(owner);
+        return cache.Get(owner, key);
+    }
+
+    internal static void ClearCompositionLayout(Control owner)
+    {
+        if (CompositionLayouts.TryGetValue(owner, out var cache)) cache.Clear();
+    }
+
     internal static bool TryGetFormattedRange(string text, int start, int length, Point origin,
         string fontFamily, double fontSize, int fontWeight, int fontStyle, float maxWidth,
         out ImeTextRangeGeometry geometry, Control? owner = null)
     {
         geometry = default;
-        if (owner is not null && CssInputTextSpacing.For(owner).Active)
+        if (owner is not null && GetManagedCompositionLayout(owner, text, maxWidth) is { } layout)
         {
             if (!ImeTextEncoding.TryNormalizeUtf16Range(text, start, length, out start, out length)) return false;
-            using var layout = CssInputTextSpacing.Composition(owner, text, maxWidth, Brushes.Black);
             if (!layout.Range((uint)start, (uint)length, out var box)) return false;
-            geometry = new(new Rect(origin.X + box.X, origin.Y + box.Y, box.Width, box.Height), start, length);
+            geometry = new(new Rect(origin.X + box.X, origin.Y + box.Y, box.Width, box.Height),
+                (int)box.TextPosition, (int)box.Length);
             return true;
         }
         if (!ImeTextEncoding.TryNormalizeUtf16Range(text, start, length, out start, out length) ||
@@ -65,9 +122,8 @@ internal static class ImeTextGeometry
         string fontFamily, double fontSize, int fontWeight, int fontStyle, float maxWidth,
         Func<string, double> measure, Control? owner = null)
     {
-        if (owner is not null && CssInputTextSpacing.For(owner).Active)
+        if (owner is not null && GetManagedCompositionLayout(owner, text, maxWidth) is { } layout)
         {
-            using var layout = CssInputTextSpacing.Composition(owner, text, maxWidth, Brushes.Black);
             layout.Caret((uint)Math.Clamp(index, 0, text.Length), trailing, out var caret);
             return new Rect(origin.X + caret.CaretX, origin.Y + caret.CaretY, 0, Math.Max(1, caret.CaretHeight));
         }
@@ -84,12 +140,10 @@ internal static class ImeTextGeometry
         Func<string, double> measure, bool requireTextBounds, out int index, Control? owner = null)
     {
         index = -1;
-        if (owner is not null && CssInputTextSpacing.For(owner).Active)
+        if (owner is not null && GetManagedCompositionLayout(owner, text, maxWidth) is { } layout)
         {
-            using var layout = CssInputTextSpacing.Composition(owner, text, maxWidth, Brushes.Black);
             var x = point.X - origin.X; var y = point.Y - origin.Y;
-            if (requireTextBounds && (!layout.Range(0, (uint)text.Length, out var bounds) ||
-                x < bounds.X || x > bounds.X + bounds.Width || y < 0 || y >= layout.Height)) return false;
+            if (requireTextBounds && !layout.Contains(new Point(x, y))) return false;
             layout.Hit((float)x, (float)y, out var spacedHit);
             index = ImeTextEncoding.SnapToGraphemeBoundary(text, Math.Clamp((int)spacedHit.TextPosition, 0, text.Length), false);
             return true;

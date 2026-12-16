@@ -91,6 +91,8 @@ public abstract partial class ChartBase
     {
         base.OnPropertyChanged(e);if(!_refreshingChartPresentation&&TemplateRootInternal is not null)RefreshChartPresentation();_plotView?.InvalidateVisual();
     }
+    // The chart template reads the nested tooltip model via string binding paths.
+    [System.Diagnostics.CodeAnalysis.DynamicDependency(System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicProperties, typeof(ChartTooltipInfo))]
     private void RefreshChartPresentation()
     {
         if(_refreshingChartPresentation||TemplateRootInternal is null||RenderSize.Width<=0||RenderSize.Height<=0)return;

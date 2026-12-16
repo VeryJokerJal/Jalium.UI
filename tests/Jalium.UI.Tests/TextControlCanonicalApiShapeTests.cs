@@ -45,12 +45,14 @@ public sealed class TextControlCanonicalApiShapeTests
     public void TextBox_DeclaresSelectionAndLineApisOnTheCorrectOwner()
     {
         Assert.Equal(typeof(TextBoxBase), typeof(TextBox).BaseType);
+        // PlaceholderText is an intentional Jalium extension on each input
+        // owner. Keep the complete declared surface explicit, including it.
         AssertNames(typeof(TextBox).GetFields(DeclaredPublic),
             "CharacterCasingProperty", "MaxLengthProperty", "MaxLinesProperty", "MinLinesProperty",
-            "TextAlignmentProperty", "TextDecorationsProperty", "TextProperty", "TextWrappingProperty");
+            "PlaceholderTextProperty", "TextAlignmentProperty", "TextDecorationsProperty", "TextProperty", "TextWrappingProperty");
         AssertNames(typeof(TextBox).GetProperties(DeclaredPublic),
             "CaretIndex", "CharacterCasing", "LineCount", "MaxLength", "MaxLines", "MinLines",
-            "SelectedText", "SelectionLength", "SelectionStart", "Text", "TextAlignment",
+            "PlaceholderText", "SelectedText", "SelectionLength", "SelectionStart", "Text", "TextAlignment",
             "TextDecorations", "TextWrapping", "Typography");
         AssertMethodNames(typeof(TextBox),
             "Clear", "GetCharacterIndexFromLineIndex", "GetCharacterIndexFromPoint",
@@ -62,7 +64,7 @@ public sealed class TextControlCanonicalApiShapeTests
     }
 
     [Fact]
-    public void RichTextBox_DeclaresOnlyItsDocumentSurface()
+    public void RichTextBox_DeclaresItsDocumentSurfaceAndTemplateOverride()
     {
         Assert.Equal(typeof(TextBoxBase), typeof(RichTextBox).BaseType);
         AssertNames(typeof(RichTextBox).GetFields(DeclaredPublic), "IsDocumentEnabledProperty");
@@ -70,22 +72,25 @@ public sealed class TextControlCanonicalApiShapeTests
             "CaretPosition", "Document", "IsDocumentEnabled", "Selection");
         AssertMethodNames(typeof(RichTextBox),
             "GetNextSpellingErrorPosition", "GetPositionFromPoint", "GetSpellingError",
-            "GetSpellingErrorRange", "ShouldSerializeDocument");
+            "GetSpellingErrorRange", "OnApplyTemplate", "ShouldSerializeDocument");
+        MethodInfo applyTemplate = typeof(RichTextBox).GetMethod(nameof(RichTextBox.OnApplyTemplate), DeclaredPublic)!;
+        Assert.True(applyTemplate.IsVirtual);
+        Assert.Equal(typeof(FrameworkElement), applyTemplate.GetBaseDefinition().DeclaringType);
     }
 
     [Fact]
-    public void PasswordBox_IsSealedAndDeclaresOnlyItsWpfSurface()
+    public void PasswordBox_IsSealedAndDeclaresItsWpfSurfaceAndPlaceholderExtension()
     {
         Assert.True(typeof(PasswordBox).IsSealed);
         Assert.Equal(typeof(Control), typeof(PasswordBox).BaseType);
         AssertNames(typeof(PasswordBox).GetFields(DeclaredPublic),
             "CaretBrushProperty", "IsInactiveSelectionHighlightEnabledProperty",
             "IsSelectionActiveProperty", "MaxLengthProperty", "PasswordChangedEvent",
-            "PasswordCharProperty", "SelectionBrushProperty", "SelectionOpacityProperty",
+            "PasswordCharProperty", "PlaceholderTextProperty", "SelectionBrushProperty", "SelectionOpacityProperty",
             "SelectionTextBrushProperty");
         AssertNames(typeof(PasswordBox).GetProperties(DeclaredPublic),
             "CaretBrush", "IsInactiveSelectionHighlightEnabled", "IsSelectionActive", "MaxLength",
-            "Password", "PasswordChar", "SecurePassword", "SelectionBrush", "SelectionOpacity",
+            "Password", "PasswordChar", "PlaceholderText", "SecurePassword", "SelectionBrush", "SelectionOpacity",
             "SelectionTextBrush");
         AssertMethodNames(typeof(PasswordBox), "Clear", "OnApplyTemplate", "Paste", "SelectAll");
     }
@@ -95,14 +100,21 @@ public sealed class TextControlCanonicalApiShapeTests
     {
         Assert.True(typeof(IImeSupport).IsPublic);
         Assert.True(typeof(ImeSurroundingTextSnapshot).IsPublic);
+        Assert.True(typeof(ImeTextRangeGeometry).IsPublic);
 
         Type[] exports = typeof(TextBox).Assembly.GetExportedTypes();
         Assert.Contains(typeof(IImeSupport), exports);
         Assert.Contains(typeof(ImeSurroundingTextSnapshot), exports);
+        Assert.Contains(typeof(ImeTextRangeGeometry), exports);
 
-        Type[] coreForwarders = Assembly.Load("Jalium.UI.Core").GetForwardedTypes();
+        Assembly core = Assembly.Load("Jalium.UI.Core");
+        Type[] coreForwarders = core.GetForwardedTypes();
         Assert.Contains(typeof(IImeSupport), coreForwarders);
         Assert.Contains(typeof(ImeSurroundingTextSnapshot), coreForwarders);
+        Assert.Contains(typeof(ImeTextRangeGeometry), coreForwarders);
+        Assert.Same(typeof(IImeSupport), core.GetType(typeof(IImeSupport).FullName!, throwOnError: true));
+        Assert.Same(typeof(ImeSurroundingTextSnapshot), core.GetType(typeof(ImeSurroundingTextSnapshot).FullName!, throwOnError: true));
+        Assert.Same(typeof(ImeTextRangeGeometry), core.GetType(typeof(ImeTextRangeGeometry).FullName!, throwOnError: true));
     }
 
     [Fact]

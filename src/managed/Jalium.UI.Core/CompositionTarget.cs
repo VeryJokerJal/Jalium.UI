@@ -39,6 +39,12 @@ public abstract partial class CompositionTarget
     // to at most ONE in-flight RaiseRendering so a slow UI thread never piles up
     // a backlog of catch-up frames.
     private static int _framePosted;
+    // A queued frame belongs to one dispatcher generation. A new UI host must
+    // not wait for an old dispatcher that no longer pumps, and completion or
+    // cancellation of that old operation must not release a newer frame.
+    private static readonly object _frameDispatchGate = new();
+    private static Dispatcher? _frameDispatchOwner;
+    private static long _frameDispatchGeneration;
     // A request arms one dispatcher frame. Clear it before running callbacks so
     // an invalidation raised during the frame can arm the next one.
     private static int _frameRequested;
@@ -651,52 +657,104 @@ public abstract partial class CompositionTarget
             return;
         }
 
-        // Coalesce to at most one RaiseRendering in flight. The self-clocked
-        // timer can tick while a previous frame is still queued or running.
-        if (Interlocked.CompareExchange(ref _framePosted, 1, 0) != 0)
-        {
-            return;
-        }
-
         var dispatcher = Jalium.UI.Threading.Dispatcher.MainDispatcher;
         if (dispatcher != null)
         {
+            FrameDispatch dispatch;
+            lock (_frameDispatchGate)
+            {
+                // Coalesce on the current owner. A former main dispatcher's
+                // outstanding operation cannot prevent the replacement host
+                // from receiving its first frame.
+                if (Volatile.Read(ref _framePosted) != 0 && ReferenceEquals(_frameDispatchOwner, dispatcher))
+                    return;
+
+                _frameDispatchOwner = dispatcher;
+                dispatch = new FrameDispatch(dispatcher, unchecked(++_frameDispatchGeneration), useCurrentUiTurn);
+                Volatile.Write(ref _framePosted, 1);
+            }
+
             try
             {
-                if (useCurrentUiTurn && dispatcher.CoreDispatcher.TryInvokeIdleCallback(RaiseRenderingInCurrentUiTurn))
+                Action callback = dispatch.Invoke;
+                if (useCurrentUiTurn && dispatcher.CoreDispatcher.TryInvokeIdleCallback(callback))
                     return;
 
                 // Recheck the queue after entering the dispatcher. The work that
                 // prevented an inline display-link tick may already have run.
-                var op = dispatcher.BeginInvoke(useCurrentUiTurn ? RaiseRenderingInCurrentUiTurn : RaiseRendering);
-                // If the op is aborted synchronously (dispatcher shutting down),
-                // its action never runs, so RaiseRendering's finally never clears
-                // the latch — release it here, otherwise the self-clocking loop
-                // would keep ticking but never post another frame.
-                if (op.Status == DispatcherOperationStatus.Aborted)
-                {
-                    Volatile.Write(ref _framePosted, 0);
-                }
+                var op = dispatcher.BeginInvoke(callback);
+                dispatch.Observe(op);
                 return;
             }
             catch
             {
                 // Dispatcher unavailable (shutdown race): release the latch so a
                 // later tick can retry.
-                Volatile.Write(ref _framePosted, 0);
+                ReleaseFrame(dispatch);
                 return;
             }
         }
-
-        // No dispatcher yet: release the latch and try again next tick.
-        Volatile.Write(ref _framePosted, 0);
     }
 
     private static void RaiseRendering() => RunFrame(useCurrentUiTurn: false);
 
-    private static void RaiseRenderingInCurrentUiTurn() => RunFrame(useCurrentUiTurn: true);
+    private sealed class FrameDispatch(Dispatcher owner, long generation, bool useCurrentUiTurn)
+    {
+        internal Dispatcher Owner { get; } = owner;
+        internal long Generation { get; } = generation;
 
-    private static void RunFrame(bool useCurrentUiTurn)
+        internal void Invoke()
+        {
+            lock (_frameDispatchGate)
+            {
+                if (Volatile.Read(ref _framePosted) == 0 || Generation != _frameDispatchGeneration ||
+                    !ReferenceEquals(Owner, _frameDispatchOwner) ||
+                    !ReferenceEquals(Owner, Dispatcher.MainDispatcher))
+                {
+                    ReleaseFrame(this);
+                    return;
+                }
+            }
+
+            RunFrame(useCurrentUiTurn, this);
+        }
+
+        internal void Observe(DispatcherOperation operation)
+        {
+            // Shutdown can abort an already queued operation after BeginInvoke
+            // returned. Its callback/finally will never execute in that case.
+            operation.Aborted += OnOperationFinished;
+            operation.Completed += OnOperationFinished;
+            // Close the race where termination happened before subscription.
+            if (operation.Status is DispatcherOperationStatus.Aborted or DispatcherOperationStatus.Completed)
+                OnOperationFinished(operation, EventArgs.Empty);
+        }
+
+        private void OnOperationFinished(object? sender, EventArgs args)
+        {
+            if (sender is not DispatcherOperation operation)
+                return;
+
+            operation.Aborted -= OnOperationFinished;
+            operation.Completed -= OnOperationFinished;
+            if (operation.Status == DispatcherOperationStatus.Aborted)
+                ReleaseFrame(this);
+        }
+    }
+
+    private static void ReleaseFrame(FrameDispatch dispatch)
+    {
+        lock (_frameDispatchGate)
+        {
+            if (dispatch.Generation != _frameDispatchGeneration || !ReferenceEquals(dispatch.Owner, _frameDispatchOwner))
+                return;
+
+            _frameDispatchOwner = null;
+            Volatile.Write(ref _framePosted, 0);
+        }
+    }
+
+    private static void RunFrame(bool useCurrentUiTurn, FrameDispatch? dispatch = null)
     {
         Interlocked.Exchange(ref _frameRequested, 0);
         Jalium.UI.Diagnostics.HoverTrace.Bump(Jalium.UI.Diagnostics.HoverTrace.RAISE);
@@ -747,7 +805,8 @@ public abstract partial class CompositionTarget
             // Release the in-flight latch so the next timer tick may post a fresh
             // frame. Re-arm is NOT done here anymore — the timer self-clocks on its
             // own thread (see OnFrameTick), decoupled from this UI-thread round trip.
-            Volatile.Write(ref _framePosted, 0);
+            if (dispatch is not null)
+                ReleaseFrame(dispatch);
         }
     }
 

@@ -146,8 +146,9 @@ public partial class FlexPanel
             crossAvailable = double.PositiveInfinity;
         var singleLineDefiniteCross = axis.Horizontal && Wrap == FlexWrap.NoWrap && double.IsFinite(containingBlock.Height);
         var definiteHeight = axis.Horizontal && !singleLineDefiniteCross ? item.OwnDefiniteHeight : item.DefiniteHeight;
-        if (axis.Horizontal && !singleLineDefiniteCross && !item.OwnDefiniteHeight)
-            crossAvailable = double.PositiveInfinity;
+        // A wrapped line's height is indefinite for percentage resolution, but
+        // its child still receives the actual available cross-axis constraint.
+        // DefiniteHeight carries the CSS distinction independently of Measure.
         var allocation = new CssFlexItemContext(axis.Horizontal, false, false,
             Math.Max(0, item.TargetMain - item.MainMargin), DefiniteHeight: definiteHeight);
         if (!axis.Horizontal && item.Align != FlexAlign.Stretch && item.Element is FrameworkElement crossElement &&

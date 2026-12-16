@@ -17,7 +17,6 @@ public abstract class ResourceKey : MarkupExtension
 
     /// <inheritdoc />
     [RequiresUnreferencedCode("Matches MarkupExtension.ProvideValue; this implementation returns the resource key without reflection.")]
-    [RequiresDynamicCode("Matches MarkupExtension.ProvideValue; this implementation emits no dynamic code.")]
     public override object ProvideValue(IServiceProvider serviceProvider) => this;
 }
 

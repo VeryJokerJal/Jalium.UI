@@ -340,6 +340,7 @@ public class Control : FrameworkElement
 
     private FrameworkElement? _templateRoot;
     private bool _templateApplied;
+    private bool _styleTemplatePending;
     private IList<TriggerBase>? _appliedTemplateTriggers;
     private readonly Dictionary<string, (FrameworkElement Element, Jalium.UI.Markup.INameScope? Scope)> _templateRegisteredNames =
         new(StringComparer.Ordinal);
@@ -571,6 +572,8 @@ public class Control : FrameworkElement
         if (_templateApplied)
             return false;
 
+        _styleTemplatePending = false;
+
         // Template parts are created after their owner. Preserve an excluded
         // diagnostics root's creation scope before those parts have a parent.
         using var ignoredCreation = IsDiagnosticsIgnored
@@ -748,6 +751,11 @@ public class Control : FrameworkElement
         if (visual is ContentPresenter presenter)
         {
             presenter.ReleaseContentElementForTemplateTeardown();
+            return;
+        }
+        if (visual is RetainedContentPresenter retainedPresenter)
+        {
+            retainedPresenter.ReleaseContentForTemplateTeardown();
             return;
         }
 
@@ -1420,6 +1428,7 @@ public class Control : FrameworkElement
         {
             // Reset template application flag to force re-application
             control._templateApplied = false;
+            control._styleTemplatePending = false;
             control.ClearTemplateContent();
             control.OnTemplateChanged(
                 (e.OldValue as ControlTemplate)!,
@@ -1430,19 +1439,39 @@ public class Control : FrameworkElement
             // for items in collapsed subtrees, deferring to MeasureOverride instead.
             if (e.NewValue != null && !control.ShouldDeferTemplateApplication())
             {
-                control.ApplyTemplate();
+                // A style can replace its template before all layers have been applied.
+                if (control.IsUpdatingStyleStack && control.GetValueSourceInternal(TemplateProperty).BaseValueSource is
+                    BaseValueSource.Style or BaseValueSource.StyleTrigger or
+                    BaseValueSource.DefaultStyle or BaseValueSource.DefaultStyleTrigger)
+                {
+                    control._styleTemplatePending = true;
+                }
+                else
+                {
+                    control.ApplyTemplate();
+                }
             }
 
             control.InvalidateMeasure();
         }
     }
 
+    internal override void ApplyPendingStyleTemplate()
+    {
+        if (!_styleTemplatePending)
+            return;
+
+        _styleTemplatePending = false;
+        if (Template != null && !ShouldDeferTemplateApplication())
+            ApplyTemplate();
+    }
+
     /// <summary>
-    /// Returns true to defer template application to MeasureOverride instead of
-    /// applying eagerly in OnTemplateChanged. Override in controls that participate
-    /// in large deferred trees (e.g. TreeViewItem in collapsed subtrees).
+    /// Controls whether a template is applied when assigned or during the first measure pass.
     /// </summary>
-    internal virtual bool ShouldDeferTemplateApplication() => false;
+    /// <remarks>Controls that defer application can call <see cref="FrameworkElement.ApplyTemplate"/>
+    /// when they need their template parts before layout.</remarks>
+    protected virtual bool ShouldDeferTemplateApplication() => false;
 
     /// <summary>Called whenever this control's template changes.</summary>
     protected virtual void OnTemplateChanged(ControlTemplate oldTemplate, ControlTemplate newTemplate)

@@ -96,9 +96,10 @@
             <Grid Background="{TemplateBinding Background}">
                 <VisualStateManager.VisualStateGroups>
                     <VisualStateGroup x:Name="RecordingStates"><VisualState x:Name="Idle" /><VisualState x:Name="Recording"><VisualState.Setters>
-                        <Setter TargetName="PART_RecordButton" Property="Label" Value="Stop recording" /><Setter TargetName="PART_RecordButton" Property="Icon" Value="■" /><Setter TargetName="PART_RecordingTag" Property="Text" Value="REC" /><Setter TargetName="PART_RecordingTag" Property="Foreground" Value="{DynamicResource DevTools.Error}" />
+                        <Setter TargetName="PART_RecordButton" Property="Label" Value="Stop recording" /><Setter TargetName="PART_RecordButton" Property="IconKind" Value="Stop" />
+                        <Setter TargetName="PART_RecordButton" Property="Variant" Value="Danger" /><Setter TargetName="PART_RecordingTag" Property="Text" Value="REC" /><Setter TargetName="PART_RecordingTag" Property="Foreground" Value="{DynamicResource DevTools.Error}" />
                     </VisualState.Setters></VisualState></VisualStateGroup>
-                    <VisualStateGroup x:Name="EventStates"><VisualState x:Name="EventsAvailable" /><VisualState x:Name="EventsEmpty"><VisualState.Setters><Setter TargetName="PART_EventList" Property="Visibility" Value="Collapsed" /><Setter TargetName="PART_Empty" Property="Visibility" Value="Visible" /></VisualState.Setters></VisualState></VisualStateGroup>
+                    <VisualStateGroup x:Name="EventStates"><VisualState x:Name="EventsAvailable" /><VisualState x:Name="EventsEmpty"><VisualState.Setters><Setter TargetName="PART_EventList" Property="Visibility" Value="Collapsed" /><Setter TargetName="PART_EmptyPrompt" Property="Visibility" Value="Visible" /><Setter TargetName="PART_Empty" Property="Visibility" Value="Visible" /></VisualState.Setters></VisualState></VisualStateGroup>
                     <VisualStateGroup x:Name="CommonStates"><VisualState x:Name="Normal" /><VisualState x:Name="Disabled"><VisualState.Setters><Setter Property="Opacity" Value="0.6" /></VisualState.Setters></VisualState></VisualStateGroup>
                 </VisualStateManager.VisualStateGroups>
                 <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
@@ -106,24 +107,26 @@
                     <Grid>
                         <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
                         <WrapPanel>
-                            <StackPanel Orientation="Horizontal"><dev:DevToolsActionButton Name="PART_RecordButton" Label="Start recording" Icon="●" Variant="Primary" Command="{TemplateBinding ToggleRecordingCommand}" /><dev:DevToolsActionButton Name="PART_ResetButton" Label="Reset" Icon="↺" Command="{TemplateBinding ResetCommand}" /><dev:DevToolsTag Name="PART_RecordingTag" Text="IDLE" Margin="4,0,12,0" /></StackPanel>
+                            <StackPanel Orientation="Horizontal"><dev:DevToolsActionButton Name="PART_RecordButton" Label="Start recording" IconKind="Record" Variant="Primary" Command="{TemplateBinding ToggleRecordingCommand}" /><dev:DevToolsActionButton Name="PART_ResetButton" Label="Reset" IconKind="Reset" Command="{TemplateBinding ResetCommand}" /><dev:DevToolsTag Name="PART_RecordingTag" Text="IDLE" Margin="4,0,12,0" /></StackPanel>
                             <dev:DevToolsTag Text="Bubble" Foreground="{DynamicResource DevTools.Info}" Margin="0,0,4,0" /><dev:DevToolsTag Text="Tunnel" Foreground="{DynamicResource DevTools.Warning}" Margin="0,0,4,0" /><dev:DevToolsTag Text="Direct" Foreground="{DynamicResource DevTools.Success}" />
                         </WrapPanel>
-                        <Grid Grid.Row="1" Margin="0,4,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                            <TextBlock Text="Suppress" Style="{StaticResource DevTools.Eyebrow}" Margin="0,0,8,0" />
+                        <Grid Grid.Row="1" Margin="0,8,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                            <TextBlock Text="Suppress events" Style="{StaticResource DevTools.Eyebrow}" Margin="0,0,8,0" />
                             <TextBox Name="PART_FilterTextBox" Grid.Column="1" Text="{Binding FilterText, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Style="{StaticResource DevTools.TextInput}" MinWidth="0" PlaceholderText="MouseMove, PreviewMouseMove" Margin="0,0,6,0" automation:AutomationProperties.Name="Suppressed event names" />
-                            <dev:DevToolsActionButton Name="PART_ApplyFilter" Grid.Column="2" Label="Apply" Icon="✓" Command="{TemplateBinding ApplyFilterCommand}" CommandParameter="{TemplateBinding FilterText}" />
+                            <dev:DevToolsActionButton Name="PART_ApplyFilter" Grid.Column="2" Label="Apply" IconKind="Check" Command="{TemplateBinding ApplyFilterCommand}" CommandParameter="{TemplateBinding FilterText}" />
                         </Grid>
                     </Grid>
                 </dev:DevToolsSurface>
-                <dev:DevToolsSurface Grid.Row="1" Margin="8" Padding="12,8,12,12" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
+                <dev:DevToolsSurface Grid.Row="1" Margin="12" Padding="14,12" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
                     <Grid>
                         <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
                         <Grid Margin="0,0,0,8"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                            <TextBlock Text="EVENTS" Style="{StaticResource DevTools.Eyebrow}" /><dev:DevToolsTag Name="PART_EventCount" Grid.Column="1" Text="{Binding EventCount, RelativeSource={RelativeSource TemplatedParent}}" Foreground="{DynamicResource DevTools.Accent}" />
+                            <TextBlock Text="Event timeline" Style="{StaticResource DevTools.PaneTitle}" /><dev:DevToolsTag Name="PART_EventCount" Grid.Column="1" Text="{Binding EventCount, RelativeSource={RelativeSource TemplatedParent}}" Foreground="{DynamicResource DevTools.Accent}" />
                         </Grid>
                         <ListBox Name="PART_EventList" Grid.Row="1" Style="{StaticResource DevTools.EventList}" ItemsSource="{TemplateBinding EventsSource}" ItemTemplate="{TemplateBinding EventItemTemplate}" automation:AutomationProperties.Name="Routed event timeline" />
-                        <TextBlock Name="PART_Empty" Grid.Row="1" Text="No events recorded." Style="{StaticResource DevTools.MutedText}" TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" Margin="12" Visibility="Collapsed" />
+                        <ContentControl Name="PART_EmptyPrompt" Grid.Row="1" Style="{StaticResource DevTools.EmptyMessage}" Tag="{x:Static dev:DevToolsIconKind.Pulse}" Visibility="Collapsed">
+                            <TextBlock Name="PART_Empty" Text="No events recorded." Style="{StaticResource DevTools.MutedText}" TextWrapping="Wrap" TextAlignment="Center" HorizontalAlignment="Center" Visibility="Collapsed" />
+                        </ContentControl>
                     </Grid>
                 </dev:DevToolsSurface>
             </Grid>

@@ -131,6 +131,9 @@ public sealed class PropertyPath
     internal bool TryReadBindingSegment(object current, string segment, out object? value) =>
         TryReadBindingSegment(current, segment, out value, null);
 
+    // Built-in control templates bind to nested layout values (e.g. Bounds.X).
+    [System.Diagnostics.CodeAnalysis.DynamicDependency(System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicProperties, typeof(Rect))]
+    [System.Diagnostics.CodeAnalysis.DynamicDependency(System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicProperties, typeof(Size))]
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("Binding path segments use PropertyAccessorRegistry and public indexer reflection when no typed accessor exists.")]
     internal bool TryReadBindingSegment(object current, string segment, out object? value, PropertyInfo? resolvedProperty)
     {

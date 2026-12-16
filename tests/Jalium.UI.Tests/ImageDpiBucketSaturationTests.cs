@@ -24,7 +24,7 @@ namespace Jalium.UI.Tests;
 /// and asserted they arrived would pass against the bug.</para>
 /// </remarks>
 [Collection("Application")]
-public sealed class ImageDpiBucketSaturationTests
+public sealed class ImageDpiBucketSaturationTests : ImageDecoderTestBase
 {
     private readonly record struct BucketCase(
         int SrcWidth,

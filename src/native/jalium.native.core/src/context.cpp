@@ -354,6 +354,26 @@ JALIUM_API JaliumResult jalium_context_set_gpu_preference(
     return impl->SetGpuPreference(gpuPreference);
 }
 
+JALIUM_API JaliumResult jalium_context_prewarm_device(JaliumContext* ctx)
+{
+    if (!ctx) return JALIUM_ERROR_INVALID_ARGUMENT;
+    auto* impl = reinterpret_cast<jalium::Context*>(ctx)->GetBackendImpl();
+    if (!impl) return JALIUM_ERROR_INVALID_STATE;
+
+    auto* prewarm = dynamic_cast<jalium::DevicePrewarmBackend*>(impl);
+    if (!prewarm) return JALIUM_ERROR_NOT_SUPPORTED;
+
+    // Return the result directly: a background preparation must not mutate the
+    // context's last-error string while normal first use is running elsewhere.
+    try {
+        return prewarm->PrewarmDevice();
+    } catch (const std::bad_alloc&) {
+        return JALIUM_ERROR_OUT_OF_MEMORY;
+    } catch (...) {
+        return JALIUM_ERROR_INITIALIZATION_FAILED;
+    }
+}
+
 JALIUM_API void jalium_context_destroy(JaliumContext* ctx) {
     if (ctx) {
         delete reinterpret_cast<jalium::Context*>(ctx);

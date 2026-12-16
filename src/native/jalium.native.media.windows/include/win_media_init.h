@@ -13,7 +13,8 @@ void Shutdown();
 /// Returns true when Initialize has been called at least once successfully.
 bool IsInitialized();
 
-/// Bitfield of jalium_video_codec_t values discovered via MFTEnumEx during Initialize.
+/// Bitfield of jalium_video_codec_t values, discovered on first query and cached
+/// until the final Shutdown. Returns zero when media is not initialized.
 uint32_t GetSupportedVideoCodecs();
 
 /// Probes installed Media Foundation video decoders. Implemented in win_mf_codec_caps.cpp.

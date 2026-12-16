@@ -1,5 +1,4 @@
 using Jalium.UI.Media;
-using Jalium.UI.Interop;
 
 namespace Jalium.UI.Controls;
 /// <summary>Renders one menu icon; visual icon content is hosted by its default template.</summary>
@@ -79,16 +78,7 @@ internal sealed class MenuIconPresenter : Control
             return;
         if (Icon is Geometry geometry)
             DrawGeometryIcon(context, geometry, foreground, 0, new Rect(RenderSize));
-        else if (Icon is string glyph && glyph.Length > 0 && FontSize > 0)
-        {
-            var text = new FormattedText(glyph, "Segoe MDL2 Assets", FontSize)
-            {
-                Foreground = foreground
-            };
-            TextMeasurement.MeasureText(text);
-            context.DrawText(text, new Point(0, (RenderSize.Height - text.Height) / 2));
-        }
-        else if (Icon is not UIElement and not IconSource and not string)
+        else if (Icon is not UIElement and not IconSource)
             IconRendering.DrawIcon(context, Icon, new Rect(RenderSize), foreground, FontSize);
     }
 

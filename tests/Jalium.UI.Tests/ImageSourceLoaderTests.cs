@@ -14,7 +14,7 @@ namespace Jalium.UI.Tests;
 /// </summary>
 // SetDecoder is process-global; serialize with every other decoder-injecting class.
 [Collection("Application")]
-public class ImageSourceLoaderTests
+public class ImageSourceLoaderTests : ImageDecoderTestBase
 {
     private sealed class FrameFakeDecoder : INativeImageDecoder
     {

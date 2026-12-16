@@ -40,6 +40,8 @@ public sealed class JalxamlSourceGenerator : IIncrementalGenerator
             // prebuilt dictionaries (the runtime resource name is unknowable).
             configOptions.GlobalOptions.TryGetValue("build_property.MSBuildProjectDirectory", out var projectDir);
             configOptions.GlobalOptions.TryGetValue("build_property.RootNamespace", out var rootNs);
+            configOptions.GlobalOptions.TryGetValue("build_property.JalxamlDeferResourceConstruction", out var deferResourceConstructionOption);
+            var deferResourceConstruction = bool.TryParse(deferResourceConstructionOption, out var deferResources) && deferResources;
             if (string.IsNullOrEmpty(rootNs))
                 rootNs = assemblyName;
 
@@ -51,7 +53,7 @@ public sealed class JalxamlSourceGenerator : IIncrementalGenerator
                 // transform rewrote the filesystem location into the intermediate dir.
                 var fileOptions = configOptions.GetOptions(file);
                 fileOptions.TryGetValue("build_metadata.AdditionalFiles.JalxamlSourceRelativePath", out var jalxamlSourceRelativePath);
-                GenerateForJalxaml(spc, file, assemblyName, xmlnsResolver, symbols, projectDir, rootNs!, jalxamlSourceRelativePath);
+                GenerateForJalxaml(spc, file, assemblyName, xmlnsResolver, symbols, projectDir, rootNs!, jalxamlSourceRelativePath, deferResourceConstruction);
             }
 
             GenerateAssemblyAotMetadata(spc, compilation, assemblyName);
@@ -112,6 +114,9 @@ public sealed class JalxamlSourceGenerator : IIncrementalGenerator
 
         foreach (var typeName in typeNames)
         {
+            // The assembly-wide catalog preserves metadata and lookup identity only. Array
+            // factories are emitted separately for types actually named by x:Array so a
+            // consuming assembly does not acquire one T[] instantiation for every declared type.
             sb.AppendLine(
                 $"        global::Jalium.UI.AotTypeRegistry.Register(typeof({typeName}));");
         }
@@ -213,7 +218,8 @@ public sealed class JalxamlSourceGenerator : IIncrementalGenerator
         SymbolTypeHelper symbols,
         string? projectDir,
         string rootNs,
-        string? jalxamlSourceRelativePath)
+        string? jalxamlSourceRelativePath,
+        bool deferResourceConstruction)
     {
         var content = file.GetText(context.CancellationToken)?.ToString();
         if (string.IsNullOrEmpty(content))
@@ -297,7 +303,7 @@ public sealed class JalxamlSourceGenerator : IIncrementalGenerator
                     symbols,
                     xmlnsResolver,
                     rootNs,
-                    IsFrameworkThemeDictionary(file.Path));
+                    deferResourceConstruction || IsFrameworkThemeDictionary(file.Path));
                 if (builderCode == null)
                     return; // diagnostic already reported
 
@@ -450,11 +456,13 @@ public sealed class JalxamlSourceGenerator : IIncrementalGenerator
         // null we surface a diagnostic so the developer can fix the offending element
         // (typically an unresolved CLR type or an x:Class attribute on a node we don't yet
         // pin to a typed builder).
+        var reflectedMembers = new List<ISymbol>();
         var buildBody = JalxamlCodeGenerator.TryEmitDictionaryBuildBody(
             result,
             symbols,
             xmlnsResolver,
-            deferFrameworkThemeStyles);
+            deferFrameworkThemeStyles,
+            reflectedMembers);
         if (buildBody == null)
         {
             ReportCodegenBail(context, filePath, result);
@@ -474,13 +482,11 @@ public sealed class JalxamlSourceGenerator : IIncrementalGenerator
         sb.AppendLine($"internal static class {className}");
         sb.AppendLine("{");
 
-        // Pin every referenced element type so the trimmer keeps their constructors.
-        // For prebuilt-dictionary builders we cannot call XamlTypeRegistry.RegisterType(...)
-        // here — that lives in Jalium.UI.Xaml, and Jalium.UI.Controls (which produces the
-        // theme dictionaries) does not reference Jalium.UI.Xaml. A bare `typeof(T)` is
-        // enough for the trimmer / NativeAOT root logic; the runtime never needs to resolve
-        // these types by simple name because the SG already baked the construction expressions
-        // directly into Build().
+        // Track the concrete element types baked into the dictionary builder.
+        // Controls cannot reference XamlTypeRegistry in Jalium.UI.Xaml here.
+        // Strongly typed construction expressions root the constructors.
+        // A typeof reference alone does not retain arbitrary reflected members;
+        // retain the exact members used by runtime fallbacks on Build below.
         var emittedTypes = new HashSet<string>(StringComparer.Ordinal);
         sb.AppendLine("    [global::System.Runtime.CompilerServices.ModuleInitializer]");
         sb.AppendLine("    internal static void Register()");
@@ -495,13 +501,40 @@ public sealed class JalxamlSourceGenerator : IIncrementalGenerator
                 continue;
             sb.AppendLine($"        _ = typeof({resolvedFullName});");
         }
+
+        var emittedArrayTypes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var arrayType in result.ArrayTypeReferences)
+        {
+            var resolvedFullName = xmlnsResolver.ResolveToGlobalQualifiedName(
+                arrayType.ElementName,
+                arrayType.NamespaceUri);
+            if (resolvedFullName == null || !emittedArrayTypes.Add(resolvedFullName))
+                continue;
+
+            AppendAotTypeRegistration(sb, resolvedFullName, "        ");
+        }
+        AppendStaticMemberRegistrations(sb, result, xmlnsResolver, symbols, "        ");
         sb.AppendLine("    }");
         sb.AppendLine();
 
+        // Dictionary templates bind CLR members by name even when their visual
+        // tree is compiled. Preserve the explicitly declared data model types,
+        // just as we do for templates declared in a component.
+        var dataTypes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var dataType in result.DataTypeReferences)
+        {
+            var resolvedFullName = xmlnsResolver.ResolveToGlobalQualifiedName(dataType.ElementName, dataType.NamespaceUri);
+            if (resolvedFullName == null || !dataTypes.Add(resolvedFullName))
+                continue;
+            sb.AppendLine($"    [global::System.Diagnostics.CodeAnalysis.DynamicDependency(global::System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicProperties | global::System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicFields, typeof({resolvedFullName}))]");
+        }
+
+        AppendStaticMemberDependencies(sb, result, xmlnsResolver, symbols, "    ");
+        AppendReflectedMemberDependencies(sb, reflectedMembers, symbols, "    ");
+
         // The Build method runs against a caller-supplied empty ResourceDictionary instance
         // so the BuildContext.CodeBehindInstance stays null — no x:Class to wire up.
-        sb.AppendLine("    [global::System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage(\"Trimming\", \"IL2026\", Justification = \"All element types are pinned via XamlTypeRegistry above.\")]");
-        sb.AppendLine("    [global::System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage(\"AOT\", \"IL3050\", Justification = \"Markup-extension ProvideValue uses dynamic code only for x:Array.\")]");
+        sb.AppendLine("    [global::System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage(\"Trimming\", \"IL2026\", Justification = \"Generated construction roots constructors; each emitted reflection fallback has exact member dependencies, with separate data-model and static-member metadata.\")]");
         sb.AppendLine("    internal static void Build(global::Jalium.UI.ResourceDictionary __target, global::Jalium.UI.Markup.XamlBuildContext __ctx)");
         sb.AppendLine("    {");
         sb.Append(buildBody);
@@ -509,6 +542,165 @@ public sealed class JalxamlSourceGenerator : IIncrementalGenerator
         sb.AppendLine("}");
 
         return sb.ToString();
+    }
+
+    private static void AppendReflectedMemberDependencies(
+        StringBuilder sb,
+        IEnumerable<ISymbol> members,
+        SymbolTypeHelper symbols,
+        string indent)
+    {
+        var emitted = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var member in members)
+        {
+            var owner = member.ContainingType;
+            if (owner == null) continue;
+            var ownerName = SymbolTypeHelper.ToGlobalName(owner);
+            var assemblyName = owner.ContainingAssembly.Identity.Name;
+            if (!emitted.Add(assemblyName + "|" + ownerName + "|" + member.MetadataName))
+                continue;
+
+            // A property name preserves its accessors and metadata. A method name
+            // preserves only that overload group, never every public method on an
+            // element. Use the declaring type so inherited CLR properties survive.
+            var signature = EscapeStringLiteralLocal(member.MetadataName);
+            if (symbols.IsAccessibleFromGeneratedAssembly(owner))
+                sb.AppendLine($"{indent}[global::System.Diagnostics.CodeAnalysis.DynamicDependency({signature}, typeof({ownerName}))]");
+            else
+                sb.AppendLine($"{indent}[global::System.Diagnostics.CodeAnalysis.DynamicDependency({signature}, {EscapeStringLiteralLocal(GetMetadataTypeName(owner))}, {EscapeStringLiteralLocal(assemblyName)})]");
+        }
+    }
+
+    private static void AppendStaticMemberDependencies(
+        StringBuilder sb,
+        JalxamlParseResult result,
+        XmlnsTypeResolver xmlnsResolver,
+        SymbolTypeHelper symbols,
+        string indent)
+    {
+        var emittedOwners = new HashSet<string>(StringComparer.Ordinal);
+        const string memberTypes =
+            "global::System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicProperties | " +
+            "global::System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicFields";
+
+        foreach (var reference in result.StaticMemberReferences)
+        {
+            var resolvedFullName = xmlnsResolver.ResolveToGlobalQualifiedName(
+                reference.ElementName,
+                reference.NamespaceUri);
+            if (resolvedFullName == null)
+            {
+                continue;
+            }
+
+            var metadataLookupName = resolvedFullName.StartsWith("global::", StringComparison.Ordinal)
+                ? resolvedFullName.Substring("global::".Length)
+                : resolvedFullName;
+            var owner = symbols.ResolveType(metadataLookupName);
+            if (owner == null)
+            {
+                continue;
+            }
+
+            var metadataTypeName = GetMetadataTypeName(owner);
+            var assemblyName = owner.ContainingAssembly.Identity.Name;
+            if (!emittedOwners.Add(assemblyName + "|" + metadataTypeName))
+            {
+                continue;
+            }
+
+            if (symbols.IsAccessibleFromGeneratedAssembly(owner))
+            {
+                sb.AppendLine(
+                    $"{indent}[global::System.Diagnostics.CodeAnalysis.DynamicDependency({memberTypes}, typeof({resolvedFullName}))]");
+            }
+            else
+            {
+                sb.AppendLine(
+                    $"{indent}[global::System.Diagnostics.CodeAnalysis.DynamicDependency({memberTypes}, {EscapeStringLiteralLocal(metadataTypeName)}, {EscapeStringLiteralLocal(assemblyName)})]");
+            }
+        }
+    }
+
+    private static void AppendStaticMemberRegistrations(
+        StringBuilder sb,
+        JalxamlParseResult result,
+        XmlnsTypeResolver xmlnsResolver,
+        SymbolTypeHelper symbols,
+        string indent)
+    {
+        var emittedOwners = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var reference in result.StaticMemberReferences)
+        {
+            var resolvedFullName = xmlnsResolver.ResolveToGlobalQualifiedName(
+                reference.ElementName,
+                reference.NamespaceUri);
+            if (resolvedFullName == null || !emittedOwners.Add(resolvedFullName))
+            {
+                continue;
+            }
+
+            var metadataLookupName = resolvedFullName.StartsWith("global::", StringComparison.Ordinal)
+                ? resolvedFullName.Substring("global::".Length)
+                : resolvedFullName;
+            var owner = symbols.ResolveType(metadataLookupName);
+            if (owner == null || !symbols.IsAccessibleFromGeneratedAssembly(owner))
+            {
+                continue;
+            }
+
+            sb.AppendLine(
+                $"{indent}global::Jalium.UI.AotTypeRegistry.Register(typeof({resolvedFullName}));");
+        }
+    }
+
+    private static string GetMetadataTypeName(INamedTypeSymbol type)
+    {
+        if (type.ContainingType != null)
+        {
+            return GetMetadataTypeName(type.ContainingType) + "+" + type.MetadataName;
+        }
+
+        var namespaceName = type.ContainingNamespace?.ToDisplayString();
+        return string.IsNullOrEmpty(namespaceName)
+            ? type.MetadataName
+            : namespaceName + "." + type.MetadataName;
+    }
+
+    private static void AppendXamlTypeRegistration(StringBuilder sb, string typeName)
+    {
+        sb.AppendLine(
+            $"        global::Jalium.UI.Markup.XamlTypeRegistry.RegisterType(typeof({typeName}));");
+    }
+
+    private static void AppendAotTypeRegistration(
+        StringBuilder sb,
+        string typeName,
+        string indent)
+    {
+        if (typeName.IndexOf('<') >= 0)
+        {
+            sb.AppendLine(
+                $"{indent}global::Jalium.UI.AotTypeRegistry.Register(typeof({typeName}));");
+            return;
+        }
+
+        sb.AppendLine(
+            $"{indent}global::Jalium.UI.AotTypeRegistry.Register<{typeName}>();");
+    }
+
+    private static void AppendXamlArrayTypeRegistration(StringBuilder sb, string typeName)
+    {
+        if (typeName.IndexOf('<') >= 0)
+        {
+            // Open generic definitions cannot be array element types. Retain metadata
+            // registration for forward compatibility; runtime evaluation will reject the array.
+            AppendXamlTypeRegistration(sb, typeName);
+            return;
+        }
+
+        sb.AppendLine(
+            $"        global::Jalium.UI.Markup.XamlTypeRegistry.RegisterType<{typeName}>();");
     }
 
     private static string EscapeStringLiteralLocal(string value)
@@ -565,7 +757,8 @@ public sealed class JalxamlSourceGenerator : IIncrementalGenerator
 
         var componentUri = string.IsNullOrEmpty(relativeSlash) ? null
             : $"resource:///{assemblyName}/{relativeSlash}";
-        var initializeBody = JalxamlCodeGenerator.TryEmitInitializeBody(result, symbols, xmlnsResolver, componentUri);
+        var reflectedMembers = new List<ISymbol>();
+        var initializeBody = JalxamlCodeGenerator.TryEmitInitializeBody(result, symbols, xmlnsResolver, componentUri, reflectedMembers);
         var useRuntimeFallback = false;
         if (initializeBody == null)
         {
@@ -623,7 +816,7 @@ public sealed class JalxamlSourceGenerator : IIncrementalGenerator
         // Activator.CreateInstance 需要的构造函数裁掉(典型现象:运行时抛 MissingMethodException
         // "No parameterless constructor defined for type '...'.")。SourceGenerator 在编译时
         // 通过 XmlnsDefinition + 兼容映射把 element 名解析为完整 INamedTypeSymbol,然后 emit
-        // typeof(...) 引用 + RegisterType<T>() 注册,二者合起来既保留类型也加速运行时查找。
+        // typeof(...) 引用 + XamlTypeRegistry 注册,二者合起来既保留类型也加速运行时查找。
         //
         // 方法名按类名后缀区分,避免同一 module 内重名冲突。
         //
@@ -657,6 +850,8 @@ public sealed class JalxamlSourceGenerator : IIncrementalGenerator
 
             sb.AppendLine($"    [global::System.Diagnostics.CodeAnalysis.DynamicDependency(global::System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicProperties | global::System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicFields, typeof({resolvedFullName}))]");
         }
+
+        AppendStaticMemberDependencies(sb, result, xmlnsResolver, symbols, "    ");
 
         sb.AppendLine($"    internal static void {moduleInitMethodName}()");
         sb.AppendLine("    {");
@@ -694,6 +889,7 @@ public sealed class JalxamlSourceGenerator : IIncrementalGenerator
                 if (string.IsNullOrEmpty(spelling) || !seen.Add(spelling))
                     continue;
                 sb.AppendLine($"        global::Jalium.UI.Markup.XamlTypeRegistry.RegisterStartupUri({EscapeStringLiteralLocal(spelling)}, typeof({className}));");
+                sb.AppendLine($"        global::Jalium.UI.Markup.XamlTypeRegistry.RegisterComponentInitializer<{className}>({EscapeStringLiteralLocal(spelling)}, static component => component.InitializeComponent());");
             }
 
             // ResourceDictionary subclasses (x:Class on a <ResourceDictionary> root) are also
@@ -736,7 +932,7 @@ public sealed class JalxamlSourceGenerator : IIncrementalGenerator
             if (!emittedTypes.Add(resolvedFullName))
                 continue;
 
-            sb.AppendLine($"        global::Jalium.UI.Markup.XamlTypeRegistry.RegisterType(typeof({resolvedFullName}));");
+            AppendXamlTypeRegistration(sb, resolvedFullName);
         }
 
         // 同时把 view-model 类型注册到 XamlTypeRegistry 让 ResolveType("vm:Foo")
@@ -748,8 +944,21 @@ public sealed class JalxamlSourceGenerator : IIncrementalGenerator
             if (!emittedTypes.Add(dataTypeFullName))
                 continue;
 
-            sb.AppendLine($"        global::Jalium.UI.Markup.XamlTypeRegistry.RegisterType(typeof({dataTypeFullName}));");
+            AppendXamlTypeRegistration(sb, dataTypeFullName);
         }
+
+        var emittedArrayTypes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var arrayType in result.ArrayTypeReferences)
+        {
+            var resolvedFullName = xmlnsResolver.ResolveToGlobalQualifiedName(
+                arrayType.ElementName,
+                arrayType.NamespaceUri);
+            if (resolvedFullName == null || !emittedArrayTypes.Add(resolvedFullName))
+                continue;
+
+            AppendXamlArrayTypeRegistration(sb, resolvedFullName);
+        }
+        AppendStaticMemberRegistrations(sb, result, xmlnsResolver, symbols, "        ");
 
         sb.AppendLine("    }");
         sb.AppendLine();
@@ -785,10 +994,10 @@ public sealed class JalxamlSourceGenerator : IIncrementalGenerator
         // largely static (typeof + new + direct field assignment), but XamlBuilder.SetProperty
         // forwards into the runtime type-converter / markup-extension pipeline which is
         // marked [RequiresUnreferencedCode]. The corresponding type-pinning has already
-        // been emitted in the ModuleInitializer above (RegisterType(typeof(T)) + DynamicDependency
+        // been emitted in the ModuleInitializer above (XamlTypeRegistry registration + DynamicDependency
         // on the codebehind). Suppress here so consumers don't see one warning per view.
-        sb.AppendLine("    [global::System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage(\"Trimming\", \"IL2026\", Justification = \"All element types referenced in jalxaml are pinned via XamlTypeRegistry.RegisterType and DynamicDependency in the ModuleInitializer above.\")]");
-        sb.AppendLine("    [global::System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage(\"AOT\", \"IL3050\", Justification = \"Markup-extension ProvideValue uses dynamic code only for x:Array; framework markup extensions remain AOT-safe.\")]");
+        AppendReflectedMemberDependencies(sb, reflectedMembers, symbols, "    ");
+        sb.AppendLine("    [global::System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage(\"Trimming\", \"IL2026\", Justification = \"Generated XAML registers element types and preserves exact runtime-fallback members; runtime data models and static owners have separate metadata dependencies.\")]");
         sb.AppendLine("    private void InitializeComponent()");
         sb.AppendLine("    {");
         sb.AppendLine("        if (_jalxaml_initialized) return;");
@@ -1106,7 +1315,7 @@ public sealed class JalxamlParseResult
     /// Every runtime type referenced by the document: root/descendant element types and
     /// attached-property owner types, excluding XAML property-elements like
     /// <c>Grid.RowDefinitions</c>. Captured for AOT pinning so the generator can emit
-    /// <c>RegisterType(typeof(T))</c> calls that preserve constructors and public attached
+    /// XAML registry calls that preserve constructors and public attached
     /// property Set/Get methods. De-duplicated by (elementName, namespaceUri).
     /// </summary>
     public List<ReferencedElement> ReferencedElements { get; } = new();
@@ -1121,6 +1330,18 @@ public sealed class JalxamlParseResult
     /// De-duplicated by (typeName, namespaceUri).
     /// </summary>
     public List<ReferencedElement> DataTypeReferences { get; } = new();
+
+    /// <summary>
+    /// Element types named by <c>x:Array</c>. These receive a generic registration so
+    /// NativeAOT compiles the corresponding one-dimensional array type.
+    /// </summary>
+    public List<ReferencedElement> ArrayTypeReferences { get; } = new();
+
+    /// <summary>
+    /// Owner types referenced by <c>x:Static</c> expressions. These need public field/property
+    /// metadata when the expression remains deferred or otherwise falls back to runtime XAML.
+    /// </summary>
+    public List<ReferencedElement> StaticMemberReferences { get; } = new();
 
     /// <summary>
     /// Snapshot of <c>xmlns</c> declarations active on the document root element. Maps

@@ -10,6 +10,8 @@ namespace Jalium.UI.Tests;
 [Collection("Application")]
 public sealed class CssScrollbarColorTests
 {
+    public CssScrollbarColorTests() => ScrollBarTemplateTestHelper.Register();
+
     [Theory]
     [InlineData("auto")]
     [InlineData("red blue")]
@@ -41,7 +43,7 @@ public sealed class CssScrollbarColorTests
             {
                 Assert.Equal(Colors.Blue.ToArgb(), ColorOf(bar.Background));
                 Assert.Equal(Colors.Red.ToArgb(), ColorOf(bar.Track.Thumb!.Background));
-                var border = Assert.IsType<Border>(bar.Track.Thumb.FindName("ThumbBorder"));
+                var border = ThumbChrome(bar.Track.Thumb);
                 Assert.Equal(Colors.Red.ToArgb(), ColorOf(border.Background));
             }
 
@@ -52,7 +54,7 @@ public sealed class CssScrollbarColorTests
                 Assert.NotEqual(Colors.Blue.ToArgb(), ColorOf(bar.Background));
                 Assert.NotEqual(Colors.Red.ToArgb(), ColorOf(bar.Track.Thumb!.Background));
                 Assert.NotEqual(Colors.Red.ToArgb(), ColorOf(
-                    Assert.IsType<Border>(bar.Track.Thumb.FindName("ThumbBorder")).Background));
+                    ThumbChrome(bar.Track.Thumb).Background));
             }
         }
         finally
@@ -171,7 +173,7 @@ public sealed class CssScrollbarColorTests
             CssBorderRadiusTests.Layout(viewer, 200, 140);
             Assert.Equal(0x80FF0000u, ColorOf(thumb.Background));
             Assert.Equal(0x80FF0000u, ColorOf(
-                Assert.IsType<Border>(thumb.FindName("ThumbBorder")).Background));
+                ThumbChrome(thumb).Background));
             var newThumbOrigin = thumb.TransformToAncestor(viewer);
             var newThumbCenter = new Point(newThumbOrigin.X + thumb.RenderSize.Width / 2,
                 newThumbOrigin.Y + thumb.RenderSize.Height / 2);
@@ -196,7 +198,7 @@ public sealed class CssScrollbarColorTests
             CssBorderRadiusTests.Layout(viewer, 200, 140);
             var bar = Bars(viewer)[0];
             var thumb = bar.Track.Thumb!;
-            var border = Assert.IsType<Border>(thumb.FindName("ThumbBorder"));
+            var border = ThumbChrome(thumb);
 
             thumb.SetIsMouseOver(true);
             Assert.Equal(Colors.Red.ToArgb(), ColorOf(border.Background));
@@ -207,7 +209,7 @@ public sealed class CssScrollbarColorTests
             Css.SetStyle(viewer, "scrollbar-color: auto");
             CssBorderRadiusTests.Layout(viewer, 200, 140);
             Assert.NotEqual(Colors.Red.ToArgb(), ColorOf(
-                Assert.IsType<Border>(thumb.FindName("ThumbBorder")).Background));
+                ThumbChrome(thumb).Background));
         }
         finally
         {
@@ -230,7 +232,7 @@ public sealed class CssScrollbarColorTests
         Assert.Same(Brushes.Green, bar.Background);
         Assert.Same(Brushes.Yellow, thumb.Background);
         Assert.Equal(Colors.Yellow.ToArgb(), ColorOf(
-            Assert.IsType<Border>(thumb.FindName("ThumbBorder")).Background));
+            ThumbChrome(thumb).Background));
 
         var nativeTemplate = new ControlTemplate(typeof(Thumb));
         nativeTemplate.SetVisualTree(() => new Border { Name = "NativeThumb" });
@@ -238,6 +240,15 @@ public sealed class CssScrollbarColorTests
         Css.SetStyle(viewer, "scrollbar-color: green black");
         CssBorderRadiusTests.Layout(viewer, 200, 140);
         Assert.Same(nativeTemplate, thumb.Template);
+    }
+
+    private static Border ThumbChrome(Thumb thumb)
+    {
+        // Authored CSS colors select the theme's plain template so hover does
+        // not replace them. Both themed templates have one actual Border root;
+        // only the stateful template gives that root the name ThumbBorder.
+        Assert.Equal(1, thumb.VisualChildrenCount);
+        return Assert.IsType<Border>(thumb.GetVisualChild(0));
     }
 
     private static void AssertColors(ScrollViewer viewer, Color thumb, Color track)
@@ -251,8 +262,8 @@ public sealed class CssScrollbarColorTests
 
     private static ScrollBar[] Bars(ScrollViewer viewer) =>
     [
-        Assert.IsType<ScrollBar>(viewer.GetVisualChild(1)),
-        Assert.IsType<ScrollBar>(viewer.GetVisualChild(2)),
+        Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar")),
+        Assert.IsType<ScrollBar>(viewer.FindName("PART_HorizontalScrollBar")),
     ];
 
     private static uint ColorOf(Brush? brush) =>

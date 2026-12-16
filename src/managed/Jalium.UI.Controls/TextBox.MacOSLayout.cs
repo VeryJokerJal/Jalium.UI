@@ -19,18 +19,26 @@ public partial class TextBox
         var context = RenderContext.Current;
         var tracking = CssInputTextSpacing.For(this);
         var native = OperatingSystem.IsMacOS() && context is { IsValid: true, Backend: RenderBackend.Metal or RenderBackend.Software };
-        if ((!native && !tracking.Active) || FontSize <= 0 || !double.IsFinite(viewportWidth) || viewportWidth <= 0) return null;
+        if (FontSize <= 0 || !double.IsFinite(viewportWidth) || viewportWidth <= 0) return null;
         bool noWrap = TextWrapping == TextWrapping.NoWrap;
+        if (noWrap && !native && !tracking.Active) return null;
+
         double width = Math.Max(1, viewportWidth);
         // Native layout coordinates are floats on both drawing and query paths.
         width = (float)width;
         var alignment = CssFlowProperties.NativeLineTextAlignment(this, TextAlignmentProperty, isLast: noWrap);
+        bool useManagedLayout = tracking.Active || (!native && !noWrap &&
+            (alignment is TextAlignment.Center or TextAlignment.Right ||
+                context is { IsValid: true, Backend: RenderBackend.Software }) &&
+            MeasureTextWidth(text) > width);
+        if (!native && !useManagedLayout) return null;
+
         var lastAlignment = CssFlowProperties.NativeLineTextAlignment(this, TextAlignmentProperty, isLast: true);
         if (!noWrap && alignment != lastAlignment && GetVisualRowsForMacOSAlignment(text, viewportWidth) <= 1)
             alignment = lastAlignment;
         string family = FontFamily?.GetRenderingSource(this) ?? FrameworkElement.DefaultFontFamilyName;
         var key = new MacOSLayoutKey(context, text, family, FontSize, FontWeight.ToOpenTypeWeight(),
-            FontStyle.ToOpenTypeStyle(), width, alignment, noWrap, TextMeasurement.FontCacheEpoch, CssInputTextSpacing.For(this), TextWrapping, tracking.Active ? ResolveTextForegroundBrush() : null);
+            FontStyle.ToOpenTypeStyle(), width, alignment, noWrap, TextMeasurement.FontCacheEpoch, tracking, TextWrapping, useManagedLayout ? ResolveTextForegroundBrush() : null);
         if (_macOSAlignedLayouts.TryGetValue(key, out var cached))
         {
             if (cached.IsValid) return cached;
@@ -46,8 +54,8 @@ public partial class TextBox
             ClearMacOSAlignedLayouts();
         var format = native ? TextMeasurement.CreateTextFormatFromFamilyList(context!, family, (float)FontSize, key.Weight, key.Style) : null;
         format?.SetTextAlignment(alignment); format?.SetNoWrap(noWrap);
-        var layout = new MacOSAlignedTextLayout(key, format, key.Spacing.Active
-            ? new TextBlock.EditorLayout(this, text, width, TextWrapping, alignment, ResolveTextForegroundBrush()) : null);
+        var layout = new MacOSAlignedTextLayout(key, format, useManagedLayout
+            ? new TextBlock.EditorLayout(this, text, width, TextWrapping, alignment, key.Ink!) : null);
         _macOSAlignedLayouts.Add(key, layout);
         return layout;
     }
@@ -86,8 +94,8 @@ public partial class TextBox
             ? Math.Max(Width, row.X + row.Width) : Width);
         internal TextAlignment Alignment => key.Alignment;
         internal bool NoWrap => key.NoWrap;
-        internal bool HasSpacing => spacing is not null;
-        internal int? SpacedRows => spacing?.Count;
+        internal bool UsesManagedLayout => spacing is not null;
+        internal int? ManagedRowCount => spacing?.Count;
         internal void AddWordParagraphs(List<(NativeTextParagraph Paragraph, int Offset)> target, int sourceStart)
         {
             if (spacing is not null) foreach (var row in spacing.WordParagraphs)

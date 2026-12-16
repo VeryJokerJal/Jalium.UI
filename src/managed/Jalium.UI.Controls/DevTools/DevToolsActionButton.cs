@@ -17,6 +17,8 @@ public enum DevToolsButtonVariant
 [TemplateVisualState(Name = "Hover", GroupName = "AppearanceStates")]
 [TemplateVisualState(Name = "Pressed", GroupName = "AppearanceStates")]
 [TemplateVisualState(Name = "Active", GroupName = "AppearanceStates")]
+[TemplateVisualState(Name = "ActiveHover", GroupName = "AppearanceStates")]
+[TemplateVisualState(Name = "ActivePressed", GroupName = "AppearanceStates")]
 [TemplateVisualState(Name = "Primary", GroupName = "AppearanceStates")]
 [TemplateVisualState(Name = "PrimaryHover", GroupName = "AppearanceStates")]
 [TemplateVisualState(Name = "PrimaryPressed", GroupName = "AppearanceStates")]
@@ -29,12 +31,15 @@ public enum DevToolsButtonVariant
 [TemplateVisualState(Name = "Unfocused", GroupName = "FocusStates")]
 [TemplateVisualState(Name = "IconVisible", GroupName = "IconStates")]
 [TemplateVisualState(Name = "IconHidden", GroupName = "IconStates")]
+[TemplateVisualState(Name = "VectorIconVisible", GroupName = "IconStates")]
 public class DevToolsActionButton : Button
 {
     public static readonly DependencyProperty LabelProperty = DependencyProperty.Register(
         nameof(Label), typeof(string), typeof(DevToolsActionButton), new PropertyMetadata(string.Empty, OnLabelChanged));
     public static readonly DependencyProperty IconProperty = DependencyProperty.Register(
         nameof(Icon), typeof(string), typeof(DevToolsActionButton), new PropertyMetadata(string.Empty));
+    public static readonly DependencyProperty IconKindProperty = DependencyProperty.Register(
+        nameof(IconKind), typeof(DevToolsIconKind), typeof(DevToolsActionButton), new PropertyMetadata(DevToolsIconKind.None));
     public static readonly DependencyProperty VariantProperty = DependencyProperty.Register(
         nameof(Variant), typeof(DevToolsButtonVariant), typeof(DevToolsActionButton), new PropertyMetadata(DevToolsButtonVariant.Default));
     public static readonly DependencyProperty IsActiveProperty = DependencyProperty.Register(
@@ -50,6 +55,8 @@ public class DevToolsActionButton : Button
 
     public string Label { get => (string?)GetValue(LabelProperty) ?? string.Empty; set => SetValue(LabelProperty, value); }
     public string? Icon { get => (string?)GetValue(IconProperty); set => SetValue(IconProperty, value); }
+    /// <summary>The vector symbol displayed by the default template in place of a text icon.</summary>
+    public DevToolsIconKind IconKind { get => (DevToolsIconKind)GetValue(IconKindProperty)!; set => SetValue(IconKindProperty, value); }
     public DevToolsButtonVariant Variant { get => (DevToolsButtonVariant)GetValue(VariantProperty)!; set => SetValue(VariantProperty, value); }
     public bool IsActive { get => (bool)GetValue(IsActiveProperty)!; set => SetValue(IsActiveProperty, value); }
     /// <summary>Whether activation toggles IsActive and exposes the UI Automation Toggle pattern.</summary>
@@ -78,7 +85,7 @@ public class DevToolsActionButton : Button
             peer.RaisePropertyChangedEvent(AutomationProperty.ToggleStateProperty,
                 (bool)e.OldValue! ? ToggleState.On : ToggleState.Off,
                 (bool)e.NewValue! ? ToggleState.On : ToggleState.Off);
-        if (e.Property == VariantProperty || e.Property == IsActiveProperty || e.Property == IconProperty ||
+        if (e.Property == VariantProperty || e.Property == IsActiveProperty || e.Property == IconProperty || e.Property == IconKindProperty ||
             e.Property == IsMouseOverProperty || e.Property == IsPressedProperty || e.Property == IsEnabledProperty ||
             e.Property == IsKeyboardFocusedProperty)
             UpdateStates();
@@ -91,12 +98,14 @@ public class DevToolsActionButton : Button
         {
             DevToolsButtonVariant.Primary => "Primary" + interaction,
             DevToolsButtonVariant.Danger => "Danger" + interaction,
-            _ => IsActive ? "Active" : interaction.Length == 0 ? "Normal" : interaction,
+            _ => IsActive ? "Active" + interaction : interaction.Length == 0 ? "Normal" : interaction,
         };
-        VisualStateManager.GoToState(this, appearance, false);
+        if (!VisualStateManager.GoToState(this, appearance, false) && Variant == DevToolsButtonVariant.Default && IsActive)
+            VisualStateManager.GoToState(this, "Active", false);
         VisualStateManager.GoToState(this, IsEnabled ? "Enabled" : "Disabled", false);
         VisualStateManager.GoToState(this, IsKeyboardFocused && IsEnabled ? "Focused" : "Unfocused", false);
-        VisualStateManager.GoToState(this, string.IsNullOrEmpty(Icon) ? "IconHidden" : "IconVisible", false);
+        if (IconKind == DevToolsIconKind.None || !VisualStateManager.GoToState(this, "VectorIconVisible", false))
+            VisualStateManager.GoToState(this, string.IsNullOrEmpty(Icon) ? "IconHidden" : "IconVisible", false);
     }
 
     private static void OnLabelChanged(DependencyObject d, DependencyPropertyChangedEventArgs e) =>

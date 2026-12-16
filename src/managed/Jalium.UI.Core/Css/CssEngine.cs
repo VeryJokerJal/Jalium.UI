@@ -573,6 +573,12 @@ internal static partial class CssEngine
         for (var sheetIndex = 0; sheetIndex < sheets.Count; sheetIndex++)
         {
             var sheet = sheets[sheetIndex];
+            if (requiredSubject is not null)
+            {
+                var requiredContext = new CssMatchContext(scopeRoot, scopeRoot,
+                    Observer: snapshot ? null : CssSelectorDependencies.For(element));
+                if (!CssMatcher.Matches(element, requiredSubject, evaluateStates: false, requiredContext)) continue;
+            }
             foreach (var layer in sheet.Layers)
                 if (layer.Condition is null || layer.Condition.Evaluate(subject))
                     (scopeInfo.Layers ??= new CssLayerOrder()).GetKey(layer.Name);
@@ -584,12 +590,6 @@ internal static partial class CssEngine
                 scopeInfo.Structural = true;
                 if (!snapshot) s_structuralSelectors = true;
                 scopeInfo.IncludeAttributes(sheet.StructuralAttributeNames);
-            }
-            if (requiredSubject is not null)
-            {
-                var requiredContext = new CssMatchContext(scopeRoot, scopeRoot,
-                    Observer: snapshot ? null : CssSelectorDependencies.For(element));
-                if (!CssMatcher.Matches(element, requiredSubject, evaluateStates: false, requiredContext)) continue;
             }
             foreach (var rule in sheet.Rules)
             {

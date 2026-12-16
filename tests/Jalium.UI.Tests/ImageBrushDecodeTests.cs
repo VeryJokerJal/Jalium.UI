@@ -34,7 +34,7 @@ namespace Jalium.UI.Tests;
 /// host-independently by the software-rasterizer and replay cases.</para>
 /// </remarks>
 [Collection("Application")]
-public sealed class ImageBrushDecodeTests
+public sealed class ImageBrushDecodeTests : ImageDecoderTestBase
 {
     [RequiresWindowsBackendFact(RenderBackend.Software)]
     public void ResizingAnImageBrush_RequestsAnUpgradeEvenWithACachedNativeUpload()

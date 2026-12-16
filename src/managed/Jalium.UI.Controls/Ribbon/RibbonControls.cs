@@ -746,6 +746,9 @@ public sealed class RibbonTextBox : TextBox
 /// </summary>
 public class RibbonComboBox : RibbonMenuButton
 {
+    static RibbonComboBox() => DefaultStyleKeyProperty.OverrideMetadata(
+        typeof(RibbonComboBox), new PropertyMetadata(typeof(RibbonComboBox)));
+
     private RibbonGallery? _firstGallery;
 
     private static readonly DependencyPropertyKey SelectionBoxItemPropertyKey =

@@ -202,6 +202,11 @@ public abstract class Freezable : DependencyObject
     /// <returns>If isChecking is true, this method returns true if the Freezable can be made unmodifiable, or false if it cannot. If isChecking is false, this method returns true if the specified Freezable is now unmodifiable, or throws an exception if it cannot be made unmodifiable.</returns>
     protected virtual bool FreezeCore(bool isChecking)
     {
+        // These drawing values are local value types without expressions or
+        // animations. Freezing them does not require a boxed property store.
+        if (CanReadDeferredDrawingValues)
+            return true;
+
         // WPF 默认实现：遍历所有有效值，任一属性带表达式(绑定)或带活动动画则不可冻结；
         // 子 Freezable 必须可冻结(isChecking) / 被递归冻结(!isChecking)。
         foreach (var dp in GetEffectiveSetPropertiesInternal())
@@ -386,6 +391,9 @@ public abstract class Freezable : DependencyObject
     private void CloneCoreCommon(Freezable source, bool useCurrentValue, bool cloneFrozenValues)
     {
         ArgumentNullException.ThrowIfNull(source);
+
+        if (source.TryCopyDeferredDrawingValuesTo(this))
+            return;
 
         if (useCurrentValue)
         {

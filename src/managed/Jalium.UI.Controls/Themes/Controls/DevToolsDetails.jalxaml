@@ -3,8 +3,8 @@
                     xmlns:dev="clr-namespace:Jalium.UI.Controls.DevTools"
                     xmlns:automation="clr-namespace:Jalium.UI.Automation">
     <Style TargetType="dev:DevToolsHeading">
-        <Setter Property="Foreground" Value="{DynamicResource DevTools.Accent}" /><Setter Property="FontSize" Value="10" /><Setter Property="Margin" Value="8,12,4,5" />
-        <Setter Property="Template"><ControlTemplate TargetType="dev:DevToolsHeading"><TextBlock Text="{TemplateBinding DisplayText}" Foreground="{TemplateBinding Foreground}" FontSize="{TemplateBinding FontSize}" TextWrapping="Wrap" /></ControlTemplate></Setter>
+        <Setter Property="Foreground" Value="{DynamicResource DevTools.Accent}" /><Setter Property="FontSize" Value="11" /><Setter Property="Margin" Value="8,14,4,6" />
+        <Setter Property="Template"><ControlTemplate TargetType="dev:DevToolsHeading"><TextBlock Text="{TemplateBinding DisplayText}" Foreground="{TemplateBinding Foreground}" FontSize="{TemplateBinding FontSize}" FontWeight="SemiBold" TextWrapping="Wrap" /></ControlTemplate></Setter>
     </Style>
     <Style TargetType="dev:DevToolsDetailRow">
         <Setter Property="Foreground" Value="{DynamicResource DevTools.TextPrimary}" /><Setter Property="Margin" Value="8,1,4,1" /><Setter Property="Padding" Value="4,5" />
@@ -75,9 +75,28 @@
     <Style TargetType="dev:DevToolsXamlView">
         <Setter Property="Background" Value="{DynamicResource DevTools.Surface}" /><Setter Property="Foreground" Value="{DynamicResource DevTools.TextPrimary}" />
         <Setter Property="Template"><ControlTemplate TargetType="dev:DevToolsXamlView">
-            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto">
-                <TextBox Name="PART_Editor" Text="{TemplateBinding Text}" AcceptsReturn="True" IsReadOnly="True" VerticalContentAlignment="Top" HorizontalContentAlignment="Left" FontSize="12" FontFamily="{ThemeResource MonoFontFamily}" Foreground="{TemplateBinding Foreground}" Background="{TemplateBinding Background}" BorderBrush="{DynamicResource DevTools.Border}" BorderThickness="1" Padding="8" Margin="6" automation:AutomationProperties.Name="XAML" />
-            </ScrollViewer>
+            <Grid Background="{TemplateBinding Background}">
+                <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+                <dev:DevToolsSurface Kind="Toolbar" HorizontalContentAlignment="Stretch">
+                    <WrapPanel VerticalAlignment="Center">
+                        <TextBlock Text="XAML source" Style="{StaticResource DevTools.PaneTitle}" Margin="0,0,12,0" />
+                        <dev:DevToolsActionButton Name="PART_Wrap" Label="Word wrap" IconKind="Wrap" IsToggle="True" />
+                        <dev:DevToolsActionButton Label="Copy all" IconKind="Copy" Command="{TemplateBinding CopyCommand}" />
+                        <TextBlock Text="{TemplateBinding CopyStatus}" Style="{StaticResource DevTools.MutedText}" TextWrapping="Wrap" automation:AutomationProperties.LiveSetting="Polite" />
+                    </WrapPanel>
+                </dev:DevToolsSurface>
+                <ScrollViewer Name="PART_CodeScroll" Grid.Row="1" Margin="10" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
+                    <TextBox Name="PART_Editor" Text="{TemplateBinding Text}" AcceptsReturn="True" IsReadOnly="True" VerticalContentAlignment="Top" HorizontalContentAlignment="Left"
+                             Style="{StaticResource DevTools.TextInput}" FontSize="12" FontFamily="{ThemeResource MonoFontFamily}" Foreground="{TemplateBinding Foreground}"
+                             Background="{DynamicResource DevTools.Chrome}" Padding="12" automation:AutomationProperties.Name="XAML" />
+                </ScrollViewer>
+            </Grid>
+            <ControlTemplate.Triggers>
+                <DataTrigger Binding="{Binding IsActive, ElementName=PART_Wrap}" Value="True">
+                    <Setter TargetName="PART_CodeScroll" Property="HorizontalScrollBarVisibility" Value="Disabled" />
+                    <Setter TargetName="PART_Editor" Property="TextWrapping" Value="Wrap" />
+                </DataTrigger>
+            </ControlTemplate.Triggers>
         </ControlTemplate></Setter>
     </Style>
 </ResourceDictionary>

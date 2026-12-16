@@ -1,159 +1,111 @@
-using Clipper2Lib;
-using ClipFillRule = Clipper2Lib.FillRule;
-
 namespace Jalium.UI.Media;
 
-/// <summary>Polygon area operations after curves and child transforms are resolved.</summary>
+/// <summary>Filled-region operations after curves and child transforms are resolved.</summary>
 internal static class GeometryBoolean
 {
-    internal static PathGeometry Combine(PathGeometry first, PathGeometry second, GeometryCombineMode mode, Transform? transform)
-    {
-        var subject = Contours(first); var clip = Contours(second);
-        var frame = Prepare(subject, clip);
-        var rule = Rule(first.FillRule);
-        if (first.FillRule != second.FillRule)
-        {
-            subject = Execute(subject, [], ClipType.Union, rule, frame.Precision);
-            clip = Execute(clip, [], ClipType.Union, Rule(second.FillRule), frame.Precision);
-            rule = ClipFillRule.NonZero;
-        }
-        var operation = mode switch
-        {
-            GeometryCombineMode.Union => ClipType.Union,
-            GeometryCombineMode.Intersect => ClipType.Intersection,
-            GeometryCombineMode.Exclude => ClipType.Difference,
-            GeometryCombineMode.Xor => ClipType.Xor,
-            _ => throw new ArgumentOutOfRangeException(nameof(mode)),
-        };
-        var solution = Execute(subject, clip, operation, rule, frame.Precision);
-        var result = new PathGeometry { FillRule = FillRule.Nonzero };
-        Point Restore(PointD point)
-        {
-            var restored = new Point(point.x + frame.X, point.y + frame.Y);
-            return transform is null ? restored : transform.Value.Transform(restored);
-        }
-        foreach (var contour in solution)
-        {
-            if (contour.Count < 3) continue;
-            var figure = new PathFigure { StartPoint = Restore(contour[0]), IsClosed = true, IsFilled = true };
-            for (var index = 1; index < contour.Count; index++) figure.Segments.Add(new LineSegment(Restore(contour[index]), true));
-            result.Figures.Add(figure);
-        }
-        return result;
-    }
+    internal static PathGeometry Combine(PathGeometry first, PathGeometry second, GeometryCombineMode mode, Transform? transform) =>
+        CreatePath(Resolve(first, second), mode, transform);
+
+    internal static PathGeometry OutlineStrokePolygons(IReadOnlyList<Point[]> polygons) =>
+        CreatePath(new PolygonClipping(polygons, FillRule.Nonzero, [], FillRule.Nonzero), GeometryCombineMode.Union, null);
+
+    internal static PathGeometry Outline(PathGeometry path) =>
+        CreatePath(Resolve(path), GeometryCombineMode.Union, null);
+
+    internal static IntersectionDetail Relate(PathGeometry first, PathGeometry second) =>
+        Resolve(first, second).Relate();
 
     internal static double Area(PathGeometry path)
     {
-        var contours = Contours(path); var frame = Prepare(contours, []);
-        var solution = Execute(contours, [], ClipType.Union, Rule(path.FillRule), frame.Precision);
-        // Compute in the translated frame to avoid catastrophic cancellation at
-        // large world offsets. Normalized holes carry the opposite winding.
-        return Math.Abs(Clipper.Area(solution));
+        var twiceArea = 0.0;
+        var correction = 0.0;
+        foreach (var contour in Resolve(path).GetContours(GeometryCombineMode.Union))
+        {
+            var origin = contour[0];
+            for (var index = 1; index < contour.Length - 1; index++)
+            {
+                var a = contour[index];
+                var b = contour[index + 1];
+                // Center each sum and retain the sign so holes subtract from the area.
+                var term = (a.X - origin.X) * (b.Y - origin.Y) - (a.Y - origin.Y) * (b.X - origin.X);
+                var adjusted = term - correction;
+                var next = twiceArea + adjusted;
+                correction = (next - twiceArea) - adjusted;
+                twiceArea = next;
+            }
+        }
+        return Math.Abs(twiceArea) * 0.5;
     }
-
-    internal static PathGeometry Outline(PathGeometry path) =>
-        Combine(path, new PathGeometry(), GeometryCombineMode.Union, null);
 
     internal static bool BoundaryContains(PathGeometry path, Point point)
     {
-        var contours = Contours(path);
-        var frame = Prepare(contours, []);
-        var outlines = Execute(contours, [], ClipType.Union, Rule(path.FillRule), frame.Precision);
-        var x = point.X - frame.X;
-        var y = point.Y - frame.Y;
-        foreach (var contour in outlines)
-        for (var index = 0; index < contour.Count; index++)
+        var region = Resolve(path);
+        var x = point.X - region.Origin.X;
+        var y = point.Y - region.Origin.Y;
+        const double epsilon = 1e-8;
+        foreach (var contour in region.GetContours(GeometryCombineMode.Union))
         {
-            var a = contour[index];
-            var b = contour[(index + 1) % contour.Count];
-            const double epsilon = 1e-8;
-            if (x < Math.Min(a.x, b.x) - epsilon || x > Math.Max(a.x, b.x) + epsilon ||
-                y < Math.Min(a.y, b.y) - epsilon || y > Math.Max(a.y, b.y) + epsilon) continue;
-            var dx = b.x - a.x; var dy = b.y - a.y;
-            if (Math.Abs((x - a.x) * dy - (y - a.y) * dx) <= epsilon * Math.Sqrt(dx * dx + dy * dy))
-                return true;
+            for (var index = 0; index < contour.Length; index++)
+            {
+                var a = contour[index];
+                var b = contour[(index + 1) % contour.Length];
+                if (x < Math.Min(a.X, b.X) - epsilon || x > Math.Max(a.X, b.X) + epsilon ||
+                    y < Math.Min(a.Y, b.Y) - epsilon || y > Math.Max(a.Y, b.Y) + epsilon)
+                    continue;
+
+                var dx = b.X - a.X;
+                var dy = b.Y - a.Y;
+                if (Math.Abs((x - a.X) * dy - (y - a.Y) * dx) <= epsilon * Math.Sqrt(dx * dx + dy * dy))
+                    return true;
+            }
         }
         return false;
     }
 
-    internal static IntersectionDetail Relate(PathGeometry first, PathGeometry second)
-    {
-        var subject = Contours(first);
-        var clip = Contours(second);
-        var frame = Prepare(subject, clip);
-        subject = Execute(subject, [], ClipType.Union, Rule(first.FillRule), frame.Precision);
-        clip = Execute(clip, [], ClipType.Union, Rule(second.FillRule), frame.Precision);
-        if (Execute(subject, clip, ClipType.Intersection, ClipFillRule.NonZero, frame.Precision).Count == 0)
-            return IntersectionDetail.Empty;
-        if (Execute(clip, subject, ClipType.Difference, ClipFillRule.NonZero, frame.Precision).Count == 0)
-            return IntersectionDetail.FullyContains;
-        if (Execute(subject, clip, ClipType.Difference, ClipFillRule.NonZero, frame.Precision).Count == 0)
-            return IntersectionDetail.FullyInside;
-        return IntersectionDetail.Intersects;
-    }
+    private static PolygonClipping Resolve(PathGeometry first, PathGeometry second) =>
+        new(Contours(first), first.FillRule, Contours(second), second.FillRule);
 
-    private static ClipFillRule Rule(FillRule rule) => rule == FillRule.EvenOdd ? ClipFillRule.EvenOdd : ClipFillRule.NonZero;
+    private static PolygonClipping Resolve(PathGeometry path) =>
+        new(Contours(path), path.FillRule, [], FillRule.Nonzero);
 
-    private static PathsD Execute(PathsD subject, PathsD clip, ClipType operation, ClipFillRule rule, int precision)
+    private static PathGeometry CreatePath(PolygonClipping region, GeometryCombineMode mode, Transform? transform)
     {
-        if (subject.Count == 0 && clip.Count == 0) return [];
-        var engine = new ClipperD(precision) { PreserveCollinear = true };
-        engine.AddSubject(subject); engine.AddClip(clip);
-        var result = new PathsD();
-        if (!engine.Execute(operation, rule, result))
-            throw new InvalidOperationException("Geometry polygon clipping failed.");
+        var result = new PathGeometry { FillRule = FillRule.Nonzero };
+        foreach (var contour in region.GetContours(mode))
+        {
+            var figure = new PathFigure { StartPoint = Restore(contour[0]), IsClosed = true, IsFilled = true };
+            for (var index = 1; index < contour.Length; index++)
+                figure.Segments.Add(new LineSegment(Restore(contour[index]), true));
+            result.Figures.Add(figure);
+        }
         return result;
+
+        Point Restore(Point local)
+        {
+            var world = new Point(local.X + region.Origin.X, local.Y + region.Origin.Y);
+            return transform is null ? world : transform.Value.Transform(world);
+        }
     }
 
-    private static PathsD Contours(PathGeometry path)
+    private static List<Point[]> Contours(PathGeometry path)
     {
-        var result = new PathsD();
+        var result = new List<Point[]>();
         foreach (var figure in path.Figures)
         {
-            if (!figure.IsFilled) continue;
-            var contour = new PathD { new PointD(figure.StartPoint.X, figure.StartPoint.Y) };
+            if (!figure.IsFilled)
+                continue;
+
+            var contour = new List<Point> { figure.StartPoint };
             foreach (var segment in figure.Segments)
             {
-                if (segment is LineSegment line) contour.Add(new PointD(line.Point.X, line.Point.Y));
+                if (segment is LineSegment line)
+                    contour.Add(line.Point);
                 else if (segment is PolyLineSegment poly)
-                    foreach (var point in poly.Points) contour.Add(new PointD(point.X, point.Y));
+                    contour.AddRange(poly.Points);
             }
-            if (contour.Count >= 3) result.Add(contour);
+            if (contour.Count >= 3)
+                result.Add(contour.ToArray());
         }
         return result;
-    }
-
-    private static (double X, double Y, int Precision) Prepare(PathsD first, PathsD second)
-    {
-        var minX = double.PositiveInfinity; var minY = double.PositiveInfinity;
-        var maxX = double.NegativeInfinity; var maxY = double.NegativeInfinity;
-        void Bounds(PathsD paths)
-        {
-            foreach (var contour in paths) foreach (var point in contour)
-            {
-                if (!double.IsFinite(point.x) || !double.IsFinite(point.y))
-                    throw new ArgumentException("Geometry polygon coordinates must be finite.");
-                minX = Math.Min(minX, point.x); minY = Math.Min(minY, point.y);
-                maxX = Math.Max(maxX, point.x); maxY = Math.Max(maxY, point.y);
-            }
-        }
-        Bounds(first); Bounds(second);
-        if (double.IsPositiveInfinity(minX)) return (0, 0, 8);
-        var x = minX / 2 + maxX / 2; var y = minY / 2 + maxY / 2;
-        var extent = Math.Max(Math.Max(Math.Abs(minX - x), Math.Abs(maxX - x)),
-            Math.Max(Math.Abs(minY - y), Math.Abs(maxY - y)));
-        if (!double.IsFinite(extent) || extent > 1e14)
-            throw new ArgumentOutOfRangeException(nameof(first), "Geometry polygon extent exceeds the supported clipping range.");
-        // Keep integer working coordinates within 1e14 while retaining up to
-        // eight decimal places for ordinary UI geometry. Clipper's integer
-        // engine supplies the winding, holes, concavity and self intersections.
-        var precision = Math.Clamp((int)Math.Floor(14 - Math.Log10(Math.Max(extent, 1))), 0, 8);
-        void Shift(PathsD paths)
-        {
-            foreach (var contour in paths) for (var index = 0; index < contour.Count; index++)
-                contour[index] = new PointD(contour[index].x - x, contour[index].y - y);
-        }
-        Shift(first); Shift(second);
-        return (x, y, precision);
     }
 }

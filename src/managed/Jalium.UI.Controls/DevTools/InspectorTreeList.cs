@@ -4,6 +4,7 @@ using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
 using Jalium.UI.Controls.Primitives;
+using Jalium.UI.Data;
 using Jalium.UI.Media;
 using Jalium.UI.Automation;
 using Jalium.UI.Automation.Peers;
@@ -22,6 +23,9 @@ internal sealed class InspectorRow
 {
     public Visual Visual { get; }
     public int Depth { get; }
+    public string Label { get; }
+    public string SizeText { get; }
+    public DevToolsIconKind Icon { get; }
     public string DisplayName { get; }
     public bool HasChildren { get; set; }
     public bool IsExpanded { get; set; }
@@ -32,12 +36,46 @@ internal sealed class InspectorRow
     /// expand/collapse reveal stagger without an O(n) IndexOf per realized container.</summary>
     public int Index = -1;
 
+    static InspectorRow()
+    {
+        PropertyAccessorRegistry.Register(typeof(InspectorRow), nameof(Label), value => ((InspectorRow)value).Label);
+        PropertyAccessorRegistry.Register(typeof(InspectorRow), nameof(SizeText), value => ((InspectorRow)value).SizeText);
+        PropertyAccessorRegistry.Register(typeof(InspectorRow), nameof(Icon), value => ((InspectorRow)value).Icon);
+        PropertyAccessorRegistry.Register(typeof(InspectorRow), nameof(DisplayName), value => ((InspectorRow)value).DisplayName);
+    }
+
     public InspectorRow(Visual visual, int depth)
     {
         Visual = visual;
         Depth = depth;
-        DisplayName = DevToolsWindow.GetVisualDisplayName(visual);
+        Label = visual.GetType().Name + Identity(visual);
+        SizeText = visual is FrameworkElement { ActualWidth: > 0, ActualHeight: > 0 } element
+            ? $"{element.ActualWidth:F0}×{element.ActualHeight:F0}" : string.Empty;
+        int children = visual.VisualChildrenCount;
+        DisplayName = Label + (SizeText.Length > 0 ? " " + SizeText : "") + (children > 0 ? $" ({children})" : "");
+        Icon = visual switch
+        {
+            Window => DevToolsIconKind.Window,
+            Panel => DevToolsIconKind.Grid,
+            TextBlock or TextBox => DevToolsIconKind.Text,
+            ItemsControl => DevToolsIconKind.List,
+            ButtonBase => DevToolsIconKind.Focus,
+            Image => DevToolsIconKind.Image,
+            _ => DevToolsIconKind.Element,
+        };
     }
+
+    private static string Identity(Visual visual) => visual switch
+    {
+        Window window => $" \"{window.Title}\"",
+        TextBlock { Text.Length: > 0 } text => QuotedPreview(text.Text),
+        ContentControl { Content: string content } => QuotedPreview(content),
+        FrameworkElement { Name.Length: > 0 } element => " #" + element.Name,
+        _ => string.Empty,
+    };
+
+    private static string QuotedPreview(string value) => $" \"{(value.Length > 20 ? value[..20] + "..." : value)}\"";
+    public override string ToString() => DisplayName;
 }
 
 /// <summary>
@@ -76,7 +114,8 @@ internal sealed class InspectorRowContainer : DevToolsTreeItem
             Row = row;
             _onToggle = onToggle;
             SetCurrentValue(LevelProperty, row.Depth);
-            SetCurrentValue(ContentProperty, row.DisplayName);
+            SetCurrentValue(ContentProperty, row);
+            AutomationProperties.SetName(this, row.DisplayName);
             SetCurrentValue(HasChildrenProperty, row.HasChildren);
             SetCurrentValue(IsExpandedProperty, row.IsExpanded);
             SetCurrentValue(ChevronAngleProperty, row.ChevronAngle);
@@ -91,6 +130,7 @@ internal sealed class InspectorRowContainer : DevToolsTreeItem
             Row = null;
             _onToggle = null;
             ClearValue(ContentProperty);
+            ClearValue(AutomationProperties.NameProperty);
             ClearValue(LevelProperty);
             ClearValue(HasChildrenProperty);
             ClearValue(IsExpandedProperty);

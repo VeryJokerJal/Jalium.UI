@@ -20,7 +20,7 @@ namespace Jalium.UI.Tests;
 /// class must therefore also pass under <c>dotnet test -c Release</c>.
 /// </remarks>
 [Collection("Application")]
-public sealed class ImagePipelineFailureContractTests
+public sealed class ImagePipelineFailureContractTests : ImageDecoderTestBase
 {
     private sealed class DecoderFault : InvalidOperationException
     {

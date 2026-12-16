@@ -28,20 +28,30 @@ public sealed class DevToolsPrimitiveTemplateTests
     {
         var button = new DevToolsActionButton { Label = "Refresh" };
         Layout(button);
-        Assert.Equal("REFRESH", Part<TextBlock>(button, "PART_Label").Text);
+        Assert.Equal("Refresh", Part<TextBlock>(button, "PART_Label").Text);
         Assert.Equal(Visibility.Collapsed, Part<TextBlock>(button, "PART_Icon").Visibility);
         button.Icon = "↻";
         button.Label = "Start recording";
         button.Variant = DevToolsButtonVariant.Primary;
         Assert.Equal("↻", Part<TextBlock>(button, "PART_Icon").Text);
         Assert.Equal(Visibility.Visible, Part<TextBlock>(button, "PART_Icon").Visibility);
-        Assert.Equal("START RECORDING", Part<TextBlock>(button, "PART_Label").Text);
-        Assert.Equal(Color.FromRgb(0xFF, 0xB2, 0x2E), ColorOf(Part<Border>(button, "PART_Surface").Background));
+        Assert.Equal("Start recording", Part<TextBlock>(button, "PART_Label").Text);
+        button.IconKind = DevToolsIconKind.Record;
+        var vector = Part<DevToolsIcon>(button, "PART_VectorIcon");
+        Assert.Equal(DevToolsIconKind.Record, vector.Kind);
+        Assert.Equal(Visibility.Visible, vector.Visibility);
+        Assert.Equal(Visibility.Collapsed, Part<TextBlock>(button, "PART_Icon").Visibility);
+        Assert.Same(Part<TextBlock>(button, "PART_Label").Foreground, vector.Foreground);
+        Assert.Same(button.TryFindResource("DevTools.Accent"), Part<Border>(button, "PART_Surface").Background);
         button.Variant = DevToolsButtonVariant.Danger;
-        Assert.Equal(Color.FromRgb(0xF2, 0x65, 0x5C), ColorOf(Part<Border>(button, "PART_Surface").Background));
+        Assert.Same(button.TryFindResource("DevTools.ActionDanger"), Part<Border>(button, "PART_Surface").Background);
+        Assert.Same(button.TryFindResource("DevTools.ActionDangerInk"), vector.Foreground);
         button.Variant = DevToolsButtonVariant.Default;
         button.IsActive = true;
-        Assert.Equal(Color.FromRgb(0xFF, 0xB2, 0x2E), ColorOf(Part<Border>(button, "PART_Surface").BorderBrush));
+        Assert.Same(button.TryFindResource("DevTools.ActionSelectedBorder"), Part<Border>(button, "PART_Surface").BorderBrush);
+        button.IconKind = DevToolsIconKind.None;
+        Assert.Equal(Visibility.Collapsed, vector.Visibility);
+        Assert.Equal(Visibility.Visible, Part<TextBlock>(button, "PART_Icon").Visibility);
     }
 
     [Theory]
@@ -83,7 +93,7 @@ public sealed class DevToolsPrimitiveTemplateTests
         style.Setters.Add(new Setter(Control.ForegroundProperty, foreground));
         style.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(13, 7, 13, 7)));
         var button = new DevToolsActionButton { Label = "Copy", Style = style };
-        button.Resources["DevTools.Control"] = background;
+        button.Resources["DevTools.ActionSurface"] = background;
         Layout(button);
         Assert.Same(background, Part<Border>(button, "PART_Surface").Background);
         Assert.Same(foreground, Part<TextBlock>(button, "PART_Label").Foreground);
@@ -123,7 +133,7 @@ public sealed class DevToolsPrimitiveTemplateTests
         Assert.Equal(1, selector.SelectedIndex);
         Assert.Equal(new[] { 1 }, calls);
         var selected = Assert.IsType<DevToolsSegmentItem>(selector.Items[1]);
-        Assert.Equal(Visibility.Visible, Part<Border>(selected, "PART_Dot").Visibility);
+        Assert.Equal(Visibility.Visible, Part<Border>(selected, "PART_Selection").Visibility);
         Assert.Equal("Visual tree", UIElementAutomationPeer.CreatePeerForElement(selected)!.GetName());
         selected.IsEnabled = false;
         selector.SetSelectedSilent(2);
@@ -238,21 +248,28 @@ public sealed class DevToolsPrimitiveTemplateTests
     [InlineData(DevToolsButtonVariant.Default, "Normal")]
     [InlineData(DevToolsButtonVariant.Default, "Hover")]
     [InlineData(DevToolsButtonVariant.Default, "Active")]
+    [InlineData(DevToolsButtonVariant.Default, "ActiveHover")]
+    [InlineData(DevToolsButtonVariant.Default, "ActivePressed")]
     [InlineData(DevToolsButtonVariant.Primary, "Primary")]
     [InlineData(DevToolsButtonVariant.Primary, "PrimaryPressed")]
     [InlineData(DevToolsButtonVariant.Danger, "Danger")]
     [InlineData(DevToolsButtonVariant.Danger, "DangerPressed")]
     public void ActionTextKeepsReadableContrastInSemanticStates(DevToolsButtonVariant variant, string state)
     {
-        var button = new DevToolsActionButton { Label = "Action", Variant = variant };
+        var button = new DevToolsActionButton
+        {
+            Label = "Action",
+            Variant = variant,
+            IsActive = state.StartsWith("Active", StringComparison.Ordinal),
+        };
         Layout(button);
         Assert.True(VisualStateManager.GoToState(button, state, false));
         Color foreground = ColorOf(Part<TextBlock>(button, "PART_Label").Foreground);
         Color background = ColorOf(Part<Border>(button, "PART_Surface").Background);
-        // The active state uses a translucent amber layer over the control surface.
+        // Default toolbar actions use the toolbar as their background.
         if (background.A < 255)
         {
-            var surface = Color.FromRgb(0x21, 0x26, 0x2F);
+            var surface = ColorOf(button.TryFindResource("DevTools.Chrome") as Brush);
             double alpha = background.A / 255.0;
             background = Color.FromRgb((byte)(background.R * alpha + surface.R * (1-alpha)),
                 (byte)(background.G * alpha + surface.G * (1-alpha)), (byte)(background.B * alpha + surface.B * (1-alpha)));
@@ -273,7 +290,7 @@ public sealed class DevToolsPrimitiveTemplateTests
         var tabs = Part<TabControl>(workspace, "PART_Tabs");
         Assert.Equal(9, tabs.Items.Count);
         Assert.Same(inspector, Assert.IsType<TabItem>(tabs.Items[0]).Content);
-        Assert.Equal(Color.FromRgb(0xDD, 0xE2, 0xE9), ColorOf(Assert.IsType<TabItem>(tabs.Items[0]).Foreground));
+        Assert.Same(tabs.TryFindResource("DevTools.Accent"), Assert.IsType<TabItem>(tabs.Items[0]).Foreground);
         source.Page = DevToolsPage.Tools;
         Assert.Equal(7, tabs.SelectedIndex);
         var changes = new List<DevToolsPageChangedEventArgs>();
@@ -298,6 +315,40 @@ public sealed class DevToolsPrimitiveTemplateTests
         Assert.NotSame(tabs, replacementTabs);
         Assert.Equal(2, replacementTabs.SelectedIndex);
         Assert.Same(inspector, Assert.IsType<TabItem>(replacementTabs.Items[0]).Content);
+    }
+
+    [Fact]
+    public void NavigationRailResizesAndKeyboardShortcutsSelectTheCorrespondingPage()
+    {
+        var workspace = new DevToolsWorkspace { TargetTitle = "Gallery" };
+        Layout(workspace, 1160, 700);
+        var tabs = Part<TabControl>(workspace, "PART_Tabs");
+        var rail = Part<Border>(tabs, "PART_Rail");
+        var first = Assert.IsType<TabItem>(tabs.Items[0]);
+        double expandedWidth = rail.ActualWidth;
+        Assert.Equal(Visibility.Visible, Part<TextBlock>(first, "PART_NavLabel").Visibility);
+        Assert.InRange(first.TranslatePoint(new Point(), rail).Y, 0, 16);
+
+        Layout(workspace, 520, 500);
+        Assert.True(workspace.IsNavigationCompact);
+        Assert.InRange(rail.ActualWidth, 40, expandedWidth - 60);
+        Assert.InRange(first.ActualWidth, 36, rail.ActualWidth - 8);
+        Assert.Equal(Visibility.Collapsed, Part<TextBlock>(first, "PART_NavLabel").Visibility);
+        Assert.InRange(first.TranslatePoint(new Point(), rail).Y, 0, 16);
+        Assert.Equal("Inspector", first.GetAutomationPeer()!.GetName());
+        var shortcut = (KeyEventArgs)Activator.CreateInstance(typeof(KeyEventArgs), BindingFlags.Instance | BindingFlags.NonPublic,
+            null, new object[] { UIElement.PreviewKeyDownEvent, Key.D9, ModifierKeys.Alt, true, false, 1 }, null)!;
+        first.RaiseEvent(shortcut);
+        Assert.True(shortcut.Handled);
+        Assert.Equal(DevToolsPage.Repl, workspace.SelectedPage);
+        Assert.Equal("REPL", Part<TextBlock>(tabs, "PART_PageTitle").Text);
+
+        Layout(workspace, 1160, 700);
+        Assert.False(workspace.IsNavigationCompact);
+        Assert.Equal(expandedWidth, rail.ActualWidth);
+        Assert.Equal(8, tabs.SelectedIndex);
+        workspace.TargetTitle = "";
+        Assert.Equal(Visibility.Collapsed, Part<Border>(tabs, "PART_Target").Visibility);
     }
 
     [Fact]
@@ -393,7 +444,7 @@ public sealed class DevToolsPrimitiveTemplateTests
         Assert.Equal(0, row.VisualChildrenCount);
         Layout(row, 400, 28);
         Assert.Equal(42, row.IndentWidth);
-        var arrow = Part<Jalium.UI.Shapes.Path>(row, "PART_Chevron");
+        var arrow = Part<DevToolsIcon>(row, "PART_Chevron");
         Assert.Equal(-90, Assert.IsType<RotateTransform>(arrow.RenderTransform).Angle);
         row.IsExpanded = true;
         Assert.Equal(0, Assert.IsType<RotateTransform>(arrow.RenderTransform).Angle);

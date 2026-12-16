@@ -59,7 +59,7 @@ public partial class PopupBorderRenderingTests
         centeringPanel.Children.Add(card);
         var template = new ControlTemplate(typeof(ContentDialog));
         template.SetVisualTree(() => centeringPanel);
-        var dialog = new ContentDialog { Template = template, Visibility = Visibility.Visible };
+        var dialog = new ContentDialog { Template = template, Visibility = Visibility.Visible, UseLayoutRounding = true };
         dialog.Measure(new Size(400, 301));
         dialog.Arrange(new Rect(0, 0, 400, 301));
 

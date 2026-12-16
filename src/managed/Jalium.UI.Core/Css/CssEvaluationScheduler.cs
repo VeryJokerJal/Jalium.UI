@@ -24,7 +24,7 @@ internal static class CssEvaluationScheduler
 
     private sealed class PendingNodes(bool subtree)
     {
-        private readonly List<WeakReference<CssNode?>> _references = [];
+        private readonly List<WeakReference<CssNode>?> _references = [];
         private int _count;
 
         public void Add(CssNode node)
@@ -33,7 +33,7 @@ internal static class CssEvaluationScheduler
                 return;
 
             if (_count < _references.Count)
-                _references[_count].SetTarget(node);
+                _references[_count] = new(node);
             else
                 _references.Add(new(node));
             _count++;
@@ -47,13 +47,14 @@ internal static class CssEvaluationScheduler
             for (int i = 0; i < _count; i++)
             {
                 var reference = _references[i];
-                if (reference.TryGetTarget(out var node) && node is not null)
+                if (reference is not null && reference.TryGetTarget(out var node))
                 {
                     // Evaluation callbacks may enqueue this node for the next batch.
                     node.SetCssEvaluationPending(subtree, false);
                     liveNodes.Add(node);
                 }
-                reference.SetTarget(null);
+                // Reuse the list's backing array, not the weak handles.
+                _references[i] = null;
             }
             _count = 0;
             if (_references.Count > MaxReusablePendingCount)

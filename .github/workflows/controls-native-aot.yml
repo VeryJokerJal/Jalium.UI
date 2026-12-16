@@ -1,0 +1,32 @@
+name: Control Native AOT contracts
+
+on:
+  pull_request:
+    paths:
+      - 'src/managed/**'
+      - 'tests/Jalium.UI.Css.AotSmoke/**'
+      - 'Directory.Build.*'
+      - 'global.json'
+      - '.github/workflows/controls-native-aot.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  controls-native-aot:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.300
+      - name: Publish and run Native AOT control smoke
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP 'controls-native-aot'
+          dotnet publish tests/Jalium.UI.Css.AotSmoke/Jalium.UI.Css.AotSmoke.csproj -c Release -r win-x64 -o $output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $output 'Jalium.UI.Css.AotSmoke.exe') --controls-only
+          exit $LASTEXITCODE

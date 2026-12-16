@@ -13,7 +13,7 @@
         <Setter Property="Visibility" Value="Collapsed" />
         <Setter Property="FontFamily" Value="{ThemeResource MonoFontFamily}" />
         <Setter Property="FontSize" Value="10" />
-        <Setter Property="Foreground" Value="#C88C919B" />
+        <Setter Property="Foreground" Value="{ThemeResource DebugHudForeground}" />
         <Setter Property="Template">
             <ControlTemplate TargetType="DebugHudOverlay">
                 <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"

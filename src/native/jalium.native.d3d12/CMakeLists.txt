@@ -9,6 +9,7 @@ set(HEADERS
     include/d3d12_frame_latency_selection.h
     include/d3d12_impeller_engine.h
     include/d3d12_stroke_mask_cache.h
+    include/d3d12_stroke_mesh.h
     include/d3d12_ink_layer.h
     include/d3d12_pipeline.h
     include/d3d12_path_engine_selection.h
@@ -50,6 +51,7 @@ set(SHADER_SOURCES
     shaders/rounded_clip.hlsli
     shaders/sdf_rect.ps.hlsl
     shaders/sdf_rect.vs.hlsl
+    shaders/stroke_mesh.vs.hlsl
     ../jalium.native.core/shaders/continuous_corner.hlsli
     ../jalium.native.core/shaders/elliptical_clip.hlsli
 )

@@ -119,45 +119,63 @@ internal static class BitmapPixelResampler
         if (targetWidth <= 0 || targetHeight <= 0 || srcWidth <= 0 || srcHeight <= 0)
             return source;
 
-        var sourcePixels = source.Pixels.Span;
+        return ResamplePixels(source.Pixels.Span, srcWidth, srcHeight, source.Stride, source.Format,
+            targetWidth, targetHeight);
+    }
+
+    internal static DecodedImage ResamplePixels(
+        ReadOnlySpan<byte> sourcePixels, int srcWidth, int srcHeight, int sourceStride,
+        NativePixelFormat format, int targetWidth, int targetHeight)
+    {
         var targetStride = checked(targetWidth * 4);
         var targetPixels = new byte[checked(targetStride * targetHeight)];
 
-        // Bilinear sampling is O(display pixels), unlike the old scalar box filter whose
-        // work remained O(source pixels) for every thumbnail. The half-pixel mapping keeps
-        // edges stable while a card moves between adjacent decode buckets.
-        for (var y = 0; y < targetHeight; y++)
+        // The same horizontal sample applies to every row. Use a bounded table so even very
+        // wide images can reuse the coordinates without allocating another managed buffer.
+        Span<HorizontalSample> samples = stackalloc HorizontalSample[256];
+        for (var startX = 0; startX < targetWidth;)
         {
-            var sourceY = ((y + 0.5d) * srcHeight / targetHeight) - 0.5d;
-            var y0 = Math.Clamp((int)Math.Floor(sourceY), 0, srcHeight - 1);
-            var y1 = Math.Min(y0 + 1, srcHeight - 1);
-            var fy = Math.Clamp(sourceY - y0, 0d, 1d);
-            var row0 = y0 * source.Stride;
-            var row1 = y1 * source.Stride;
-            var targetRow = y * targetStride;
-
-            for (var x = 0; x < targetWidth; x++)
+            var columnCount = Math.Min(samples.Length, targetWidth - startX);
+            for (var x = 0; x < columnCount; x++)
             {
-                var sourceX = ((x + 0.5d) * srcWidth / targetWidth) - 0.5d;
+                var sourceX = ((startX + x + 0.5d) * srcWidth / targetWidth) - 0.5d;
                 var x0 = Math.Clamp((int)Math.Floor(sourceX), 0, srcWidth - 1);
                 var x1 = Math.Min(x0 + 1, srcWidth - 1);
-                var fx = Math.Clamp(sourceX - x0, 0d, 1d);
-                var p00 = row0 + (x0 * 4);
-                var p10 = row0 + (x1 * 4);
-                var p01 = row1 + (x0 * 4);
-                var p11 = row1 + (x1 * 4);
-                var destination = targetRow + (x * 4);
+                samples[x] = new HorizontalSample(x0 * 4, x1 * 4, Math.Clamp(sourceX - x0, 0d, 1d));
+            }
 
-                for (var channel = 0; channel < 4; channel++)
+            for (var y = 0; y < targetHeight; y++)
+            {
+                var sourceY = ((y + 0.5d) * srcHeight / targetHeight) - 0.5d;
+                var y0 = Math.Clamp((int)Math.Floor(sourceY), 0, srcHeight - 1);
+                var y1 = Math.Min(y0 + 1, srcHeight - 1);
+                var fy = Math.Clamp(sourceY - y0, 0d, 1d);
+                var row0 = y0 * sourceStride;
+                var row1 = y1 * sourceStride;
+                var targetRow = y * targetStride + startX * 4;
+
+                for (var x = 0; x < columnCount; x++)
                 {
-                    var top = sourcePixels[p00 + channel] +
-                              ((sourcePixels[p10 + channel] - sourcePixels[p00 + channel]) * fx);
-                    var bottom = sourcePixels[p01 + channel] +
-                                 ((sourcePixels[p11 + channel] - sourcePixels[p01 + channel]) * fx);
-                    targetPixels[destination + channel] =
-                        (byte)Math.Clamp((int)Math.Round(top + ((bottom - top) * fy)), 0, 255);
+                    var sample = samples[x];
+                    var p00 = row0 + sample.LeftOffset;
+                    var p10 = row0 + sample.RightOffset;
+                    var p01 = row1 + sample.LeftOffset;
+                    var p11 = row1 + sample.RightOffset;
+                    var destination = targetRow + x * 4;
+
+                    for (var channel = 0; channel < 4; channel++)
+                    {
+                        var top = sourcePixels[p00 + channel] +
+                                  ((sourcePixels[p10 + channel] - sourcePixels[p00 + channel]) * sample.Fraction);
+                        var bottom = sourcePixels[p01 + channel] +
+                                     ((sourcePixels[p11 + channel] - sourcePixels[p01 + channel]) * sample.Fraction);
+                        targetPixels[destination + channel] =
+                            (byte)Math.Clamp((int)Math.Round(top + ((bottom - top) * fy)), 0, 255);
+                    }
                 }
             }
+
+            startX += columnCount;
         }
 
         return new DecodedImage(
@@ -165,8 +183,11 @@ internal static class BitmapPixelResampler
             targetWidth,
             targetHeight,
             targetStride,
-            source.Format);
+            format,
+            bufferIsExclusive: true);
     }
+
+    private readonly record struct HorizontalSample(int LeftOffset, int RightOffset, double Fraction);
 
     private static int NextPowerOfTwo(int value)
     {

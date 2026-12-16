@@ -59,6 +59,7 @@ public sealed class AnimationIdleFrameLoopTests
             Dispatcher.SetAsMainThread();
             CompositionTarget.ResumeRendering();
             CompositionTarget.NotifyRenderableWindowAdded();
+            string initialFrameState = DescribeFrameState();
             using var timeout = new Timer(_ => dispatcher.BeginInvoke(() =>
             {
                 timedOut = true;
@@ -72,7 +73,7 @@ public sealed class AnimationIdleFrameLoopTests
             // animation frames, mouse events, button clicks, or paint messages.
             Dispatcher.PushFrame(frame);
 
-            Assert.False(timedOut, "The idle frame source did not advance the animation.");
+            Assert.False(timedOut, $"The idle frame source did not advance the animation. Initial: {initialFrameState}; timed out: {DescribeFrameState()}");
             Assert.True(changes >= 5);
             Assert.True(host.Invalidations >= 5);
             Assert.NotEqual(0d, transform.Angle);
@@ -88,6 +89,18 @@ public sealed class AnimationIdleFrameLoopTests
             mainField.SetValue(null, previousMain);
             dispatcher.CoreDispatcher.Dispose();
         }
+    }
+
+    private static string DescribeFrameState()
+    {
+        object? Read(string name) => typeof(CompositionTarget).GetField(name,
+            BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null);
+        var rendering = Read("Rendering") as Delegate;
+        return $"windows={Read("_renderableWindowCount")}, subscribers={Read("_subscriberCount")}, " +
+            $"timer={Read("_timerRunning")}, nativeThread={(Read("_hrtThread") as Thread)?.IsAlive}, " +
+            $"posted={Read("_framePosted")}, requested={Read("_frameRequested")}, " +
+            $"managerSubscribed={AnimationManager.IsSubscribedToRendering}, tracked={AnimationManager.TrackedSubscriptionCount}, " +
+            $"handlers={string.Join(",", rendering?.GetInvocationList().Select(handler => handler.Method.DeclaringType?.Name + "." + handler.Method.Name) ?? [])}";
     }
 
     private sealed class Element : FrameworkElement;

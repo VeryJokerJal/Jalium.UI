@@ -1,7 +1,6 @@
 // High-level LSP client wrapping JsonRpcConnection with typed methods for all LSP features.
 
 using System.Diagnostics;
-using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
 using Jalium.UI.Controls.Editor.LanguageServer.Protocol;
 
@@ -11,13 +10,6 @@ namespace Jalium.UI.Controls.Editor.LanguageServer.Client;
 /// A full-featured LSP client that manages the server lifecycle, initialization handshake,
 /// and provides typed async methods for every LSP request/notification.
 /// </summary>
-/// <remarks>
-/// LSP request/response payloads are serialized through reflection-based <see cref="System.Text.Json.JsonSerializer"/>
-/// overloads. Trim/AOT-safe usage requires consumers to register a generated
-/// <see cref="System.Text.Json.Serialization.JsonSerializerContext"/> that covers every LSP type they exchange.
-/// </remarks>
-[RequiresUnreferencedCode("LSP request/response (de)serialization uses reflection-based System.Text.Json overloads.")]
-[RequiresDynamicCode("LSP request/response (de)serialization may use runtime code generation in System.Text.Json.")]
 internal sealed class LspClient : IAsyncDisposable
 {
     private readonly LanguageServerConfig _config;
@@ -139,7 +131,7 @@ internal sealed class LspClient : IAsyncDisposable
                 WorkspaceFolders = workspaceFolders,
                 Capabilities = CreateClientCapabilities(),
                 InitializationOptions = _config.InitializationOptions != null
-                    ? JsonSerializer.SerializeToElement(_config.InitializationOptions)
+                    ? LspJson.Serialize(_config.InitializationOptions, LspJson.CreateOptions(_config.JsonTypeInfoResolver))
                     : null,
                 Trace = "off",
             };
@@ -150,7 +142,7 @@ internal sealed class LspClient : IAsyncDisposable
             _serverCapabilities = result?.Capabilities ?? new ServerCapabilities();
             ParseServerCapabilities(_serverCapabilities);
 
-            await _connection.SendNotificationAsync(LspMethods.Initialized, new { }, ct).ConfigureAwait(false);
+            await _connection.SendNotificationAsync(LspMethods.Initialized, LspJson.EmptyObject, ct).ConfigureAwait(false);
             _initialized = true;
 
             ServerInitialized?.Invoke(_serverCapabilities);
@@ -318,7 +310,7 @@ internal sealed class LspClient : IAsyncDisposable
                 {
                     Requests = new SemanticTokensRequestCapabilities
                     {
-                        Full = JsonSerializer.SerializeToElement(new { delta = true }),
+                        Full = LspJson.DeltaCapability,
                         Range = true,
                     },
                     TokenTypes = [
@@ -388,7 +380,7 @@ internal sealed class LspClient : IAsyncDisposable
             }
             else if (sync.ValueKind == JsonValueKind.Object)
             {
-                var options = sync.Deserialize<TextDocumentSyncOptions>();
+                var options = LspJson.Deserialize<TextDocumentSyncOptions>(sync);
                 _syncKind = options?.Change ?? TextDocumentSyncKind.None;
                 if (options?.Save.HasValue == true)
                 {
@@ -407,7 +399,7 @@ internal sealed class LspClient : IAsyncDisposable
             var stp = caps.SemanticTokensProvider.Value;
             if (stp.ValueKind == JsonValueKind.Object)
             {
-                _semanticTokensOptions = stp.Deserialize<SemanticTokensOptions>();
+                _semanticTokensOptions = LspJson.Deserialize<SemanticTokensOptions>(stp);
             }
         }
     }
@@ -431,7 +423,7 @@ internal sealed class LspClient : IAsyncDisposable
             case LspMethods.TextDocumentPublishDiagnostics:
                 if (@params.HasValue)
                 {
-                    var diag = @params.Value.Deserialize<PublishDiagnosticsParams>();
+                    var diag = LspJson.Deserialize<PublishDiagnosticsParams>(@params.Value);
                     if (diag != null) DiagnosticsPublished?.Invoke(diag);
                 }
                 break;
@@ -439,7 +431,7 @@ internal sealed class LspClient : IAsyncDisposable
             case LspMethods.WindowLogMessage:
                 if (@params.HasValue)
                 {
-                    var log = @params.Value.Deserialize<LogMessageParams>();
+                    var log = LspJson.Deserialize<LogMessageParams>(@params.Value);
                     if (log != null) LogMessageReceived?.Invoke(log);
                 }
                 break;
@@ -447,7 +439,7 @@ internal sealed class LspClient : IAsyncDisposable
             case LspMethods.WindowShowMessage:
                 if (@params.HasValue)
                 {
-                    var msg = @params.Value.Deserialize<ShowMessageParams>();
+                    var msg = LspJson.Deserialize<ShowMessageParams>(@params.Value);
                     if (msg != null) ShowMessageReceived?.Invoke(msg);
                 }
                 break;
@@ -455,7 +447,7 @@ internal sealed class LspClient : IAsyncDisposable
             case LspMethods.Progress:
                 if (@params.HasValue)
                 {
-                    var progress = @params.Value.Deserialize<ProgressParams>();
+                    var progress = LspJson.Deserialize<ProgressParams>(@params.Value);
                     if (progress != null) ProgressReceived?.Invoke(progress);
                 }
                 break;
@@ -469,38 +461,38 @@ internal sealed class LspClient : IAsyncDisposable
             case LspMethods.WorkspaceApplyEdit:
                 if (@params.HasValue && ApplyEditRequested != null)
                 {
-                    var editParams = @params.Value.Deserialize<ApplyWorkspaceEditParams>();
+                    var editParams = LspJson.Deserialize<ApplyWorkspaceEditParams>(@params.Value);
                     if (editParams != null)
                     {
                         var result = await ApplyEditRequested(editParams).ConfigureAwait(false);
-                        return JsonSerializer.SerializeToElement(result);
+                        return LspJson.Serialize(result);
                     }
                 }
-                return JsonSerializer.SerializeToElement(new ApplyWorkspaceEditResult { Applied = false, FailureReason = "No handler" });
+                return LspJson.Serialize(new ApplyWorkspaceEditResult { Applied = false, FailureReason = "No handler" });
 
             case LspMethods.WorkspaceConfiguration:
                 if (@params.HasValue && ConfigurationRequested != null)
                 {
-                    var cfgParams = @params.Value.Deserialize<ConfigurationParams>();
+                    var cfgParams = LspJson.Deserialize<ConfigurationParams>(@params.Value);
                     if (cfgParams != null)
                     {
                         var items = await ConfigurationRequested(cfgParams).ConfigureAwait(false);
-                        return JsonSerializer.SerializeToElement(items);
+                        return LspJson.Serialize(items);
                     }
                 }
-                return JsonSerializer.SerializeToElement(Array.Empty<JsonElement>());
+                return LspJson.Serialize(Array.Empty<JsonElement>());
 
             case LspMethods.WindowShowDocument:
                 if (@params.HasValue && ShowDocumentRequested != null)
                 {
-                    var docParams = @params.Value.Deserialize<ShowDocumentParams>();
+                    var docParams = LspJson.Deserialize<ShowDocumentParams>(@params.Value);
                     if (docParams != null)
                     {
                         var result = await ShowDocumentRequested(docParams).ConfigureAwait(false);
-                        return JsonSerializer.SerializeToElement(result);
+                        return LspJson.Serialize(result);
                     }
                 }
-                return JsonSerializer.SerializeToElement(new ShowDocumentResult { Success = false });
+                return LspJson.Serialize(new ShowDocumentResult { Success = false });
 
             case LspMethods.WindowWorkDoneProgressCreate:
                 // Accept progress token creation
@@ -585,11 +577,11 @@ internal sealed class LspClient : IAsyncDisposable
         // Response can be CompletionItem[] or CompletionList
         if (result.Value.ValueKind == JsonValueKind.Array)
         {
-            var items = result.Value.Deserialize<CompletionItem[]>();
+            var items = LspJson.Deserialize<CompletionItem[]>(result.Value);
             return new CompletionList { Items = items ?? [], IsIncomplete = false };
         }
 
-        return result.Value.Deserialize<CompletionList>();
+        return LspJson.Deserialize<CompletionList>(result.Value);
     }
 
     public Task<CompletionItem?> RequestCompletionResolveAsync(CompletionItem item, CancellationToken ct = default)
@@ -643,7 +635,7 @@ internal sealed class LspClient : IAsyncDisposable
         var result = await GetConnection().SendRequestAsync(LspMethods.TextDocumentDocumentSymbol, @params, ct).ConfigureAwait(false);
         if (result == null || result.Value.ValueKind == JsonValueKind.Null) return null;
         // Can be DocumentSymbol[] or SymbolInformation[] — try DocumentSymbol first
-        return result.Value.Deserialize<DocumentSymbol[]>();
+        return LspJson.Deserialize<DocumentSymbol[]>(result.Value);
     }
 
     public Task<WorkspaceSymbol[]?> RequestWorkspaceSymbolAsync(WorkspaceSymbolParams @params, CancellationToken ct = default)
@@ -661,14 +653,14 @@ internal sealed class LspClient : IAsyncDisposable
         var result = await GetConnection().SendRequestAsync(LspMethods.TextDocumentCodeAction, @params, ct).ConfigureAwait(false);
         if (result == null || result.Value.ValueKind == JsonValueKind.Null) return null;
         // Can be (Command | CodeAction)[] — deserialize as CodeAction[]
-        return result.Value.Deserialize<CodeAction[]>();
+        return LspJson.Deserialize<CodeAction[]>(result.Value);
     }
 
     public Task<CodeAction?> RequestCodeActionResolveAsync(CodeAction action, CancellationToken ct = default)
         => GetConnection().SendRequestAsync<CodeAction>(LspMethods.CodeActionResolve, action, ct);
 
     public Task<JsonElement?> RequestExecuteCommandAsync(string command, object[]? arguments = null, CancellationToken ct = default)
-        => GetConnection().SendRequestAsync(LspMethods.WorkspaceExecuteCommand, new { command, arguments }, ct);
+        => GetConnection().SendRequestAsync(LspMethods.WorkspaceExecuteCommand, new ExecuteCommandPayload(command, arguments), ct);
 
     #endregion
 
@@ -746,8 +738,8 @@ internal sealed class LspClient : IAsyncDisposable
         if (result == null || result.Value.ValueKind == JsonValueKind.Null) return null;
         // Can return SemanticTokens (full) or SemanticTokensDelta
         if (result.Value.TryGetProperty("edits", out _))
-            return result.Value.Deserialize<SemanticTokensDelta>();
-        return result.Value.Deserialize<SemanticTokens>();
+            return LspJson.Deserialize<SemanticTokensDelta>(result.Value);
+        return LspJson.Deserialize<SemanticTokens>(result.Value);
     }
 
     public Task<SemanticTokens?> RequestSemanticTokensRangeAsync(SemanticTokensRangeParams @params, CancellationToken ct = default)
@@ -768,7 +760,7 @@ internal sealed class LspClient : IAsyncDisposable
     #region Inline Values
 
     public Task<JsonElement?> RequestInlineValueAsync(TextDocumentIdentifier textDocument, LspRange range, CancellationToken ct = default)
-        => GetConnection().SendRequestAsync(LspMethods.TextDocumentInlineValue, new { textDocument, range }, ct);
+        => GetConnection().SendRequestAsync(LspMethods.TextDocumentInlineValue, new InlineValuePayload(textDocument, range), ct);
 
     #endregion
 

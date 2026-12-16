@@ -97,6 +97,11 @@ internal static class CssReplacedContent
         }
         owner.InvalidateMeasure(); owner.InvalidateVisual();
         owner.GetAutomationPeer()?.InvalidatePeer();
+        // An anonymous container can acquire image semantics after an ancestor
+        // cached its flattened children. Refresh that ancestor as well as the
+        // container so suppressed descendants cannot remain in its raw tree.
+        if (before != (definition is not null))
+            (owner.VisualParent as UIElement)?.NotifyAutomationStructureChanged();
         CssCounters.Invalidate(owner);
     }
 

@@ -7,7 +7,14 @@ internal static class CssSelectorDependencies
 {
     private static readonly ConditionalWeakTable<CssNode, CssSelectorSource> s_sources = new();
     internal static CssSelectorDependent For(CssNode node) => (node.CssRuntimeState ??= new()).SelectorDependent ??= new(node);
-    internal static CssSelectorSource Source(CssNode node) => s_sources.GetValue(node, static value => new(value));
+    internal static CssSelectorSource Source(CssNode node)
+    {
+        // A ConditionalWeakTable factory can run more than once for a key.
+        // Subscribe only the instance that actually won registration.
+        var source = s_sources.GetValue(node, static _ => new());
+        source.Attach(node);
+        return source;
+    }
     internal static void TreeChanged(CssNode node)
     {
         if (s_sources.TryGetValue(node, out var source)) source.Notify(null);
@@ -26,80 +33,123 @@ internal sealed class CssSelectorDependent(CssNode node)
     private readonly HashSet<CssSelectorSource> _sources = [];
     internal void Reset()
     {
-        foreach (var source in _sources) source.Remove(this);
-        _sources.Clear();
+        lock (_sources)
+        {
+            foreach (var source in _sources) source.Remove(this);
+            _sources.Clear();
+        }
     }
 
     internal void Observe(CssNode source, string? property)
     {
         var observer = CssSelectorDependencies.Source(source);
-        _sources.Add(observer);
-        observer.Add(this, property);
+        lock (_sources)
+        {
+            _sources.Add(observer);
+            observer.Add(this, property);
+        }
     }
     internal void Invalidate() { if (_node.TryGetTarget(out var node)) CssEvaluationScheduler.InvalidateElement(node); }
 }
 
 internal sealed class CssSelectorSource
 {
-    private sealed class Subscription(CssSelectorDependent dependent)
+    private sealed class Subscription
     {
-        internal readonly WeakReference<CssSelectorDependent> Dependent = new(dependent);
+        internal WeakReference<CssSelectorDependent>? Dependent;
         internal HashSet<string>? Properties;
         internal bool Tree;
+
+        internal bool TryGetDependent([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out CssSelectorDependent? target)
+        {
+            target = null;
+            return Dependent?.TryGetTarget(out target) == true;
+        }
     }
 
     private readonly List<Subscription> _subscriptions = [];
     private Subscription? _spareSubscription;
 
-    internal CssSelectorSource(CssNode source) => source.PropertyChangedInternal += (property, _, _) => Notify(property.Name);
+    private bool _attached;
+
+    internal void Attach(CssNode source)
+    {
+        lock (_subscriptions)
+        {
+            if (_attached) return;
+            source.PropertyChangedInternal += (property, _, _) => Notify(property.Name);
+            _attached = true;
+        }
+    }
 
     internal void Add(CssSelectorDependent dependent, string? property)
     {
-        Subscription? found = null;
-        foreach (var subscription in _subscriptions)
+        lock (_subscriptions)
         {
-            if (!subscription.Dependent.TryGetTarget(out var target) || !ReferenceEquals(target, dependent)) continue;
-            found = subscription;
-            break;
-        }
-        if (found is null)
-        {
-            found = _spareSubscription;
+            Subscription? found = null;
+            for (var i = _subscriptions.Count - 1; i >= 0; i--)
+            {
+                var subscription = _subscriptions[i];
+                if (!subscription.TryGetDependent(out var target))
+                {
+                    ReleaseSubscription(i, subscription);
+                    continue;
+                }
+                if (ReferenceEquals(target, dependent))
+                    found = subscription;
+            }
             if (found is null)
             {
-                found = new(dependent);
-            }
-            else
-            {
+                found = _spareSubscription ?? new();
                 _spareSubscription = null;
-                found.Dependent.SetTarget(dependent);
+                // Only recycle the subscription's managed storage. A weak
+                // handle may already have been finalized when its former
+                // owning graph becomes reachable again. Never retarget it.
+                found.Dependent = new(dependent);
+                _subscriptions.Add(found);
             }
-            _subscriptions.Add(found);
-        }
 
-        if (property is null) found.Tree = true;
-        else (found.Properties ??= new(StringComparer.Ordinal)).Add(property);
+            if (property is null) found.Tree = true;
+            else (found.Properties ??= new(StringComparer.Ordinal)).Add(property);
+        }
     }
 
     internal void Remove(CssSelectorDependent dependent)
     {
-        for (var i = _subscriptions.Count - 1; i >= 0; i--)
+        lock (_subscriptions)
         {
-            var subscription = _subscriptions[i];
-            if (!subscription.Dependent.TryGetTarget(out var target) || ReferenceEquals(target, dependent))
-                ReleaseSubscription(i, subscription);
+            for (var i = _subscriptions.Count - 1; i >= 0; i--)
+            {
+                var subscription = _subscriptions[i];
+                if (!subscription.TryGetDependent(out var target) || ReferenceEquals(target, dependent))
+                    ReleaseSubscription(i, subscription);
+            }
         }
     }
 
     internal void Notify(string? property)
     {
-        for (var i = _subscriptions.Count - 1; i >= 0; i--)
+        CssSelectorDependent? first = null;
+        List<CssSelectorDependent>? remaining = null;
+        lock (_subscriptions)
         {
-            var subscription = _subscriptions[i];
-            if (!subscription.Dependent.TryGetTarget(out var target)) ReleaseSubscription(i, subscription);
-            else if (property is null ? subscription.Tree : subscription.Properties?.Contains(property) == true)
-                target.Invalidate();
+            for (var i = _subscriptions.Count - 1; i >= 0; i--)
+            {
+                var subscription = _subscriptions[i];
+                if (!subscription.TryGetDependent(out var target))
+                    ReleaseSubscription(i, subscription);
+                else if (property is null ? subscription.Tree : subscription.Properties?.Contains(property) == true)
+                {
+                    if (first is null) first = target;
+                    else (remaining ??= []).Add(target!);
+                }
+            }
         }
+        // Dispatcher wakeup and re-evaluation can reenter Observe/Reset.
+        // Notify the captured dependents only after releasing the source lock.
+        first?.Invalidate();
+        if (remaining is not null)
+            foreach (var target in remaining) target.Invalidate();
     }
 
     private void ReleaseSubscription(int index, Subscription subscription)
@@ -107,7 +157,7 @@ internal sealed class CssSelectorSource
         _subscriptions.RemoveAt(index);
         if (_spareSubscription is not null) return;
 
-        subscription.Dependent.SetTarget(null!);
+        subscription.Dependent = null;
         subscription.Tree = false;
         subscription.Properties?.Clear();
         _spareSubscription = subscription;

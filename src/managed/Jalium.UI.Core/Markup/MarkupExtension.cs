@@ -10,8 +10,6 @@ public abstract class MarkupExtension
     /// </summary>
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode(
         "Some extensions (for example x:Static) reflect on user supplied types.")]
-    [System.Diagnostics.CodeAnalysis.RequiresDynamicCode(
-        "Some extensions (for example x:Array) construct arrays of runtime supplied types.")]
     public abstract object? ProvideValue(IServiceProvider serviceProvider);
 }
 

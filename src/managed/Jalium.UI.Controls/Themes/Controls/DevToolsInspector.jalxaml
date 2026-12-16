@@ -11,8 +11,8 @@
             <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="PART_Surface" Property="Background" Value="{DynamicResource DevTools.ControlHover}" /></Trigger></ControlTemplate.Triggers>
         </ControlTemplate></Setter>
     </Style>
-    <Style TargetType="dev:DevToolsTreeItem">
-        <Setter Property="MinHeight" Value="28" /><Setter Property="Padding" Value="0" /><Setter Property="ClipToBounds" Value="True" />
+    <Style TargetType="dev:DevToolsTreeItem" BasedOn="{StaticResource DevTools.TreeRow}">
+        <Setter Property="Padding" Value="0" /><Setter Property="ClipToBounds" Value="True" />
         <Setter Property="Background" Value="Transparent" /><Setter Property="Foreground" Value="{DynamicResource DevTools.TextPrimary}" />
         <Setter Property="FontFamily" Value="{ThemeResource BodyFontFamily}" /><Setter Property="FontSize" Value="12" />
         <Setter Property="HorizontalContentAlignment" Value="Stretch" /><Setter Property="VerticalContentAlignment" Value="Center" />
@@ -27,19 +27,19 @@
                     <VisualStateGroup x:Name="FocusStates"><VisualState x:Name="Unfocused" /><VisualState x:Name="Focused"><VisualState.Setters><Setter TargetName="PART_Focus" Property="Visibility" Value="Visible" /></VisualState.Setters></VisualState></VisualStateGroup>
                 </VisualStateManager.VisualStateGroups>
                 <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" />
-                <Border Name="PART_Hover" Background="{DynamicResource DevTools.ControlHover}" Visibility="Collapsed" IsHitTestVisible="False" />
-                <Border Name="PART_Selection" Background="{DynamicResource DevTools.AccentSoft}" Visibility="Collapsed" IsHitTestVisible="False" />
+                <Border Name="PART_Hover" Style="{StaticResource DevTools.TreeRowHover}" />
+                <Border Name="PART_Selection" Style="{StaticResource DevTools.TreeRowSelection}" />
                 <Grid Name="PART_RevealContent" Margin="{TemplateBinding Padding}">
                     <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                    <Grid Width="{TemplateBinding IndentWidth}" />
+                    <Border Width="{TemplateBinding IndentWidth}" Style="{StaticResource DevTools.TreeIndent}" />
                     <Button Name="PART_Expander" Grid.Column="1" Style="{StaticResource DevTools.TreeExpander}" automation:AutomationProperties.Name="{TemplateBinding Content}">
-                        <Path Name="PART_Chevron" Data="M 733.87,841.90 L 1160.54,273.07 A 170.67,170.67,0,0,0,1024.00,0 H 170.67 A 170.67,170.67,0,0,0,34.14,273.07 L 460.80,841.90 A 170.67,170.67,0,0,0,733.87,841.90 Z" Fill="{TemplateBinding Foreground}" Width="8" Height="8" Stretch="Uniform">
-                            <Path.RenderTransform><RotateTransform Angle="-90" CenterX="4" CenterY="4" /></Path.RenderTransform>
-                        </Path>
+                        <dev:DevToolsIcon Name="PART_Chevron" Kind="ChevronDown" Style="{StaticResource DevTools.TreeChevron}">
+                            <dev:DevToolsIcon.RenderTransform><RotateTransform Angle="-90" CenterX="7" CenterY="7" /></dev:DevToolsIcon.RenderTransform>
+                        </dev:DevToolsIcon>
                     </Button>
                     <ContentPresenter Name="PART_Content" Grid.Column="2" Foreground="{TemplateBinding Foreground}" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
                 </Grid>
-                <Border Name="PART_Focus" BorderBrush="{DynamicResource DevTools.Accent}" BorderThickness="1" Visibility="Collapsed" IsHitTestVisible="False" />
+                <Border Name="PART_Focus" Style="{StaticResource DevTools.TreeRowFocus}" />
             </Grid>
         </ControlTemplate></Setter>
     </Style>
@@ -58,50 +58,85 @@
                         <Setter TargetName="PART_Splitter" Property="Width" Value="NaN" /><Setter TargetName="PART_Splitter" Property="Height" Value="6" /><Setter TargetName="PART_Splitter" Property="ResizeDirection" Value="Rows" />
                     </VisualState.Setters></VisualState></VisualStateGroup>
                     <VisualStateGroup Name="DataStates"><VisualState Name="DetailsAvailable" /><VisualState Name="DetailsEmpty"><VisualState.Setters>
-                        <Setter TargetName="PART_DetailsScrollViewer" Property="Visibility" Value="Collapsed" /><Setter TargetName="PART_EmptyDetails" Property="Visibility" Value="Visible" />
+                        <Setter TargetName="PART_DetailsScrollViewer" Property="Visibility" Value="Collapsed" /><Setter TargetName="PART_EmptyDetails" Property="Visibility" Value="Visible" /><Setter TargetName="PART_EmptyPrompt" Property="Visibility" Value="Visible" />
                     </VisualState.Setters></VisualState></VisualStateGroup>
                 </VisualStateManager.VisualStateGroups>
                 <dev:DevToolsSurface Kind="Toolbar">
-                    <WrapPanel>
-                        <dev:DevToolsActionButton Name="PART_Refresh" Label="Refresh" Icon="↻" Command="{TemplateBinding RefreshCommand}" />
-                        <dev:DevToolsActionButton Name="PART_Pick" Label="Pick" Icon="◎" IsActive="{TemplateBinding IsPicking}" Command="{TemplateBinding PickCommand}" />
-                        <Border Style="{StaticResource DevTools.VerticalDivider}" />
-                        <dev:DevToolsActionButton Name="PART_Expand" Label="Expand" Icon="⊕" Command="{TemplateBinding ExpandCommand}" />
-                        <dev:DevToolsActionButton Name="PART_Collapse" Label="Collapse" Icon="⊖" Command="{TemplateBinding CollapseCommand}" />
-                        <Border Style="{StaticResource DevTools.VerticalDivider}" />
-                        <dev:DevToolsActionButton Name="PART_Copy" Label="Copy" Icon="⧉" Command="{TemplateBinding CopyCommand}" />
-                        <Border Style="{StaticResource DevTools.VerticalDivider}" />
-                        <dev:DevToolsActionButton Name="PART_Delete" Label="Delete" Icon="✕" Variant="Danger" Command="{TemplateBinding DeleteCommand}" IsEnabled="{TemplateBinding CanDelete}" ToolTip="{TemplateBinding DeleteToolTip}" />
-                        <dev:DevToolsActionButton Name="PART_Undo" Label="Undo" Icon="↩" Command="{TemplateBinding UndoCommand}" IsEnabled="{TemplateBinding CanUndo}" ToolTip="{TemplateBinding UndoToolTip}" />
+                    <WrapPanel HorizontalSpacing="8">
+                        <StackPanel Orientation="Horizontal">
+                            <dev:DevToolsActionButton Name="PART_Pick" Label="Pick element" IconKind="Inspect" Variant="Primary" IsActive="{TemplateBinding IsPicking}" Command="{TemplateBinding PickCommand}" ToolTip="Pick from the target window · Ctrl+Shift+C" />
+                            <dev:DevToolsActionButton Name="PART_Refresh" Label="Refresh" IconKind="Refresh" Command="{TemplateBinding RefreshCommand}" ToolTip="Refresh tree · F5" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal">
+                            <dev:DevToolsActionButton Name="PART_Expand" Label="Expand" IconKind="Expand" Command="{TemplateBinding ExpandCommand}" />
+                            <dev:DevToolsActionButton Name="PART_Collapse" Label="Collapse" IconKind="Collapse" Command="{TemplateBinding CollapseCommand}" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal">
+                            <dev:DevToolsActionButton Name="PART_Copy" Label="Copy" IconKind="Copy" Command="{TemplateBinding CopyCommand}" />
+                            <dev:DevToolsActionButton Name="PART_Delete" Label="Delete" IconKind="Delete" Variant="Danger" Command="{TemplateBinding DeleteCommand}" IsEnabled="{TemplateBinding CanDelete}" ToolTip="{TemplateBinding DeleteToolTip}" />
+                            <dev:DevToolsActionButton Name="PART_Undo" Label="Undo" IconKind="Undo" Command="{TemplateBinding UndoCommand}" IsEnabled="{TemplateBinding CanUndo}" ToolTip="{TemplateBinding UndoToolTip}" />
+                        </StackPanel>
                     </WrapPanel>
                 </dev:DevToolsSurface>
                 <Grid Grid.Row="1">
                     <Grid.ColumnDefinitions><ColumnDefinition Name="PART_TreeColumn" Width="*" /><ColumnDefinition Name="PART_SplitterColumn" Width="Auto" /><ColumnDefinition Name="PART_DetailsColumn" Width="1.2*" /></Grid.ColumnDefinitions>
                     <Grid.RowDefinitions><RowDefinition Name="PART_TreeRow" Height="*" /><RowDefinition Height="Auto" /><RowDefinition Name="PART_DetailsRow" Height="0" /></Grid.RowDefinitions>
-                    <Grid Name="PART_TreePane">
+                    <Grid Name="PART_TreePane" Background="{DynamicResource DevTools.SurfaceAlt}">
                         <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
-                        <Border Background="{DynamicResource DevTools.Chrome}" BorderBrush="{DynamicResource DevTools.BorderSubtle}" BorderThickness="0,0,0,1" Padding="4">
-                            <Grid>
-                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                <TextBox Name="PART_SearchBox" Style="{StaticResource DevTools.TextInput}" PlaceholderText="Filter tree…" automation:AutomationProperties.Name="Filter tree" Text="{Binding SearchText, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-                                <dev:DevToolsSegmentedSelector Name="PART_ViewSelector" Grid.Column="1" automation:AutomationProperties.Name="Tree projection">
-                                    <dev:DevToolsSegmentItem Content="≡" automation:AutomationProperties.Name="Flat list" ToolTip="Flat list" />
-                                    <dev:DevToolsSegmentItem Content="▦" automation:AutomationProperties.Name="Visual tree" ToolTip="Visual tree" />
-                                    <dev:DevToolsSegmentItem Content="⧉" automation:AutomationProperties.Name="Logical tree" ToolTip="Logical tree" />
-                                </dev:DevToolsSegmentedSelector>
-                            </Grid>
+                        <Border Background="{DynamicResource DevTools.SurfaceAlt}" BorderBrush="{DynamicResource DevTools.BorderSubtle}" BorderThickness="0,0,0,1" Padding="10,8">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,6"><Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                    <TextBlock Text="Element hierarchy" Style="{StaticResource DevTools.PaneTitle}" />
+                                    <StackPanel Name="PART_RowCount" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" ToolTip="Rows visible in the current tree projection">
+                                        <TextBlock Text="{Binding VisibleNodeCount, RelativeSource={RelativeSource TemplatedParent}}" Style="{StaticResource DevTools.MonoText}" FontSize="11" />
+                                        <TextBlock Text=" visible" Style="{StaticResource DevTools.MutedText}" FontSize="11" />
+                                    </StackPanel>
+                                </Grid>
+                                <Grid>
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                    <TextBox Name="PART_SearchBox" Style="{StaticResource DevTools.TextInput}" PlaceholderText="Filter tree…" automation:AutomationProperties.Name="Filter tree" Text="{Binding SearchText, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                    <dev:DevToolsSegmentedSelector Name="PART_ViewSelector" Grid.Column="1" automation:AutomationProperties.Name="Tree projection">
+                                        <dev:DevToolsSegmentItem automation:AutomationProperties.Name="Flat list" ToolTip="Flat list">
+                                            <dev:DevToolsIcon Kind="List" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=dev:DevToolsSegmentItem}}" />
+                                        </dev:DevToolsSegmentItem>
+                                        <dev:DevToolsSegmentItem automation:AutomationProperties.Name="Visual tree" ToolTip="Visual tree">
+                                            <dev:DevToolsIcon Kind="Tree" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=dev:DevToolsSegmentItem}}" />
+                                        </dev:DevToolsSegmentItem>
+                                        <dev:DevToolsSegmentItem automation:AutomationProperties.Name="Logical tree" ToolTip="Logical tree">
+                                            <dev:DevToolsIcon Kind="Layers" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=dev:DevToolsSegmentItem}}" />
+                                        </dev:DevToolsSegmentItem>
+                                    </dev:DevToolsSegmentedSelector>
+                                </Grid>
+                            </StackPanel>
                         </Border>
-                        <ContentPresenter Name="PART_TreeContent" Grid.Row="1" Content="{TemplateBinding TreeContent}" />
+                        <ContentPresenter Name="PART_TreeContent" Grid.Row="1" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" Content="{TemplateBinding TreeContent}" />
+                        <TextBlock Name="PART_NoMatches" Grid.Row="1" Text="No matching elements." Style="{StaticResource DevTools.MutedText}" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed" />
                     </Grid>
                     <GridSplitter Name="PART_Splitter" Grid.Column="1" Width="6" Background="{DynamicResource DevTools.BorderSubtle}" ResizeDirection="Columns" />
-                    <Border Name="PART_DetailsPane" Grid.Column="2" Background="{DynamicResource DevTools.SurfaceAlt}" ClipToBounds="True" Padding="8,4">
+                    <Border Name="PART_DetailsPane" Grid.Column="2" Background="{DynamicResource DevTools.Surface}" ClipToBounds="True" Padding="10,8">
                         <Grid>
-                            <ScrollViewer Name="PART_DetailsScrollViewer" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" HorizontalScrollBarVisibility="{TemplateBinding DetailsHorizontalScrollBarVisibility}" VerticalScrollBarVisibility="{TemplateBinding DetailsVerticalScrollBarVisibility}"><ContentPresenter Name="PART_DetailsContent" HorizontalAlignment="Stretch" Content="{TemplateBinding DetailsContent}" /></ScrollViewer>
-                            <TextBlock Name="PART_EmptyDetails" Text="{TemplateBinding EmptyText}" Foreground="{DynamicResource DevTools.TextSecondary}" FontSize="12" TextWrapping="Wrap" Margin="8,16" VerticalAlignment="Top" Visibility="Collapsed" />
+                            <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+                            <TextBlock Text="Element details" Style="{StaticResource DevTools.PaneTitle}" Margin="0,0,0,8" />
+                            <ScrollViewer Name="PART_DetailsScrollViewer" Grid.Row="1" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" HorizontalScrollBarVisibility="{TemplateBinding DetailsHorizontalScrollBarVisibility}" VerticalScrollBarVisibility="{TemplateBinding DetailsVerticalScrollBarVisibility}"><ContentPresenter Name="PART_DetailsContent" HorizontalAlignment="Stretch" Content="{TemplateBinding DetailsContent}" /></ScrollViewer>
+                            <StackPanel Name="PART_EmptyPrompt" Grid.Row="1" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="8">
+                                <ContentControl Style="{StaticResource DevTools.EmptyMessage}" Tag="{x:Static dev:DevToolsIconKind.Inspect}">
+                                    <TextBlock Name="PART_EmptyDetails" Text="{TemplateBinding EmptyText}" Style="{StaticResource DevTools.PaneTitle}" TextTrimming="None" TextWrapping="Wrap" TextAlignment="Center" Visibility="Collapsed" />
+                                </ContentControl>
+                                <dev:DevToolsActionButton Label="Pick from window" IconKind="Inspect" Command="{TemplateBinding PickCommand}" HorizontalAlignment="Center" Margin="0,4" />
+                            </StackPanel>
                         </Grid>
                     </Border>
                 </Grid>
             </Grid>
+            <ControlTemplate.Triggers>
+                <Trigger Property="VisibleNodeCount" Value="-1"><Setter TargetName="PART_RowCount" Property="Visibility" Value="Collapsed" /></Trigger>
+                <Trigger Property="VisibleNodeCount" Value="0"><Setter TargetName="PART_NoMatches" Property="Visibility" Value="Visible" /></Trigger>
+                <Trigger Property="IsPicking" Value="True">
+                    <Setter TargetName="PART_Pick" Property="Label" Value="Stop picking" />
+                    <Setter TargetName="PART_Pick" Property="IconKind" Value="Stop" />
+                    <Setter TargetName="PART_Pick" Property="Variant" Value="Danger" />
+                </Trigger>
+            </ControlTemplate.Triggers>
         </ControlTemplate></Setter>
     </Style>
 </ResourceDictionary>

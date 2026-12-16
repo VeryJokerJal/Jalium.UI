@@ -12,28 +12,59 @@ using Jalium.UI.Styling;
 
 RuntimeHelpers.RunModuleConstructor(typeof(TypeConverterRegistry).Module.ModuleHandle);
 
+if (!RuntimeFeature.IsDynamicCodeSupported)
+    XamlAotSmoke.Run();
+
+if (args.Contains("--gpu-geometry"))
+{
+    if (RuntimeFeature.IsDynamicCodeSupported)
+        throw new InvalidOperationException("This smoke test must run from a NativeAOT publish");
+    _ = new Application();
+    GpuGeometryAotSmoke.Run();
+    return;
+}
+
+if (args.Contains("--native-windows"))
+{
+    if (RuntimeFeature.IsDynamicCodeSupported)
+        throw new InvalidOperationException("This smoke test must run from a NativeAOT publish");
+    NativeWindowAotSmoke.Run();
+    return;
+}
+
+if (args.Contains("--controls-only"))
+{
+    if (RuntimeFeature.IsDynamicCodeSupported)
+        throw new InvalidOperationException("This smoke test must run from a NativeAOT publish");
+    _ = new Application();
+    InputRegressionAotSmoke.Run();
+    SharedRuntimeAotSmoke.Run();
+    TemplateValueAotSmoke.Run();
+    ControlAotSmoke.Run();
+    return;
+}
+
+if (args.Contains("--affected-only"))
+{
+    if (RuntimeFeature.IsDynamicCodeSupported)
+        throw new InvalidOperationException("This smoke test must run from a NativeAOT publish");
+    _ = new Application();
+    InputRegressionAotSmoke.Run();
+    SharedRuntimeAotSmoke.Run();
+    TemplateValueAotSmoke.Run();
+    using var nativeContext = new Jalium.UI.Interop.RenderContext(Jalium.UI.Interop.RenderBackend.Software);
+    PropertyGridAotSmoke.Run(nativeContext);
+    Console.WriteLine("Affected NativeAOT regression smoke passed");
+    return;
+}
+
 if (DataGridTextColumn.DefaultElementStyle.TargetType != typeof(TextBlock) ||
     DataGridCheckBoxColumn.DefaultElementStyle.TargetType != typeof(CheckBox) ||
     DataGridComboBoxColumn.DefaultElementStyle.TargetType != typeof(ComboBox) ||
     DataGridHyperlinkColumn.DefaultElementStyle.TargetType != typeof(HyperlinkButton))
     throw new InvalidOperationException("The built-in DataGrid column theme keys did not resolve.");
 
-var stateSurface = new Border();
-var stateContext = XamlBuilder.BeginComponent(stateSurface);
-var inactiveState = new VisualState("Inactive");
-XamlBuilder.ApplyPropertyElementChild(
-    inactiveState,
-    nameof(VisualState.Setters),
-    new Setter(UIElement.VisibilityProperty, Visibility.Collapsed),
-    stateContext);
-var visibilityStates = new VisualStateGroup("VisibilityStates");
-visibilityStates.States.Add(new VisualState("Active"));
-visibilityStates.States.Add(inactiveState);
-VisualStateManager.SetVisualStateGroups(stateSurface, new System.Collections.ArrayList { visibilityStates });
-if (!VisualStateManager.GoToElementState(stateSurface, "Inactive", false) || stateSurface.Visibility != Visibility.Collapsed)
-    throw new InvalidOperationException("The compiled visual state did not hide its surface.");
-if (!VisualStateManager.GoToElementState(stateSurface, "Active", false) || stateSurface.Visibility != Visibility.Visible)
-    throw new InvalidOperationException("The compiled visual state did not restore its surface.");
+XamlAotSmoke.RunVisualState();
 
 var host = new StackPanel();
 var child = new Border();
@@ -320,6 +351,10 @@ if (RuntimeFeature.IsDynamicCodeSupported)
     throw new InvalidOperationException("This smoke test must run from a NativeAOT publish");
 
 _ = new Application();
+InputRegressionAotSmoke.Run();
+SharedRuntimeAotSmoke.Run();
+TemplateValueAotSmoke.Run();
+ControlAotSmoke.Run();
 var workspace = new DevToolsWorkspace();
 DependencyProperty[] pageProperties =
 [

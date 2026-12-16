@@ -316,13 +316,13 @@ public class DevToolsRevealTests
 
     private static Grid GetRowContent(InspectorRowContainer container)
     {
-        var field = typeof(InspectorRowContainer).GetField("_content", BindingFlags.Instance | BindingFlags.NonPublic);
-        Assert.NotNull(field);
-        return Assert.IsType<Grid>(field!.GetValue(container));
+        return Assert.IsType<Grid>(container.FindName("PART_RevealContent"));
     }
 
     private static InspectorTreeList CreateRealizedTree(int rowCount, Action<InspectorTreeList>? beforeLayout = null)
     {
+        // Rows now obtain their reveal surface from DevToolsTreeItem's theme.
+        ScrollBarTemplateTestHelper.Register();
         var tree = new InspectorTreeList { Width = 300, Height = 200 };
         var rows = new List<InspectorRow>();
         for (var i = 0; i < rowCount; i++)

@@ -343,6 +343,13 @@ internal static partial class NativeMethods
     internal static partial int ContextCheckDeviceStatus(nint context);
 
     /// <summary>
+    /// Prepares the device and command queue without creating a window surface.
+    /// Returns 0 on success; unsupported or failed preparation remains retryable.
+    /// </summary>
+    [LibraryImport(CoreLib, EntryPoint = "jalium_context_prewarm_device")]
+    internal static partial int ContextPrewarmDevice(nint context);
+
+    /// <summary>
     /// Sets the default rendering engine for new render targets on this context.
     /// </summary>
     [LibraryImport(CoreLib, EntryPoint = "jalium_context_set_default_engine")]
@@ -1968,9 +1975,9 @@ internal static partial class NativeMethods
     /// <summary>
     /// Public availability probe. Performs the lazy backend init for the
     /// requested backend before delegating to the native registry, so a
-    /// caller asking "is Vulkan available?" actually loads jalium.native.vulkan
-    /// (and its transitive vulkan-1.dll) at this point — and only at this
-    /// point — instead of paying that cost up front in the static ctor.
+    /// caller asking "is Vulkan available?" initializes jalium.native.vulkan
+    /// before its availability query resolves the Windows Vulkan runtime.
+    /// This also keeps vulkan-1.dll lazy when the backend is statically linked by AOT.
     /// </summary>
     internal static int IsBackendAvailable(RenderBackend backend)
     {

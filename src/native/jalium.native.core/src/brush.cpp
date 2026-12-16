@@ -205,13 +205,19 @@ JALIUM_API JaliumResult jalium_text_format_get_font_ink_bounds(JaliumTextFormat*
     if(!format||!text||!bounds||length>jalium::kMaxManagedTextCodeUnits)return JALIUM_ERROR_INVALID_ARGUMENT;
     *bounds={};
     try {
-        auto provider=dynamic_cast<jalium::TextFontFaceMetricsProvider*>(reinterpret_cast<jalium::TextFormat*>(format));
-        if(!provider)return JALIUM_ERROR_NOT_SUPPORTED;
+        auto* nativeFormat=reinterpret_cast<jalium::TextFormat*>(format);
+        auto* provider=dynamic_cast<jalium::TextFontFaceMetricsProvider*>(nativeFormat);
+        auto* inkProvider=dynamic_cast<jalium::TextFontInkBoundsProvider*>(nativeFormat);
+        if(!provider&&!inkProvider)return JALIUM_ERROR_NOT_SUPPORTED;
+        auto query=[&](const wchar_t* value,uint32_t count){
+            return provider ? provider->GetFontInkBounds(value,count,bounds)
+                            : inkProvider->GetFontInkBounds(value,count,bounds);
+        };
 #if defined(_WIN32)
-        return provider->GetFontInkBounds(text,length,bounds);
+        return query(text,length);
 #else
         auto converted=jalium::ManagedToWString(text,length);
-        auto status=provider->GetFontInkBounds(converted.c_str(),static_cast<uint32_t>(converted.size()),bounds);
+        auto status=query(converted.c_str(),static_cast<uint32_t>(converted.size()));
         if(status==JALIUM_OK){bounds->textPosition=0;bounds->length=length;}
         return status;
 #endif

@@ -5,6 +5,12 @@ namespace Jalium.UI.Media;
 
 internal static partial class SvgParser
 {
+    // Text placement uses the sampled tangent as well as the path position.
+    // A coarse chord can satisfy its distance tolerance while rotating a tall
+    // glyph far outside it. Match the precision used for the glyph outlines,
+    // including the first flattening of referenced shapes and transforms.
+    private const double TextPathFlatteningTolerance = 0.01;
+
     private sealed class SvgTextPathScope
     {
         internal required int Id;
@@ -25,7 +31,7 @@ internal static partial class SvgParser
 
         internal static SvgTextPathMetric? Create(PathGeometry geometry)
         {
-            var flat = geometry.GetFlattenedPathGeometry(0.15, ToleranceType.Absolute);
+            var flat = geometry.GetFlattenedPathGeometry(TextPathFlatteningTolerance, ToleranceType.Absolute);
             var metric = new SvgTextPathMetric
             {
                 ClosedLoop = flat.Figures.Count == 1 && flat.Figures[0].IsClosed,
@@ -137,14 +143,14 @@ internal static partial class SvgParser
                 }
                 else if (target.Name.LocalName is "rect" or "circle" or "ellipse" or "polygon")
                     geometry = ParseClipGeometry(target)?.GetFlattenedPathGeometry(
-                        0.15, ToleranceType.Absolute);
+                        TextPathFlatteningTolerance, ToleranceType.Absolute);
                 else if (target.Name.LocalName is "line" or "polyline")
                     geometry = ParseSvgTextPathLines(target);
                 else return false;
                 if (geometry is null) return false;
                 if (ParseTransform(target) is { } transform)
                     geometry = BakeTransform(geometry.GetFlattenedPathGeometry(
-                        0.15, ToleranceType.Absolute), transform);
+                        TextPathFlatteningTolerance, ToleranceType.Absolute), transform);
                 authoredPathLength = AuthoredPathLength(target);
             }
             catch (FormatException) { return false; }

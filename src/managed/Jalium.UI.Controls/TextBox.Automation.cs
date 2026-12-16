@@ -53,10 +53,11 @@ public partial class TextBox
     {
         Rect viewport = GetTextViewportRect(), caret = GetRectFromCharacterIndex(Math.Clamp(offset, 0, Text.Length));
         double y = _verticalOffset, x = _horizontalOffset;
+        double right = Math.Round(viewport.Right);
         if (caret.Top < viewport.Top) y += caret.Top - viewport.Top;
         else if (caret.Bottom > viewport.Bottom) y += caret.Bottom - viewport.Bottom;
         if (caret.Left < viewport.Left) x += caret.Left - viewport.Left;
-        else if (caret.Right + 1 > viewport.Right) x += caret.Right + 1 - viewport.Right;
+        else if (caret.Right > right) x += caret.Right - right;
         ScrollToVerticalOffset(Math.Max(0, y)); ScrollToHorizontalOffset(Math.Max(0, x));
     }
 }

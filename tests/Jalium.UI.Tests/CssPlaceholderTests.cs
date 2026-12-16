@@ -162,19 +162,54 @@ public sealed class CssPlaceholderTests
     [InlineData("combo")]
     [InlineData("tree")]
     [InlineData("time")]
+    [InlineData("date")]
     public void RetiredTemplatePartsLoseTheirPlaceholderOrigin(string kind)
     {
         using var context = RenderContext.GetOrCreateCurrent(RenderBackend.Software);
         var (root, input) = Scene(kind, true); Layout(root);
         FrameworkElement? Part(DependencyObject node)
         {
-            if (node is FrameworkElement { Name: "PART_SelectionPresenter" or "PART_PlaceholderText" or "PART_DisplayText" } match) return match;
+            if (node is FrameworkElement { Name: "PART_SelectionPresenter" or "PART_PlaceholderText" or "PART_DisplayText" or "PART_TextBox" } match) return match;
             for (var i = 0; i < VisualTreeHelper.GetChildrenCount(node); i++)
                 if (Part(VisualTreeHelper.GetChild(node, i)) is { } child) return child;
             return null;
         }
         var part = Assert.IsAssignableFrom<FrameworkElement>(Part(input)); Assert.Same(input, CssPlaceholder.AliasOwner(part));
         input.Template = null; Layout(root); Assert.Null(CssPlaceholder.AliasOwner(part));
+    }
+
+    [Fact]
+    public void DatePickerDefaultTemplateProjectsTheOwnerHintAndReleasesItsRetiredInput()
+    {
+        using var context = RenderContext.GetOrCreateCurrent(RenderBackend.Software);
+        Jalium.UI.Markup.ThemeLoader.Initialize();
+        _ = new Application();
+        var (root, control) = Scene("date", false);
+        var picker = Assert.IsType<DatePicker>(control);
+        picker.ClearValue(Control.TemplateProperty);
+        Css.SetStyle(root, "--bump:8px;");
+        Css.GetStyleSheets(root).Add(CssStyleSheet.Parse(
+            ".subject::placeholder{font-size:calc(1em + var(--bump));color:#b04440;text-transform:uppercase;}"));
+        Layout(root);
+        var input = Assert.IsType<Jalium.UI.Controls.Primitives.DatePickerTextBox>(picker.FindName("PART_TextBox"));
+        Assert.Same(picker, CssPlaceholder.AliasOwner(input));
+        var capture = new Capture(); root.Render(capture);
+        var hint = capture.Text.Where(item => item.Ink is SolidColorBrush brush && brush.Color == Color.FromRgb(176, 68, 64)).ToArray();
+        Assert.Equal("HINT TEXT", string.Concat(hint.Select(item => item.Text)));
+        Assert.All(hint, item => Assert.Equal(32, item.Size));
+        Assert.Equal(24, picker.FontSize);
+
+        picker.Text = "2026/01/02"; Layout(root);
+        capture = new Capture(); root.Render(capture);
+        Assert.DoesNotContain(capture.Text, item => item.Size == 32);
+        picker.Text = string.Empty; Css.GetStyleSheets(root).Clear(); Layout(root);
+        capture = new Capture(); root.Render(capture);
+        Assert.Contains(capture.Text, item => item.Text == "hint text" && item.Size == 24);
+
+        var replacement = new ControlTemplate(typeof(DatePicker));
+        replacement.SetVisualTree(() => new Border());
+        picker.Template = replacement; Layout(root);
+        Assert.Null(CssPlaceholder.AliasOwner(input));
     }
 
     [Fact]
@@ -305,6 +340,24 @@ public sealed class CssPlaceholderTests
         };
         input.Width = 300; input.Height = 96; input.FontSize = 24; input.FontFamily = new FontFamily("Georgia");
         input.Foreground = new SolidColorBrush(Color.FromRgb(24, 60, 77)); input.Padding = default; input.BorderThickness = default; input.Background = null;
+        if (input is DatePicker)
+        {
+            // DatePicker delegates text/placeholder rendering to its authored
+            // input part. Preserve that ownership without a global theme.
+            var dateTemplate = new ControlTemplate(typeof(DatePicker));
+            dateTemplate.SetVisualTree(() =>
+            {
+                var text = new Jalium.UI.Controls.Primitives.DatePickerTextBox
+                { Name = "PART_TextBox", Background = null, BorderThickness = default, Padding = default };
+                text.SetTemplateBinding(TextBox.TextProperty, DatePicker.TextProperty);
+                text.SetTemplateBinding(TextBox.PlaceholderTextProperty, DatePicker.PlaceholderTextProperty);
+                text.SetTemplateBinding(Control.ForegroundProperty, Control.ForegroundProperty);
+                text.SetTemplateBinding(Control.FontSizeProperty, Control.FontSizeProperty);
+                text.SetTemplateBinding(Control.FontFamilyProperty, Control.FontFamilyProperty);
+                return text;
+            });
+            input.Template = dateTemplate;
+        }
         if (input is TimePicker)
         {
             // These renderer tests deliberately have no Application/theme scope.
@@ -318,7 +371,7 @@ public sealed class CssPlaceholderTests
             });
             input.Template = timeTemplate;
         }
-        if (hosted && input is not TimePicker)
+        if (hosted && input is not TimePicker and not DatePicker)
         {
             var template = new ControlTemplate(input.GetType());
             if (input is ComboBox combo)
@@ -330,6 +383,7 @@ public sealed class CssPlaceholderTests
                     return presenter;
                 });
             else if (input is TreeSelector tree) template.SetVisualTree(() => new TextBlock { Name = "PART_PlaceholderText", Text = tree.PlaceholderText });
+            else if (input is PasswordBox password) template.SetVisualTree(() => new PasswordBoxView { Name = "PART_TextView", Owner = password });
             else template.SetVisualTree(() => new Border { Name = "PART_ContentHost" });
             input.Template = template;
         }

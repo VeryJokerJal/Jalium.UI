@@ -826,7 +826,7 @@ public class TreeViewItem : HeaderedItemsControl
     /// instantiation through entire collapsed subtrees during initial load.
     /// The template will be applied on the first MeasureOverride instead.
     /// </summary>
-    internal override bool ShouldDeferTemplateApplication()
+    protected override bool ShouldDeferTemplateApplication()
     {
         // If we don't have a visual parent yet (not in visual tree), defer.
         // If our parent's items host is collapsed, defer.

@@ -36,6 +36,10 @@ internal sealed class XmlnsTypeResolver
     private const string XmlnsCompatibleWithAttributeName = "Jalium.UI.Markup.XmlnsCompatibleWithAttribute";
     private const string ClrNamespacePrefix = "clr-namespace:";
     private const string XamlLanguageNamespace = "http://schemas.microsoft.com/winfx/2006/xaml";
+    private static readonly SymbolDisplayFormat GlobalClrTypeNameFormat =
+        SymbolDisplayFormat.FullyQualifiedFormat.WithMiscellaneousOptions(
+            SymbolDisplayFormat.FullyQualifiedFormat.MiscellaneousOptions &
+            ~SymbolDisplayMiscellaneousOptions.UseSpecialTypes);
     private static readonly HashSet<string> LegacyManagedFacadeAssemblyNames = new(StringComparer.Ordinal)
     {
         "Jalium.UI.Core",
@@ -47,9 +51,10 @@ internal sealed class XmlnsTypeResolver
 
     /// <summary>
     /// XAML language built-in element types. <c>&lt;x:String&gt;</c> resolves to
-    /// <see cref="System.String"/>, <c>&lt;x:Int32&gt;</c> to <see cref="System.Int32"/>, etc.
-    /// These are XAML-spec primitives, not assembly-declared mappings, so the resolver
-    /// short-circuits them before the regular <c>_mappings</c> lookup.
+    /// <see cref="System.String"/>, <c>&lt;x:Int32&gt;</c> to <see cref="System.Int32"/>, and
+    /// <c>&lt;x:Array&gt;</c> to Jalium's array markup extension. These are XAML-spec types,
+    /// not assembly-declared mappings, so the resolver short-circuits them before the
+    /// regular <c>_mappings</c> lookup.
     /// </summary>
     private static readonly Dictionary<string, string> XamlLanguageBuiltInTypes = new(StringComparer.Ordinal)
     {
@@ -66,6 +71,8 @@ internal sealed class XmlnsTypeResolver
         { "Decimal", "System.Decimal" },
         { "TimeSpan","System.TimeSpan" },
         { "Uri",     "System.Uri" },
+        { "Array",   "Jalium.UI.Markup.ArrayExtension" },
+        { "ArrayExtension", "Jalium.UI.Markup.ArrayExtension" },
     };
 
     private readonly Compilation _compilation;
@@ -198,7 +205,8 @@ internal sealed class XmlnsTypeResolver
         if (string.Equals(namespaceUri, XamlLanguageNamespace, StringComparison.Ordinal) &&
             XamlLanguageBuiltInTypes.TryGetValue(elementName, out var builtIn))
         {
-            return $"global::{builtIn}";
+            var symbol = _compilation.GetTypeByMetadataName(builtIn);
+            return symbol != null ? ToGlobalDisplayString(symbol) : null;
         }
 
         // 2) Follow XmlnsCompatibleWith redirect chain (with cycle guard) so legacy URIs
@@ -295,9 +303,10 @@ internal sealed class XmlnsTypeResolver
 
     private static string ToGlobalDisplayString(INamedTypeSymbol type)
     {
-        // SymbolDisplayFormat.FullyQualifiedFormat already prefixes "global::" and uses
-        // generic type names with arity-aware syntax — exactly what we need for typeof().
-        return type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+        // The AST stores CLR type names that codegen can look up and prefix with global::.
+        // FullyQualifiedFormat alone still emits aliases such as string and int, which
+        // would bypass the System.String construction path and become invalid global::string.
+        return type.ToDisplayString(GlobalClrTypeNameFormat);
     }
 
     private readonly struct XmlnsMapping

@@ -86,6 +86,22 @@ public class DependencyPropertyClearingTests
     }
 
     [Fact]
+    public void ClearValue_RemovesALocalBindingEvenWhenItHasAnOrdinaryLocalOverride()
+    {
+        var target = new ProbeElement();
+        var source = Bind(target, .6);
+        target.Opacity = .2;
+        Assert.True(BindingOperations.IsDataBound(target, UIElement.OpacityProperty));
+
+        target.ClearValue(UIElement.OpacityProperty);
+
+        Assert.Equal(1.0, target.Opacity);
+        Assert.False(BindingOperations.IsDataBound(target, UIElement.OpacityProperty));
+        source.Value = .8;
+        Assert.Equal(1.0, target.Opacity);
+    }
+
+    [Fact]
     public void ClearBinding_WithoutBinding_PreservesLocalValue()
     {
         var target = new ProbeElement { Opacity = .6 };

@@ -4,8 +4,11 @@ using Jalium.UI.Styling;
 
 namespace Jalium.UI.Tests;
 
-public class CssDirectControlBorderTests
+public class CssDirectControlBorderTests : IDisposable
 {
+    public CssDirectControlBorderTests() => ScrollBarTemplateTestHelper.Register();
+    public void Dispose() => ScrollBarTemplateTestHelper.Reset();
+
     [Theory]
     [InlineData("ScrollViewer")]
     [InlineData("RichTextBox")]
@@ -55,6 +58,8 @@ public class CssDirectControlBorderTests
     [InlineData("ScrollBar", 80, 60)]
     public void AdditionalDirectControl_PaintsCssSideColors(string controlName, int width, int height)
     {
+        if (controlName != "Calendar")
+            ScrollBarTemplateTestHelper.Reset();
         Control control = controlName switch
         {
             "Calendar" => new Calendar(),

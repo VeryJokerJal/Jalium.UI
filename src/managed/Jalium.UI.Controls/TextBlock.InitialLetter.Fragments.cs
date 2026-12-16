@@ -88,7 +88,13 @@ public partial class TextBlock
                     else
                     {
                         var formatted = InitialFragmentText(fragment);
-                        if (!TextMeasurement.TryGetFontInkBounds(formatted, out var glyph) || glyph.IsEmpty) continue;
+                        if (!TextMeasurement.TryGetFontInkBounds(formatted, out var glyph))
+                        {
+                            // A backend without ink metrics still has measured advance and
+                            // typographic bounds. Never collapse a nonempty initial to zero width.
+                            glyph = new Rect(0, -fragment.Line.Baseline, fragment.Line.Width, fragment.Line.Height);
+                        }
+                        if (glyph.IsEmpty) continue;
                         ink = new(positions[fragment] + glyph.X, fragment.MetricTop + fragment.Line.Baseline + glyph.Y,
                             glyph.Width, glyph.Height);
                     }
@@ -235,6 +241,23 @@ public partial class TextBlock
                 var outline = Geometry.Parse(path);
                 if (!TextMeasurement.TryGetFontInkBounds(formatted, out var ink)) return null;
                 var bounds = outline.Bounds;
+                // The Windows software backend measures hinted GDI glyphs in
+                // device pixels, while the outline extractor uses DirectWrite's
+                // fractional design coordinates. Map the matching outline onto
+                // the measured ink box before computing wrap bands.
+                if (OperatingSystem.IsWindows() && RenderContext.Current?.Backend == RenderBackend.Software &&
+                    bounds.Width > 0 && bounds.Height > 0 && ink.Width > 0 && ink.Height > 0 &&
+                    Math.Abs(bounds.Left - ink.Left) <= 2 && Math.Abs(bounds.Top - baseline - ink.Top) <= 2 &&
+                    Math.Abs(bounds.Width - ink.Width) <= 2 && Math.Abs(bounds.Height - ink.Height) <= 2)
+                {
+                    var scaleX = ink.Width / bounds.Width;
+                    var scaleY = ink.Height / bounds.Height;
+                    outline.Transform = new MatrixTransform(new Matrix(scaleX, 0, 0, scaleY,
+                        positions[fragment] + fragment.InitialShiftX - start + ink.X - bounds.X * scaleX,
+                        fragment.MetricTop + fragment.Line.Baseline - top + ink.Y - bounds.Y * scaleY));
+                    group.Children.Add(outline);
+                    continue;
+                }
                 if (Math.Abs(bounds.Left - ink.Left) > .05 || Math.Abs(bounds.Top - baseline - ink.Top) > .05 ||
                     Math.Abs(bounds.Width - ink.Width) > .05 || Math.Abs(bounds.Height - ink.Height) > .05) return null;
                 outline.Transform = new TranslateTransform(positions[fragment] + fragment.InitialShiftX - start,

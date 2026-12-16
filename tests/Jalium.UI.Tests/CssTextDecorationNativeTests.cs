@@ -10,6 +10,8 @@ namespace Jalium.UI.Tests;
 [Collection("Application")]
 public sealed class CssTextDecorationNativeTests
 {
+    public CssTextDecorationNativeTests() => ScrollBarTemplateTestHelper.Register();
+
     private enum TextTarget { Block, Box, Access, RichRun, InlineRun }
 
     [RequiresWindowsBackendFact(RenderBackend.Software)]
@@ -358,7 +360,7 @@ public sealed class CssTextDecorationNativeTests
 
     private static void Verify(RenderBackend backend, TextTarget targetKind)
     {
-        const int width = 160, height = 70;
+        const int width = 160, height = 100;
         using var window = new HiddenNativeWindow(width, height);
         using var context = new RenderContext(backend);
         using var target = context.CreateRenderTarget(window.Hwnd, width, height);
@@ -386,7 +388,7 @@ public sealed class CssTextDecorationNativeTests
         {
             Css.SetStyle(styled, completeDeclaration
                 ? $"text-decoration: {style}" : $"text-decoration: underline {style} red 3px");
-            CssBorderRadiusTests.Layout(text, 130, 45);
+            CssBorderRadiusTests.Layout(text, 130, text.Height);
             target.SetFullInvalidation();
             var deadline = Environment.TickCount64 + 2000;
             while (!target.TryBeginDraw())
@@ -457,10 +459,51 @@ public sealed class CssTextDecorationNativeTests
             return (min, max);
         }
 
+        Rect TextBoxViewport()
+        {
+            var box = Assert.IsType<TextBox>(text);
+            Assert.NotNull(box.Template);
+            var contentHost = Assert.IsAssignableFrom<FrameworkElement>(box.FindName("PART_ContentHost"));
+            var origin = contentHost.TranslatePoint(Point.Zero, box);
+            return new Rect(origin.X + 10, origin.Y + 10,
+                contentHost.RenderSize.Width, contentHost.RenderSize.Height);
+        }
+
+        void AssertInsideTextBoxViewport(byte[] mask)
+        {
+            if (targetKind != TextTarget.Box) return;
+            var viewport = TextBoxViewport();
+            for (var index = 0; index < mask.Length; index++)
+            {
+                if (mask[index] == 0) continue;
+                var sample = new Point(index % width + 0.5, index / width + 0.5);
+                Assert.True(viewport.Contains(sample),
+                    $"{backend}: decoration pixel {sample} escaped the real content viewport {viewport}");
+            }
+        }
+
+        if (text is TextBox box)
+        {
+            // With the real theme's padding and border, a 45px control has too
+            // little content height for 24px glyphs plus an underline. Preserve
+            // that clipping contract, then give the style comparison enough room
+            // for the widest (8px) decoration without changing template chrome.
+            foreach (var recorded in new[] { false, true })
+                Assert.DoesNotContain((byte)1, RedMask(Paint("solid", recorded)));
+            var naturalLineHeight = TextMeasurement.GetLineHeight(box.FontFamily.GetRenderingSource(box),
+                box.FontSize, box.FontWeight.ToOpenTypeWeight(), box.FontStyle.ToOpenTypeStyle());
+            Assert.True(TextBoxViewport().Height < naturalLineHeight + 8);
+            box.Height = 80;
+            CssBorderRadiusTests.Layout(box, 130, 80);
+            Assert.Equal(new Size(130, 80), box.RenderSize);
+            Assert.True(TextBoxViewport().Height >= naturalLineHeight + 16);
+        }
+
         foreach (var recorded in new[] { false, true })
         {
             var solid = RedMask(Paint("solid", recorded));
             Assert.Contains((byte)1, solid);
+            AssertInsideTextBoxViewport(solid);
             foreach (var style in new[] { "double", "dashed", "dotted", "wavy" })
             {
                 var mask = RedMask(Paint(style, recorded));
@@ -473,6 +516,7 @@ public sealed class CssTextDecorationNativeTests
                     $"decorations={(styled.GetValue(decorationsProperty) as TextDecorationCollection)?.Count}");
                 Assert.False(solid.AsSpan().SequenceEqual(mask),
                     $"{backend} recorded={recorded}: {style} collapsed to solid");
+                AssertInsideTextBoxViewport(mask);
             }
 
             var spelling = Paint("spelling-error solid blue 3px", recorded, completeDeclaration: true);
@@ -489,6 +533,8 @@ public sealed class CssTextDecorationNativeTests
                 recorded, completeDeclaration: true));
             Assert.Contains((byte)1, full);
             Assert.Contains((byte)1, inset);
+            AssertInsideTextBoxViewport(full);
+            AssertInsideTextBoxViewport(inset);
             Assert.False(full.AsSpan().SequenceEqual(inset),
                 $"{backend} {targetKind} recorded={recorded}: skip-inset did not change endpoints");
 

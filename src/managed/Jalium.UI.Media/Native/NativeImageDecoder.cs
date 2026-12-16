@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using Jalium.UI.Media.Imaging;
 
 namespace Jalium.UI.Media.Native;
@@ -21,6 +20,20 @@ public sealed partial class NativeImageDecoder : INativeImageDecoder
     /// <inheritdoc />
     public DecodedImage Decode(ReadOnlySpan<byte> data, NativePixelFormat requestedFormat = NativePixelFormat.Bgra8)
     {
+        var native = DecodeNative(data, requestedFormat);
+        return CopyAndFree(ref native);
+    }
+
+    internal DecodedImage DecodeForDisplay(
+        ReadOnlySpan<byte> data, Func<int, int, (int Width, int Height)> resolveDisplaySize,
+        out int originalWidth, out int originalHeight)
+    {
+        var native = DecodeNative(data, NativePixelFormat.Bgra8);
+        return ReadPixelsAndFree(ref native, out originalWidth, out originalHeight, resolveDisplaySize);
+    }
+
+    private static NativeMediaInterop.NativeImage DecodeNative(ReadOnlySpan<byte> data, NativePixelFormat requestedFormat)
+    {
         if (data.IsEmpty) throw new ArgumentException("Image data is empty.", nameof(data));
 
         NativeMediaInterop.NativeImage native;
@@ -35,7 +48,7 @@ public sealed partial class NativeImageDecoder : INativeImageDecoder
         }
         NativeMediaException.ThrowIfFailed(status, "jalium_image_decode_memory");
 
-        return CopyAndFree(ref native);
+        return native;
     }
 
     /// <inheritdoc />
@@ -128,6 +141,11 @@ public sealed partial class NativeImageDecoder : INativeImageDecoder
     }
 
     private static DecodedImage CopyAndFree(ref NativeMediaInterop.NativeImage native)
+        => ReadPixelsAndFree(ref native, out _, out _);
+
+    private static unsafe DecodedImage ReadPixelsAndFree(
+        ref NativeMediaInterop.NativeImage native, out int width, out int height,
+        Func<int, int, (int Width, int Height)>? resolveDisplaySize = null)
     {
         try
         {
@@ -145,8 +163,8 @@ public sealed partial class NativeImageDecoder : INativeImageDecoder
                     "jalium_image_decode (dimensions exceed managed limits)");
             }
 
-            int width = (int)native.Width;
-            int height = (int)native.Height;
+            width = (int)native.Width;
+            height = (int)native.Height;
             int stride = (int)native.StrideBytes;
             int size;
             try
@@ -160,22 +178,23 @@ public sealed partial class NativeImageDecoder : INativeImageDecoder
                     $"jalium_image_decode (invalid pixel layout: {ex.Message})");
             }
 
-            var buffer = new byte[size];
-            unsafe
+            var format = NativeMediaInterop.FromNative(native.Format);
+            // The native view stays inside this try block. Every result owns its managed pixels.
+            var pixels = new ReadOnlySpan<byte>((void*)native.Pixels, size);
+            if (resolveDisplaySize is not null)
             {
-                fixed (byte* dst = buffer)
-                {
-                    Buffer.MemoryCopy((void*)native.Pixels, dst, size, size);
-                }
+                var target = resolveDisplaySize(width, height);
+                if (target.Width != width || target.Height != height)
+                    return BitmapPixelResampler.ResamplePixels(pixels, width, height, stride, format,
+                        target.Width, target.Height);
             }
-            // buffer 是刚 new 出来的专属托管数组、恰好 size 长度，原生侧内存在 finally
-            // 里立即释放——消费方可以直接接管，不必再拷一份全尺寸副本。
+
             return new DecodedImage(
-                buffer,
+                pixels.ToArray(),
                 width,
                 height,
                 stride,
-                NativeMediaInterop.FromNative(native.Format),
+                format,
                 bufferIsExclusive: true);
         }
         finally

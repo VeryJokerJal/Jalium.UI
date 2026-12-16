@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using Jalium.UI.Automation;
+using Jalium.UI.Automation.Peers;
 using Jalium.UI.Controls;
 using Jalium.UI.Controls.Automation.Uia;
 using ManagedTextProvider = Jalium.UI.Automation.Provider.ITextProvider;
@@ -19,8 +20,19 @@ namespace Jalium.UI.Tests;
 /// our own vtable) — they cannot prove the vtable matches the real UIA ABI. That requires a
 /// live client (Narrator / Inspect / a translation tool). See the migration notes.
 /// </summary>
+[Collection("Application")]
 public class UiaComWrappersTests
 {
+    [Fact]
+    public void UiaTraceFormatsArgumentsOnlyWhenEnabled()
+    {
+        int argumentsFormatted = 0;
+
+        UiaTrace.Log($"Formatting trace test {++argumentsFormatted:X2}");
+
+        Assert.Equal(UiaTrace.Enabled ? 1 : 0, argumentsFormatted);
+    }
+
     // IUnknown / provider vtable slot indices (0-2 = QueryInterface/AddRef/Release).
     private const int Slot_get_ProviderOptions = 3;
     private const int Slot_GetPatternProvider = 4;
@@ -63,6 +75,42 @@ public class UiaComWrappersTests
         // value to UiaRaiseAutomationPropertyChangedEvent, so an undersized struct is an OOB read.
         int expected = nint.Size == 8 ? 24 : 16;
         Assert.Equal(expected, Marshal.SizeOf<UiaVariant>());
+    }
+
+    [RequiresWindowsFact]
+    public void RemovingAnExposedSubtreeReleasesItsProvidersWhileTheWindowLives()
+    {
+        using var nativeWindow = new HiddenNativeWindow(100, 60);
+        var previousSink = AutomationPeer.EventSink;
+        var host = new StackPanel();
+        var child = new Button();
+        var branch = new Border { Child = child };
+        host.Children.Add(branch);
+        var peer = Assert.IsAssignableFrom<AutomationPeer>(child.GetAutomationPeer());
+        var provider = UiaAccessibilityBridge.GetOrCreateProvider(peer, nativeWindow.Hwnd);
+        try
+        {
+            AutomationPeer.EventSink = new UiaAutomationEventSink();
+            Assert.NotEqual(nint.Zero, provider.GetOrCreateProviderPointer());
+            host.Children.Remove(branch);
+            Assert.True(UiaAccessibilityBridge.TryGetProvider(peer, out _));
+
+            for (int turn = 0; turn < 16 && provider.Hwnd != nint.Zero; turn++)
+                host.Dispatcher.ProcessQueue();
+
+            Assert.False(UiaAccessibilityBridge.TryGetProvider(peer, out _));
+            Assert.Equal(nint.Zero, provider.Hwnd);
+            Assert.Null(provider.VisualOwner);
+            Assert.Equal(unchecked((int)0x80040201),
+                Assert.Throws<COMException>(() => provider.SetFocus()).HResult);
+            var replacement = UiaAccessibilityBridge.GetOrCreateProvider(peer, nativeWindow.Hwnd);
+            Assert.NotSame(provider, replacement);
+        }
+        finally
+        {
+            UiaAccessibilityBridge.NotifyWindowDestroyed(nativeWindow.Hwnd);
+            AutomationPeer.EventSink = previousSink;
+        }
     }
 
     [Fact]

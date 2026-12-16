@@ -18,6 +18,10 @@ public sealed class DevToolsPropertyGroupAlternationConverter : AlternationConve
 [TemplateVisualState(Name = "Collapsed", GroupName = "ExpansionStates")]
 public class DevToolsPropertyGroup : ItemsControl
 {
+    // The template's presenter creates rows on expansion. A fallback host would
+    // build them before the template is attached, even for a collapsed group.
+    private protected override bool UsesFallbackItemsHost => false;
+
     static DevToolsPropertyGroup() => DefaultStyleKeyProperty.OverrideMetadata(typeof(DevToolsPropertyGroup), new PropertyMetadata(typeof(DevToolsPropertyGroup)));
     public static readonly DependencyProperty CategoryProperty = DependencyProperty.Register(nameof(Category), typeof(DevToolsPropertyCategory), typeof(DevToolsPropertyGroup), new PropertyMetadata(DevToolsPropertyCategory.Other, OnInputChanged), value => value is DevToolsPropertyCategory category && Enum.IsDefined(category));
     public static readonly DependencyProperty NameColumnWidthProperty = DependencyProperty.Register(nameof(NameColumnWidth), typeof(double), typeof(DevToolsPropertyGroup), new PropertyMetadata(145d), value => value is double width && double.IsFinite(width) && width >= 0);

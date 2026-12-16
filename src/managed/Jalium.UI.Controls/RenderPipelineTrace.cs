@@ -38,6 +38,17 @@ internal sealed class RenderPipelineTrace
         }
     }
 
+    // For native timing entries, detail is the elapsed time in microseconds.
+    internal void MarkNativeTimings(long ticket, long frameLatencyWaitNs, long gpuFenceWaitNs, long presentBlockNs)
+    {
+        long timestamp = Stopwatch.GetTimestamp();
+        Mark(RenderPipelineStage.NativeFrameLatencyWait, ticket, Microseconds(frameLatencyWaitNs), timestamp);
+        Mark(RenderPipelineStage.NativeGpuFenceWait, ticket, Microseconds(gpuFenceWaitNs), timestamp);
+        Mark(RenderPipelineStage.NativePresentBlock, ticket, Microseconds(presentBlockNs), timestamp);
+    }
+
+    private static int Microseconds(long nanoseconds) => (int)Math.Clamp(nanoseconds / 1_000, 0, int.MaxValue);
+
     internal void Export()
     {
         try
@@ -99,4 +110,7 @@ internal enum RenderPipelineStage
     CaptureDelayStart,
     CaptureDelayEnd,
     CaptureTimerStopped,
+    NativeFrameLatencyWait,
+    NativeGpuFenceWait,
+    NativePresentBlock,
 }

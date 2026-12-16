@@ -220,6 +220,8 @@ public abstract class FrameworkTemplate : DispatcherObject, Jalium.UI.Markup.INa
         ArgumentNullException.ThrowIfNull(templatedParent);
         ValidateTemplatedParent(templatedParent);
 
+        templatedParent.ApplyPendingStyleTemplate();
+
         for (int i = 0; i < templatedParent.VisualChildrenCount; i++)
         {
             if (templatedParent.GetVisualChild(i) is Visual child

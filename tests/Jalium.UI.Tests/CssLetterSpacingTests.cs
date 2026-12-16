@@ -15,7 +15,9 @@ public sealed class CssLetterSpacingTests
     [InlineData("-3px", true)]
     [InlineData("1em", true)]
     [InlineData("calc(1em + 2px)", true)]
-    [InlineData("10%", false)]
+    [InlineData("10%", true)]
+    [InlineData("-10%", true)]
+    [InlineData("calc(10% + 2px)", true)]
     [InlineData("1", false)]
     [InlineData("auto", false)]
     public void SupportsLetterSpacingGrammar(string value, bool expected)
@@ -131,6 +133,77 @@ public sealed class CssLetterSpacingTests
         Css.SetStyle(block,
             "white-space:nowrap; letter-spacing:calc(.5em + 2px); word-spacing:10px");
         Assert.InRange(MeasureWidth(block) - normal, 33.5, 34.5);
+    }
+
+    [Fact]
+    public void PercentageAndMixedMathUseTheTextBlocksFontSize()
+    {
+        var block = Block("AB");
+        Css.SetStyle(block, "letter-spacing:normal; white-space:nowrap");
+        var normal = MeasureWidth(block);
+
+        Css.SetStyle(block, "letter-spacing:50%; white-space:nowrap");
+        Assert.InRange(MeasureWidth(block) - normal, 9.5, 10.5);
+
+        Css.SetStyle(block, "letter-spacing:calc(50% + 2px); white-space:nowrap");
+        Assert.InRange(MeasureWidth(block) - normal, 11.5, 12.5);
+
+        Css.SetStyle(block, "letter-spacing:-10%; white-space:nowrap");
+        Assert.InRange(MeasureWidth(block) - normal, -2.5, -1.5);
+
+        var single = Block("A");
+        var singleNormal = MeasureWidth(single);
+        Css.SetStyle(single, "letter-spacing:50%; white-space:nowrap");
+        Assert.InRange(MeasureWidth(single) - singleNormal, -0.5, 0.5);
+    }
+
+    [Fact]
+    public void InheritedPercentageUsesTheDescendantFontWhileEmUsesTheDeclaringFont()
+    {
+        var parent = new StackPanel();
+        var block = Block("AB");
+        parent.Children.Add(block);
+        Css.SetStyle(parent, "font-size:10px; letter-spacing:50%");
+        Css.SetStyle(block, "letter-spacing:initial; white-space:nowrap");
+        var normal = MeasureWidth(block);
+
+        // Percentages remain relative after inheritance; em lengths are computed
+        // using the declaring element's font before the value is inherited.
+        Css.SetStyle(block, "white-space:nowrap");
+        Assert.InRange(MeasureWidth(block) - normal, 9.5, 10.5);
+
+        Css.SetStyle(parent, "font-size:10px; letter-spacing:calc(1em + 50%)");
+        CssEvaluationScheduler.FlushIfPending(block.Dispatcher);
+        Assert.InRange(MeasureWidth(block) - normal, 19.5, 20.5);
+
+        Css.SetStyle(parent, "font-size:15px; letter-spacing:calc(1em + 50%)");
+        CssEvaluationScheduler.FlushIfPending(block.Dispatcher);
+        Assert.InRange(MeasureWidth(block) - normal, 24.5, 25.5);
+
+        block.FontSize = 30;
+        var reference = Block("AB");
+        reference.FontSize = 30;
+        Assert.InRange(MeasureWidth(block) - MeasureWidth(reference), 29.5, 30.5);
+    }
+
+    [Fact]
+    public void AdjacentRunsResolveInheritedPercentagesBeforeAveragingTheirSpacing()
+    {
+        var first = new Run("A") { FontSize = 30 };
+        var second = new Run("B") { FontSize = 10 };
+        var block = new TextBlock(first) { FontSize = 20, Foreground = Brushes.Black };
+        block.Inlines.Add(second);
+        Css.SetStyle(block, "letter-spacing:normal; white-space:nowrap");
+        var normal = MeasureWidth(block);
+
+        Css.SetStyle(block, "letter-spacing:50%; white-space:nowrap");
+        Assert.InRange(MeasureWidth(block) - normal, 9.5, 10.5);
+
+        first.FontSize = 40;
+        Css.SetStyle(block, "letter-spacing:normal; white-space:nowrap");
+        var largerNormal = MeasureWidth(block);
+        Css.SetStyle(block, "letter-spacing:50%; white-space:nowrap");
+        Assert.InRange(MeasureWidth(block) - largerNormal, 12, 13);
     }
 
     [Fact]

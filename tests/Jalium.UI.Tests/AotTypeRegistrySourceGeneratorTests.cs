@@ -8,6 +8,29 @@ namespace Jalium.UI.Tests;
 
 public sealed class AotTypeRegistrySourceGeneratorTests
 {
+    [Theory]
+    [InlineData("local:ArrayElement")]
+    [InlineData("{x:Type local:ArrayElement}")]
+    public void ArrayElementType_IsCapturedForGeneratedRegistration(string typeToken)
+    {
+        var result = JalxamlParser.Parse(
+            $$"""
+            <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                                xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                                xmlns:local="clr-namespace:GeneratedCatalog">
+                <x:Array x:Key="Items" Type="{{typeToken}}" />
+            </ResourceDictionary>
+            """,
+            "ArrayCatalog.jalxaml");
+
+        Assert.NotNull(result);
+        Assert.Contains(
+            result.ArrayTypeReferences,
+            static reference =>
+                reference.ElementName == "ArrayElement" &&
+                reference.NamespaceUri == "clr-namespace:GeneratedCatalog");
+    }
+
     [Fact]
     public void AssemblyMetadata_RegistersOneLazyProvider()
     {
@@ -15,6 +38,15 @@ public sealed class AotTypeRegistrySourceGeneratorTests
             public sealed class GeneratedCatalogViewModel
             {
                 public string Title { get; set; } = "AOT";
+            }
+
+            public sealed class GeneratedOpenCatalog<T>
+            {
+            }
+
+            public static class GeneratedStaticCatalog
+            {
+                public static string Token => "static";
             }
             """;
 
@@ -56,6 +88,14 @@ public sealed class AotTypeRegistrySourceGeneratorTests
             "AotTypeRegistry.Register(typeof(global::GeneratedCatalogViewModel));",
             generatedSource,
             StringComparison.Ordinal);
+        Assert.Contains(
+            "AotTypeRegistry.Register(typeof(global::GeneratedOpenCatalog<>));",
+            generatedSource,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain(
+            "AotTypeRegistry.Register(typeof(global::GeneratedStaticCatalog));",
+            generatedSource,
+            StringComparison.Ordinal);
 
         var moduleInitializerStart = generatedSource.IndexOf(
             "internal static void Register()",
@@ -69,6 +109,10 @@ public sealed class AotTypeRegistrySourceGeneratorTests
 
         Assert.DoesNotContain(
             "AotTypeRegistry.Register(typeof(",
+            moduleInitializer,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain(
+            "AotTypeRegistry.Register<",
             moduleInitializer,
             StringComparison.Ordinal);
     }

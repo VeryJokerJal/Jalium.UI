@@ -130,6 +130,153 @@ public sealed class ApplicationResourceNavigationParityTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GeneratedComponentUri_UsesInitializersWithoutEmbeddedSource(bool resourceUri)
+    {
+        var previousAssembly = Application.ResourceAssembly;
+        var previousStartupLoader = Application.StartupObjectLoader;
+        var previousComponentLoader = Application.ComponentLoader;
+        var previousComponentObjectLoader = Application.ComponentObjectLoader;
+        var path = $"Generated/RegisteredComponent_{Guid.NewGuid():N}.jalxaml";
+        var uri = ComponentUri(typeof(GeneratedComponentProbe).Assembly, path, resourceUri);
+        XamlTypeRegistry.RegisterStartupUri(path, typeof(GeneratedComponentProbe));
+        XamlTypeRegistry.RegisterComponentInitializer<GeneratedComponentProbe>(path,
+            static component => component.Children.Add(new TextBlock { Text = "generated-uri" }));
+        try
+        {
+            Application.ResourceAssembly = typeof(ApplicationResourceNavigationParityTests).Assembly;
+            ThemeLoader.Initialize();
+            var existing = new GeneratedComponentProbe();
+            if (resourceUri)
+            {
+                // Absolute resource URIs belong to StartupUri. LoadComponent
+                // deliberately keeps its public relative-locator contract.
+                Assert.Throws<ArgumentException>(() => Application.LoadComponent(existing, uri));
+                Assert.Throws<ArgumentException>(() => Application.LoadComponent(uri));
+            }
+            else
+            {
+                Application.LoadComponent(existing, uri);
+                Assert.Equal("generated-uri", Assert.IsType<TextBlock>(Assert.Single(existing.Children)).Text);
+            }
+
+            var created = Assert.IsType<GeneratedComponentProbe>(resourceUri
+                ? Application.StartupObjectLoader!(null, uri) : Application.LoadComponent(uri));
+            Assert.NotSame(existing, created);
+            Assert.Equal("generated-uri", Assert.IsType<TextBlock>(Assert.Single(created.Children)).Text);
+            Assert.Throws<ArgumentException>(() => Application.LoadComponent(new Border(), uri));
+        }
+        finally
+        {
+            Application.ResourceAssembly = previousAssembly;
+            Application.StartupObjectLoader = previousStartupLoader;
+            Application.ComponentLoader = previousComponentLoader;
+            Application.ComponentObjectLoader = previousComponentObjectLoader;
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GeneratedComponentUri_SamePathInDifferentAssembliesKeepsTheRequestedOwner(bool resourceUri)
+    {
+        var previousStartupLoader = Application.StartupObjectLoader;
+        var previousComponentLoader = Application.ComponentLoader;
+        var previousComponentObjectLoader = Application.ComponentObjectLoader;
+        var path = $"Generated/SharedComponent_{Guid.NewGuid():N}.jalxaml";
+        XamlTypeRegistry.RegisterStartupUri(path, typeof(GeneratedComponentProbe));
+        XamlTypeRegistry.RegisterComponentInitializer<GeneratedComponentProbe>(path,
+            static component => component.Children.Add(new TextBlock { Text = "tests-assembly" }));
+        XamlTypeRegistry.RegisterStartupUri(path, typeof(Border));
+        XamlTypeRegistry.RegisterComponentInitializer<Border>(path,
+            static component => component.Child = new TextBlock { Text = "controls-assembly" });
+        // The historical bare-path API keeps its last-registration-wins contract.
+        Assert.Equal(typeof(Border), XamlTypeRegistry.GetStartupTypeByUri(path));
+        try
+        {
+            ThemeLoader.Initialize();
+            var testsUri = ComponentUri(typeof(GeneratedComponentProbe).Assembly, path, resourceUri);
+            var controlsUri = ComponentUri(typeof(Border).Assembly, path, resourceUri);
+            if (!resourceUri)
+            {
+                var existingTests = new GeneratedComponentProbe();
+                var existingControls = new Border();
+                Application.LoadComponent(existingTests, testsUri);
+                Application.LoadComponent(existingControls, controlsUri);
+                Assert.Equal("tests-assembly", Assert.IsType<TextBlock>(Assert.Single(existingTests.Children)).Text);
+                Assert.Equal("controls-assembly", Assert.IsType<TextBlock>(existingControls.Child).Text);
+            }
+
+            var createdTests = Assert.IsType<GeneratedComponentProbe>(resourceUri
+                ? Application.StartupObjectLoader!(null, testsUri) : Application.LoadComponent(testsUri));
+            var createdControls = Assert.IsType<Border>(resourceUri
+                ? Application.StartupObjectLoader!(null, controlsUri) : Application.LoadComponent(controlsUri));
+            Assert.Equal("tests-assembly", Assert.IsType<TextBlock>(Assert.Single(createdTests.Children)).Text);
+            Assert.Equal("controls-assembly", Assert.IsType<TextBlock>(createdControls.Child).Text);
+        }
+        finally
+        {
+            Application.StartupObjectLoader = previousStartupLoader;
+            Application.ComponentLoader = previousComponentLoader;
+            Application.ComponentObjectLoader = previousComponentObjectLoader;
+        }
+    }
+
+    private static Uri ComponentUri(Assembly assembly, string path, bool resourceUri) => resourceUri
+        ? new Uri($"resource:///{assembly.GetName().Name}/{path}", UriKind.Absolute)
+        : new Uri($"/{assembly.GetName().Name};component/{path}", UriKind.Relative);
+
+    [Fact]
+    public void GeneratedComponentUris_DoNotInvokeTheRawXamlFallbacks()
+    {
+        var previousStartup = Application.StartupObjectLoader;
+        var previousComponent = Application.ComponentLoader;
+        var previousObject = Application.ComponentObjectLoader;
+        var previousGeneratedStartup = Application.GeneratedStartupObjectLoader;
+        var previousGeneratedComponent = Application.GeneratedComponentLoader;
+        var previousGeneratedObject = Application.GeneratedComponentObjectLoader;
+        var path = $"Generated/WithoutRawFallback_{Guid.NewGuid():N}.jalxaml";
+        var uri = ComponentUri(typeof(GeneratedComponentProbe).Assembly, path, resourceUri: false);
+        XamlTypeRegistry.RegisterStartupUri(path, typeof(GeneratedComponentProbe));
+        XamlTypeRegistry.RegisterComponentInitializer<GeneratedComponentProbe>(path,
+            static component => component.Children.Add(new TextBlock { Text = "typed-only" }));
+        try
+        {
+            ThemeLoader.Initialize();
+            var app = new Application { StartupUri = uri };
+            var generatedStartup = Application.GeneratedStartupObjectLoader;
+            var generatedComponent = Application.GeneratedComponentLoader;
+            var generatedObject = Application.GeneratedComponentObjectLoader;
+            Assert.NotNull(generatedStartup);
+            Assert.NotNull(generatedComponent);
+            Assert.NotNull(generatedObject);
+            Application.StartupObjectLoader = static (_, _) => throw new InvalidOperationException("raw startup loader");
+            Application.ComponentLoader = static (_, _) => throw new InvalidOperationException("raw existing component loader");
+            Application.ComponentObjectLoader = static _ => throw new InvalidOperationException("raw component loader");
+            Application.GeneratedStartupObjectLoader = generatedStartup;
+            Application.GeneratedComponentLoader = generatedComponent;
+            Application.GeneratedComponentObjectLoader = generatedObject;
+
+            var existing = new GeneratedComponentProbe();
+            Application.LoadComponent(existing, uri);
+            var created = Assert.IsType<GeneratedComponentProbe>(Application.LoadComponent(uri));
+            var startup = Assert.IsType<GeneratedComponentProbe>(app.ResolveStartupWindow()!.Content);
+            foreach (var component in new[] { existing, created, startup })
+                Assert.Equal("typed-only", Assert.IsType<TextBlock>(Assert.Single(component.Children)).Text);
+        }
+        finally
+        {
+            Application.StartupObjectLoader = previousStartup;
+            Application.ComponentLoader = previousComponent;
+            Application.ComponentObjectLoader = previousObject;
+            Application.GeneratedStartupObjectLoader = previousGeneratedStartup;
+            Application.GeneratedComponentLoader = previousGeneratedComponent;
+            Application.GeneratedComponentObjectLoader = previousGeneratedObject;
+        }
+    }
+
     [Fact]
     public void CookieApis_RoundTripThroughSharedApplicationStore()
     {
@@ -219,6 +366,11 @@ public sealed class ApplicationResourceNavigationParityTests
             .GetMethod("Reset", BindingFlags.NonPublic | BindingFlags.Static)!
             .Invoke(null, null);
         Application.StartupObjectLoader = null;
+    }
+
+    private sealed class GeneratedComponentProbe : StackPanel
+    {
+        public GeneratedComponentProbe() { }
     }
 
     private sealed class TrackingApplication : Application

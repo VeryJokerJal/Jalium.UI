@@ -223,6 +223,15 @@ internal static class GraphemeClusters
         return forward ? NextBoundary(text, offset) : PreviousBoundary(text, offset);
     }
 
+    internal static (int Start, int Length) SnapSelectionRange(string text, int start, int length)
+    {
+        int first = Math.Clamp(start, 0, text.Length);
+        int count = Math.Clamp(length, 0, text.Length - first);
+        int snappedStart = Snap(text, first, forward: false);
+        int snappedEnd = count == 0 ? snappedStart : Snap(text, first + count, forward: true);
+        return (snappedStart, snappedEnd - snappedStart);
+    }
+
     /// <summary>
     /// Snaps <paramref name="offset"/> to the <em>nearest</em> grapheme-cluster
     /// boundary, by UTF-16 distance, preferring the later boundary on a tie. Use

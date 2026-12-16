@@ -23,7 +23,7 @@ public class WindowTaskbarRelaunchTests
         Assert.Equal("App.Jalium", info.AppUserModelId);
         Assert.Equal("\"C:\\Program Files\\Jalium\\Jalium.exe\" --profile \"Daily Build\"", info.Command);
         Assert.Equal("Jalium", info.DisplayName);
-        Assert.Equal(@"C:\Program Files\Jalium\Jalium.exe,0", info.IconResource);
+        Assert.Null(info.IconResource);
     }
 
     [Fact]
@@ -61,7 +61,8 @@ public class WindowTaskbarRelaunchTests
         RunOnSta(() =>
         {
             const string title = "Jalium Taskbar Relaunch Property Test";
-            const string executable = @"C:\Jalium Test\Taskbar Host.exe";
+            using var executableFixture = IconHelperResourceTests.PeResourceFixture.Create(hasIconGroup: true);
+            string executable = executableFixture.Path;
             var expected = Window.BuildTaskbarRelaunchInfo(
                 executable,
                 [executable, "--profile", "Taskbar Test"],
@@ -70,7 +71,7 @@ public class WindowTaskbarRelaunchTests
             Assert.False(string.IsNullOrWhiteSpace(expected.AppUserModelId));
             Assert.False(string.IsNullOrWhiteSpace(expected.Command));
             Assert.False(string.IsNullOrWhiteSpace(expected.DisplayName));
-            Assert.False(string.IsNullOrWhiteSpace(expected.IconResource));
+            Assert.Equal($"{executable},-{IconHelperResourceTests.PeResourceFixture.IconGroupId}", expected.IconResource);
 
             var window = new Window
             {

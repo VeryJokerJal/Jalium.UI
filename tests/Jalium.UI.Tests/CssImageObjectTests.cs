@@ -7,7 +7,7 @@ using Jalium.UI.Styling;
 namespace Jalium.UI.Tests;
 
 [Collection("Application")]
-public sealed class CssImageObjectTests
+public sealed class CssImageObjectTests : ImageDecoderTestBase
 {
     [Theory]
     [InlineData("object-fit", "fill")]
@@ -147,9 +147,8 @@ public sealed class CssImageObjectTests
         CssBorderRadiusTests.Layout(image, 100, 100);
         Assert.Equal(new Rect(-70, 10, 160, 80), DrawnRect(image));
         Assert.Contains(Commands(image), static command =>
-            command.Kind == DrawCommandKind.PushClip &&
-            command.A is RectangleGeometry geometry &&
-            geometry.Bounds == new Rect(10, 10, 80, 80));
+            command.Kind == DrawCommandKind.PushRectangleClip &&
+            command.RectangleClipBounds == new Rect(10, 10, 80, 80));
     }
 
     [Fact]
@@ -161,9 +160,8 @@ public sealed class CssImageObjectTests
         CssBorderRadiusTests.Layout(image, 100, 100);
         Assert.False(image.ClipToBounds);
         Assert.Contains(Commands(image), static command =>
-            command.Kind == DrawCommandKind.PushClip &&
-            command.A is RectangleGeometry geometry &&
-            geometry.Bounds == new Rect(0, 0, 100, 100));
+            command.Kind == DrawCommandKind.PushRectangleClip &&
+            command.RectangleClipBounds == new Rect(0, 0, 100, 100));
     }
 
     [Fact]

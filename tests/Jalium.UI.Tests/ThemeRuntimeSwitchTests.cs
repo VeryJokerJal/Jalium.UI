@@ -3,6 +3,7 @@ using Jalium.UI;
 using System.Diagnostics;
 using Jalium.UI.Controls;
 using Jalium.UI.Controls.Themes;
+using Jalium.UI.Data;
 using Jalium.UI.Markup;
 using Jalium.UI.Media;
 
@@ -47,6 +48,38 @@ public class ThemeRuntimeSwitchTests
         finally
         {
             ThemeManager.XamlLoader = originalLoader;
+            ResetApplicationState();
+        }
+    }
+
+    [Fact]
+    public void GeneratedFrameworkThemes_DoNotInvokeTheRawXamlStreamLoader()
+    {
+        ResetApplicationState();
+        ThemeLoader.Initialize();
+        var rawLoader = ThemeManager.XamlLoader;
+        var prebuiltLoader = ThemeManager.PrebuiltThemeLoader;
+        Assert.NotNull(prebuiltLoader);
+        var rawCalls = 0;
+        ThemeManager.XamlLoader = (_, _, _) =>
+        {
+            rawCalls++;
+            throw new InvalidOperationException("Generated framework themes must not parse an unregistered stream.");
+        };
+        ThemeManager.PrebuiltThemeLoader = prebuiltLoader;
+        try
+        {
+            var app = new Application();
+            Assert.True(ThemeManager.IsInitialized);
+            Assert.IsType<Style>(app.Resources[typeof(Button)]);
+            var buttons = ThemeManager.LoadControlThemeDictionary("Themes/Controls/Button.jalxaml");
+            Assert.IsType<Style>(buttons[typeof(Button)]);
+            Assert.Equal(0, rawCalls);
+        }
+        finally
+        {
+            ThemeManager.XamlLoader = rawLoader;
+            ThemeManager.PrebuiltThemeLoader = prebuiltLoader;
             ResetApplicationState();
         }
     }
@@ -190,7 +223,11 @@ public class ThemeRuntimeSwitchTests
                 .Where(static entry =>
                 {
                     var setter = FindSetter(entry.Style!, nameof(Control.Foreground));
-                    return setter?.Value is not IDynamicResourceReference;
+                    // A part can inherit its text brush or bind it to the owner.
+                    // Only explicit, fixed foreground values bypass theme updates.
+                    if (setter is null)
+                        return !Control.ForegroundProperty.GetMetadata(entry.TargetType).Inherits;
+                    return setter.Value is not IDynamicResourceReference and not BindingBase;
                 })
                 .Select(static entry => entry.TargetType.FullName ?? entry.TargetType.Name)
                 .Distinct(StringComparer.Ordinal)
@@ -199,8 +236,7 @@ public class ThemeRuntimeSwitchTests
 
             Assert.True(
                 failures.Length == 0,
-                "Implicit component styles with a Foreground property must bind it " +
-                "to a dynamic theme resource. Missing: " +
+                "Implicit component foregrounds must inherit or remain bound to the theme. Fixed: " +
                 string.Join(", ", failures));
         }
         finally
@@ -308,7 +344,24 @@ public class ThemeRuntimeSwitchTests
             Assert.NotEqual(progressBeforeStart, progressAfter.GradientStops[0].Color);
             Assert.NotEqual(progressBeforeEnd, progressAfter.GradientStops[1].Color);
             Assert.Same(accentBrush, progressAfter);
-            Assert.Equal(accent, appBarAfter);
+            Assert.Equal(GetBrushColor((Brush)app.Resources["AppBarButtonForeground"]), appBarAfter);
+            // The command foreground may be adjusted from the accent to meet
+            // accessibility contrast on the pressed surface.
+            var pressed = ThemeManager.CurrentTheme == ThemeVariant.Dark
+                ? Color.FromRgb(0x48, 0x48, 0x4A)
+                : Color.FromRgb(0xE8, 0xE8, 0xED);
+            static double Luminance(Color c)
+            {
+                static double Linear(byte value)
+                {
+                    var v = value / 255d;
+                    return v <= .04045 ? v / 12.92 : Math.Pow((v + .055) / 1.055, 2.4);
+                }
+                return .2126 * Linear(c.R) + .7152 * Linear(c.G) + .0722 * Linear(c.B);
+            }
+            var fg = Luminance(appBarAfter);
+            var bg = Luminance(pressed);
+            Assert.True((Math.Max(fg, bg) + .05) / (Math.Min(fg, bg) + .05) >= 4.5);
             Assert.Equal(accent.R, selection.Color.R);
             Assert.Equal(accent.G, selection.Color.G);
             Assert.Equal(accent.B, selection.Color.B);

@@ -583,23 +583,6 @@ public class RepeatButton : ButtonBase
     }
 
     #endregion
-
-    #region IDisposable
-
-    /// <summary>
-    /// Releases the timer resources.
-    /// </summary>
-    ~RepeatButton()
-    {
-        _timer?.Stop();
-        if (_arrowStateTimer != null)
-        {
-            _arrowStateTimer.Stop();
-            _arrowStateTimer.Tick -= OnArrowTimerTick;
-        }
-    }
-
-    #endregion
 }
 
 /// <summary>

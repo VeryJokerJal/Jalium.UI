@@ -400,7 +400,6 @@ private:
 
     bool CreateSwapChain();
     void WaitForAllFrames();
-    JaliumResult CommitCompositionResizePlacement(bool waitForCompletion);
 
     // Alpha the per-frame BeginFrame clear must use. See the definition for why
     // the composition path may not simply force 0.
@@ -648,18 +647,6 @@ private:
     ComPtr<IDCompositionTarget> dcompTarget_;
     ComPtr<IDCompositionVisual> dcompVisual_;
     ComPtr<IDCompositionVisual> dcompSwapChainVisual_;
-    // Interactive left/top resizing keeps the opposite HWND edge stationary.
-    // DirectRenderer duplicates each frame against that edge while the
-    // DirectComposition child visual selects the matching capacity-relative copy.
-    RECT lastWindowRect_ = {};
-    bool hasLastWindowRect_ = false;
-    bool compositionAnchorRight_ = false;
-    bool compositionResizeSessionActive_ = false;
-    bool compositionAnchorBottom_ = false;
-    bool compositionAnchorRightActive_ = false;
-    bool compositionAnchorBottomActive_ = false;
-    float dcompSwapChainOffsetX_ = 0.0f;
-    float dcompSwapChainOffsetY_ = 0.0f;
 
     struct WebViewVisualEntry {
         ComPtr<IDCompositionVisual> containerVisual;

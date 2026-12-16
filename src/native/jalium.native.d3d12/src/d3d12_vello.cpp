@@ -2,6 +2,7 @@
 // See d3d12_vello.h for the architecture overview.
 
 #include "d3d12_vello.h"
+#include "d3d12_startup_trace.h"
 
 #include <cassert>
 #include <cstring>
@@ -1295,13 +1296,17 @@ void UavBarrier(ID3D12GraphicsCommandList* cl)
 
 bool D3D12VelloRenderer::Dispatch(ID3D12GraphicsCommandList* cmdList, uint32_t frameIndex)
 {
+    const bool traceFirstDispatch = !pipelinesReady_;
+    startup_trace::Scope dispatchTrace("D3D12.Vello.FirstDispatch", traceFirstDispatch);
     const bool perf = VelloPerfEnabled();
     const auto perfT0 = perf ? std::chrono::steady_clock::now()
                              : std::chrono::steady_clock::time_point{};
 
     encoder_.Finalize();
     if (!initialized_ || !cmdList || !encoder_.HasWork()) return false;
+    startup_trace::Scope rootTrace("D3D12.Vello.PipelineRoot", traceFirstDispatch);
     if (!CreatePipelines()) return false;
+    rootTrace.End();
 
     const VelloScene& scene = encoder_.scene();
     uint32_t vpW = scene.viewportW;
@@ -1316,7 +1321,10 @@ bool D3D12VelloRenderer::Dispatch(ID3D12GraphicsCommandList* cmdList, uint32_t f
     const bool useCpuTagScan = useSmallPathScan &&
                                ri.pathtagReduceWgs <= kCpuTagScanMaxWgs &&
                                VelloCpuTagScanEnabled();
-    if (!EnsureDispatchPipelines(ri, useCpuTagScan, useSmallPathScan)) return false;
+    {
+        startup_trace::Scope psoTrace("D3D12.Vello.DispatchPSOs", traceFirstDispatch);
+        if (!EnsureDispatchPipelines(ri, useCpuTagScan, useSmallPathScan)) return false;
+    }
 
     // For tiny scenes, mirror vello_encoding::PathMonoid::new/combine on the
     // CPU and upload the exclusive prefix directly. At <=4 workgroups this is
@@ -1372,6 +1380,7 @@ bool D3D12VelloRenderer::Dispatch(ID3D12GraphicsCommandList* cmdList, uint32_t f
     if (region.Empty()) return false;
     lastRegion_ = region;
 
+    startup_trace::Scope resourcesTrace("D3D12.Vello.Resources", traceFirstDispatch);
     if (!EnsureOutputTexture(region.width, region.height)) return false;
     if (!EnsureGpuBuffers(ri, (uint32_t)packed.data.size())) return false;
 
@@ -1389,7 +1398,9 @@ bool D3D12VelloRenderer::Dispatch(ID3D12GraphicsCommandList* cmdList, uint32_t f
                          ((cpuTagBytes + 255) & ~255ull) + 256;
     FrameUploads& fuSlot = frameUploads_[frameIndex % kMaxFrames];
     if (!EnsureFrameArena(frameIndex, fuSlot.offset + arenaNeed)) return false;
+    resourcesTrace.End();
 
+    startup_trace::Scope uploadTrace("D3D12.Vello.UploadRecords", traceFirstDispatch);
     UploadSlice sceneSlice = ArenaAlloc(frameIndex, sceneBytes, 256);
     UploadSlice configSlice = ArenaAlloc(frameIndex, 256, 256);
     UploadSlice rampSlice = rampBytes > 0
@@ -1492,6 +1503,7 @@ bool D3D12VelloRenderer::Dispatch(ID3D12GraphicsCommandList* cmdList, uint32_t f
     }
     Transition(cmdList, outputTexture_.Get(), D3D12_RESOURCE_STATE_COMMON,
                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    uploadTrace.End();
 
     // ------------------------------------------------------------------
     // Descriptor heap for this dispatch (parked immediately: #921)
@@ -1500,6 +1512,7 @@ bool D3D12VelloRenderer::Dispatch(ID3D12GraphicsCommandList* cmdList, uint32_t f
     // frame, so their descriptor block is written once and reused; `fine` binds
     // the per-sub-scene output texture and therefore always needs fresh slots
     // (a recorded dispatch's descriptors must never be mutated).
+    startup_trace::Scope descriptorsTrace("D3D12.Vello.Descriptors", traceFirstDispatch);
     const uint32_t kSharedDescCount = kStageFine * kSlotsPerStage;
     const uint32_t kFineDescCount = kSlotsPerStage;
     const uint32_t frameSlot = frameIndex % kMaxFrames;
@@ -1745,7 +1758,9 @@ bool D3D12VelloRenderer::Dispatch(ID3D12GraphicsCommandList* cmdList, uint32_t f
     }
 
     const auto perfT3 = perf ? std::chrono::steady_clock::now() : perfT0;
+    descriptorsTrace.End();
 
+    startup_trace::Scope recordTrace("D3D12.Vello.RecordDispatches", traceFirstDispatch);
     cmdList->SetDescriptorHeaps(1, &heapPtr);
 
     // Fine writes every pixel in the region, including empty tiles and the

@@ -1,5 +1,4 @@
 using System.Collections.Specialized;
-using System.Reflection;
 using Jalium.UI.Controls.Primitives;
 using Jalium.UI.Input;
 using Jalium.UI.Media;
@@ -64,14 +63,23 @@ public class GridViewRowPresenter : GridViewRowPresenterBase
             }
             else
             {
-                // Fall back to TextBlock with DisplayMemberBinding or header name
-                var value = ResolveColumnValue(Content, column);
-                cellElement = new TextBlock
+                // Keep the actual binding expression alive so changes to the
+                // row, converters and multi-bindings retain normal semantics.
+                var cellText = new TextBlock
                 {
-                    Text = value?.ToString() ?? "",
+                    DataContext = Content,
                     VerticalAlignment = VerticalAlignment.Center,
                     Margin = new Thickness(8, 0, 8, 0)
                 };
+                if (column.DisplayMemberBinding is { } binding)
+                {
+                    Jalium.UI.Data.BindingOperations.SetBinding(cellText, TextBlock.TextProperty, binding);
+                }
+                else
+                {
+                    cellText.Text = ResolveColumnValue(Content, column)?.ToString() ?? "";
+                }
+                cellElement = cellText;
             }
 
             _cellElements.Add(cellElement);
@@ -217,17 +225,15 @@ public class GridViewRowPresenter : GridViewRowPresenterBase
         return null;
     }
 
-    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075:RequiresUnreferencedCode",
-        Justification = "Property-path resolution here implements GridViewColumn.DisplayMemberBinding (and the header-name fallback), the data-binding reflection fallback over a user-supplied data item whose concrete Type is only known at runtime via object.GetType(). Consumers that bind a GridView column to a property of a user-defined data type must keep that type's public instance properties preserved — the same documented prerequisite that applies to the data-binding surface under trimming/AOT — so this leaf is not a defect of this site.")]
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026:RequiresUnreferencedCode",
+        Justification = "GridView column paths use PropertyAccessorRegistry so registered accessors remain reflection-free while unregistered runtime item types retain the binding reflection fallback.")]
     private static object? ResolvePropertyPath(object obj, string path)
     {
-        var current = obj;
+        object? current = obj;
         foreach (var part in path.Split('.'))
         {
-            if (current == null) return null;
-            var prop = current.GetType().GetProperty(part, BindingFlags.Public | BindingFlags.Instance);
-            if (prop == null) return null;
-            current = prop.GetValue(current);
+            if (current == null || !PropertyAccessorRegistry.TryReadProperty(current, part, out current))
+                return null;
         }
         return current;
     }

@@ -231,7 +231,7 @@ public sealed class CssInitialLetterTests
         using var context = RenderContext.GetOrCreateCurrent(RenderBackend.Software);
         var none = Example("none"); var first = Example("first"); var all = Example("all");
         var offset = Example("-40%"); var positive = Example("12px"); var grid = Example("grid");
-        Assert.True(first[0].X < none[0].X - 1);
+        Assert.True(first[0].X < none[0].X - 1, $"First wrap {first[0].X}, rectangular wrap {none[0].X}");
         Assert.Equal(none[1].X, first[1].X, 3);
         Assert.Equal(first[0].X, all[0].X, 3);
         Assert.True(all[1].X < none[1].X - 1);
@@ -604,7 +604,9 @@ public sealed class CssInitialLetterTests
         Css.SetStyle(tail, "display:inline;color:black;"); Layout(root, 260, 900);
         var capture = new TextCapture(); root.Render(capture);
         Assert.Equal(2, capture.Paints.Count(paint => paint.Color == Colors.Green && paint.Text.Length > 0));
-        var allocation = Assert.IsType<CssInlineBoxAllocation>(head.CssInlineBox); Assert.Equal(3, allocation.Fragments.Length);
+        var allocation = Assert.IsType<CssInlineBoxAllocation>(head.CssInlineBox);
+        Assert.True(allocation.Fragments.Length == 3,
+            $"Expected three initial fragments, got {allocation.Fragments.Length}: {string.Join("; ", allocation.Fragments.Select(f => f.Rect))}");
         Assert.Equal(0, allocation.Fragments[^1].Rect.Width, 3);
         Assert.Equal(0, capture.Paints.First(paint => paint.Color == Colors.Black).X, 3);
         head.SelectAll(); Assert.Equal(head.Text, head.SelectedText);

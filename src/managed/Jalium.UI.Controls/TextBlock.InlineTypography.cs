@@ -193,7 +193,13 @@ public partial class TextBlock
                     runAscent - runDescent));
             }
         }
-        return new InlineLineMetrics(Math.Max(baseLineHeight, ascent + descent + gap),
+        // BlockLineHeight fixes the line advance, even when a run's ink is
+        // taller than the requested line box. Keep the actual glyph metrics
+        // for painting without expanding the authored line height.
+        var lineHeight = LineStackingStrategy == LineStackingStrategy.BlockLineHeight && !double.IsNaN(LineHeight)
+            ? baseLineHeight
+            : Math.Max(baseLineHeight, ascent + descent + gap);
+        return new InlineLineMetrics(lineHeight,
             ascent, ascent + descent);
     }
 

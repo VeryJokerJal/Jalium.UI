@@ -57,7 +57,14 @@ internal static class BundledNodeRuntime
     private static bool Matches(string path, string expected)
     {
         if (!File.Exists(path)) return false;
-        using var input = File.OpenRead(path);
-        return Convert.ToHexString(SHA256.HashData(input)).Equals(expected, StringComparison.OrdinalIgnoreCase);
+        try
+        {
+            // Other processes may atomically replace the verified cache entry.
+            // Allow deletion/rename while hashing the opened version.
+            using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            return Convert.ToHexString(SHA256.HashData(input)).Equals(expected, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
     }
 }

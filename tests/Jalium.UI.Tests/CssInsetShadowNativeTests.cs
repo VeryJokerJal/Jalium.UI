@@ -15,14 +15,22 @@ public sealed class CssInsetShadowNativeTests
     [RequiresWindowsBackendFact(RenderBackend.D3D12)]
     public void D3D12_InsetUsesPaddingContourAndSpread() => Verify(RenderBackend.D3D12);
 
+    [RequiresWindowsBackendFact(RenderBackend.D3D12)]
+    public void D3D12_ImpellerInsetFollowsPendingBackgroundPaths() =>
+        Verify(RenderBackend.D3D12, RenderingEngine.Impeller);
+
+    [RequiresWindowsBackendFact(RenderBackend.D3D12)]
+    public void D3D12_VelloInsetFollowsPendingBackgroundPaths() =>
+        Verify(RenderBackend.D3D12, RenderingEngine.Vello);
+
     [RequiresWindowsBackendFact(RenderBackend.Vulkan)]
     public void Vulkan_InsetUsesPaddingContourAndSpread() => Verify(RenderBackend.Vulkan);
 
-    private static void Verify(RenderBackend backend)
+    private static void Verify(RenderBackend backend, RenderingEngine engine = RenderingEngine.Auto)
     {
         const int width = 160, height = 100;
         using var window = new HiddenNativeWindow(width, height);
-        using var context = new RenderContext(backend);
+        using var context = new RenderContext(backend, GpuPreference.Auto, engine);
         using var target = context.CreateRenderTarget(window.Hwnd, width, height);
         using var drawing = new RenderTargetDrawingContext(target, context);
 
@@ -31,6 +39,8 @@ public sealed class CssInsetShadowNativeTests
         target.SetFullInvalidation();
         var probeDeadline = Environment.TickCount64 + 2000;
         while (!target.TryBeginDraw()) { Assert.True(Environment.TickCount64 < probeDeadline); Thread.Sleep(1); }
+        if (engine != RenderingEngine.Auto)
+            Assert.Equal(engine, target.RenderingEngine);
         target.Clear(0, 0, 0, 1);
         var probe = new NativeEllipticalClip(new Rect(30, 30, 100, 40),
             new CssUsedBorderRadii(new(50, 10), new(50, 10), new(50, 10), new(50, 10)),
@@ -84,7 +94,7 @@ public sealed class CssInsetShadowNativeTests
         Style(0);
         var ordinary = Render();
         Assert.True(Red(ordinary, 80, 38) > 25,
-            $"{backend}: zero-offset inset shadow painted no inner edge");
+            $"{backend}/{engine}: zero-offset inset shadow painted no inner edge (red={Red(ordinary, 80, 38)})");
         Assert.True(Red(ordinary, 80, 34) < 8,
             $"{backend}: inset shadow covered the green border outside the padding edge");
         Assert.True(Red(ordinary, 80, 50) < 8,

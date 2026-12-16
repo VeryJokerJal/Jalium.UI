@@ -284,7 +284,23 @@ public class PrimitiveThemeTests
 
             Assert.False(slider.HasLocalValue(FrameworkElement.HeightProperty));
             Assert.True(double.IsNaN(slider.Height));
-            Assert.True(slider.RenderSize.Height >= 32);
+            Assert.Equal(32, slider.MinHeight);
+            Assert.Equal(32, slider.DesiredSize.Height);
+            Assert.Equal(32, slider.RenderSize.Height);
+
+            slider.Height = 48;
+            host.Measure(new Size(320, 80));
+            host.Arrange(new Rect(0, 0, 320, 80));
+            Assert.True(slider.HasLocalValue(FrameworkElement.HeightProperty));
+            Assert.Equal(48, slider.Height);
+            Assert.Equal(48, slider.RenderSize.Height);
+
+            slider.ClearValue(FrameworkElement.HeightProperty);
+            host.Measure(new Size(320, 80));
+            host.Arrange(new Rect(0, 0, 320, 80));
+            Assert.False(slider.HasLocalValue(FrameworkElement.HeightProperty));
+            Assert.True(double.IsNaN(slider.Height));
+            Assert.Equal(32, slider.RenderSize.Height);
         }
         finally
         {

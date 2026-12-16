@@ -679,18 +679,6 @@ bool D3D12GlyphAtlas::Initialize()
 
     // Staging is allocated on the first dirty flush, for that flush's row span.
 
-    // Create GDI-compatible bitmap render target for glyph rasterization
-    ComPtr<IDWriteGdiInterop> gdiInterop;
-    if (FAILED(dwriteFactory_->GetGdiInterop(&gdiInterop)))
-        return false;
-
-    if (FAILED(gdiInterop->CreateBitmapRenderTarget(nullptr, 128, 128, &bitmapRenderTarget_)))
-        return false;
-
-    // Force 1:1 pixel mapping — we already scale fontSize by dpiScale_ ourselves,
-    // so the render target must not apply an additional DPI scaling factor.
-    bitmapRenderTarget_->SetPixelsPerDip(1.0f);
-
     // Cache IDWriteFactory3 for CreateGlyphRunAnalysis (ClearType path)
     dwriteFactory_->QueryInterface(IID_PPV_ARGS(&dwriteFactory3_));
 
@@ -1708,6 +1696,23 @@ bool D3D12GlyphAtlas::RasterizeGlyph(const GlyphKey& key, GlyphEntry& entry)
     }
     entry.scale = (float)key.fontSize / rasterEm;
     glyphRun.fontEmSize = rasterEm;
+
+    // Most glyphs use GlyphRunAnalysis above. Create the GDI surface only when
+    // this fallback needs it, on the same render thread that owns the atlas.
+    if (!bitmapRenderTarget_) {
+        ComPtr<IDWriteGdiInterop> gdiInterop;
+        if (FAILED(dwriteFactory_->GetGdiInterop(&gdiInterop)))
+            return false;
+
+        ComPtr<IDWriteBitmapRenderTarget> bitmapRenderTarget;
+        if (FAILED(gdiInterop->CreateBitmapRenderTarget(nullptr, 128, 128, &bitmapRenderTarget)))
+            return false;
+
+        // fontSize already includes dpiScale_; keep GDI's mapping at 1:1.
+        if (FAILED(bitmapRenderTarget->SetPixelsPerDip(1.0f)))
+            return false;
+        bitmapRenderTarget_ = std::move(bitmapRenderTarget);
+    }
 
     SIZE curSize = {};
     bitmapRenderTarget_->GetSize(&curSize);

@@ -9,6 +9,8 @@ namespace Jalium.UI.Tests;
 [Collection("Application")]
 public sealed class CssTextTransformTests
 {
+    public CssTextTransformTests() => AccessTextTemplateTestHelper.Register();
+
     [Theory]
     [InlineData("none", true)]
     [InlineData("capitalize", true)]

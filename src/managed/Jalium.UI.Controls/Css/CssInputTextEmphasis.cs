@@ -15,6 +15,7 @@ internal readonly struct CssInputTextEmphasis
     internal delegate bool RangeQuery(uint start, uint length, out TextRangeMetrics range);
 
     private readonly CssTextEmphasisPainter.Mark? _mark;
+    private readonly Control _owner;
     internal double NaturalHeight { get; }
     internal double Above { get; }
     internal double Below { get; }
@@ -24,6 +25,7 @@ internal readonly struct CssInputTextEmphasis
 
     internal CssInputTextEmphasis(Control owner)
     {
+        _owner = owner;
         var metrics = TextMeasurement.GetFontMetrics(
             owner.FontFamily?.GetRenderingSource(owner) ?? FrameworkElement.DefaultFontFamilyName,
             owner.FontSize, owner.FontWeight.ToOpenTypeWeight(), owner.FontStyle.ToOpenTypeStyle());
@@ -71,7 +73,20 @@ internal readonly struct CssInputTextEmphasis
             if (next <= position) break;
             position = next;
         } while (position < text.Text.Length);
-        if (rows.Count == 0) return false;
+        if (rows.Count == 0)
+        {
+            // The native text format is allowed to omit visual-row and range
+            // metrics (e.g. the Windows GDI software fallback). Use the same
+            // managed editor layout for both glyph painting and annotation
+            // geometry instead of dropping the emphasis marks entirely.
+            var layoutWidth = double.IsFinite(text.MaxTextWidth) && text.MaxTextWidth < float.MaxValue
+                ? Math.Max(1, text.MaxTextWidth) : 100000;
+            using var fallback = new TextBlock.EditorLayout(_owner, text.Text, layoutWidth,
+                float.IsPositiveInfinity(width) ? TextWrapping.NoWrap : TextWrapping.Wrap,
+                text.NativeTextAlignment ?? TextAlignment.Left, text.Foreground ?? Brushes.Black);
+            if (!fallback.Row(0, false, out var first) || first.Length == 0) return false;
+            return Draw(context, text, origin, fallback.Row, fallback.Range, opaqueCharacters, fallback.Draw);
+        }
 
         var filtered = OperatingSystem.IsMacOS() &&
             RenderContext.Current?.Backend is RenderBackend.Metal or RenderBackend.Software;

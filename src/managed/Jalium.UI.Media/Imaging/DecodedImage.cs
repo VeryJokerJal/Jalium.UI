@@ -41,7 +41,7 @@ public readonly struct DecodedImage
     /// <summary>
     /// 像素缓冲是否为本次解码专属、可由消费方直接接管而无需再拷一份。
     ///
-    /// <para>仅框架自带解码器在把原生像素搬进一个全新 <c>byte[]</c> 后置
+    /// <para>框架的解码和重采样在创建专属 <c>byte[]</c> 时置
     /// <see langword="true"/>。第三方 <see cref="INativeImageDecoder"/> 实现走 public
     /// 构造函数，恒为 <see langword="false"/>，保持"缓冲可能被复用/池化，消费方必须
     /// 自行拷贝"的保守语义。</para>

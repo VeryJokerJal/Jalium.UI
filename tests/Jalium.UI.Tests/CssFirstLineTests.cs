@@ -52,14 +52,24 @@ public sealed class CssFirstLineTests
     public void LaterOrdinaryTextCannotRefillTheStyledFirstLine(int width)
     {
         using var context = RenderContext.GetOrCreateCurrent(RenderBackend.Software);
-        var text = Text("AAAA BBBB CCCC DDDD EEEE FFFF");
+        const string source = "AAAA BBBB CCCC DDDD EEEE FFFF";
+        var text = Text(source);
         Add(text, ".body {display:block;white-space:normal;line-height:1;} .body::first-line {font-size:32px;color:red;}");
+        // The native monospace fallback has different advances on each host.
+        // Establish the styled boundary independently, before the smaller body
+        // font is allowed to participate in the following lines.
+        var probe = Text(source, 32);
+        Add(probe, ".body {display:block;white-space:normal;line-height:1;}");
+        Layout(probe, width, 240);
+        var end = probe.GetDocumentLines(width)[0].End;
         Layout(text, width, 240);
         var red = string.Concat(Draw(text).Where(p => p.Color == Colors.Red).Select(p => p.Text));
-        Assert.Equal("AAAA BBBB", red.TrimEnd());
+        Assert.Equal(source[..end].TrimEnd(), red.TrimEnd());
+        Assert.InRange(end, 1, source.Length - 1);
         Assert.True(text.IsMeasureValid); Assert.True(text.IsArrangeValid);
-        var first = text.DocumentTextBounds(0, 1)[0]; var thirdWord = text.DocumentTextBounds(10, 1)[0];
-        Assert.True(thirdWord.Top > first.Top + 20);
+        while (char.IsWhiteSpace(source[end])) end++;
+        var first = text.DocumentTextBounds(0, 1)[0]; var ordinary = text.DocumentTextBounds(end, 1)[0];
+        Assert.True(ordinary.Top > first.Top + 20);
     }
 
     [Fact]
@@ -264,6 +274,8 @@ public sealed class CssFirstLineTests
     [Theory]
     [InlineData("font-size:28px;background:linear-gradient(90deg,red,blue);", "Alpha ", "beta\nGamma delta")]
     [InlineData("font-size:48px;font-style:italic;letter-spacing:-25px;opacity:.5;color:blue;", "W", "W\nTail")]
+    [InlineData("font-size:28px;letter-spacing:6px;color:blue;", "A", "B\nTail")]
+    [InlineData("font-size:28px;letter-spacing:-100px;color:blue;", "A", "B\nTail")]
     public void FirstLinePaintingIsContinuousAcrossAuthoredRunBoundaries(string style,string first,string second)
     {
         using var context=RenderContext.GetOrCreateCurrent(RenderBackend.Software);
@@ -373,16 +385,20 @@ public sealed class CssFirstLineTests
     }
 
     [Theory]
-    [InlineData(312,17)]
-    [InlineData(672,21)]
-    public void CombiningCharacterBoundsRemainWholeWhenTheFirstLineCrossesARunBoundary(int width,int end)
+    [InlineData(312)]
+    [InlineData(672)]
+    public void CombiningCharacterBoundsRemainWholeWhenTheFirstLineCrossesARunBoundary(int width)
     {
         using var context=RenderContext.GetOrCreateCurrent(RenderBackend.Software);
         const string source="Alpha e\u0301cole ßeta 中文\nGamma delta remains ordinary.";
         var actual=Text(""); actual.Inlines.Add(new Run(source[..6])); actual.Inlines.Add(new Run(source[6..]));
         Add(actual,".body {display:block;white-space:pre-line;line-height:1;} .body::first-line {font-size:28px;color:red;}");
+        var probe=Text(source,28); Add(probe,".body {display:block;white-space:pre-line;line-height:1;}");
+        Layout(probe,width,180);
+        var end=probe.GetDocumentLines(width)[0].End;
+        if(end<source.Length && source[end]=='\n') end++;
         var reference=Literal(source,end,"font-size:28px;color:red;");
-        if(width==312)
+        if(end<=source.IndexOf('\n'))
         {
             Css.SetStyle(reference.Inlines[0],"display:block;white-space:normal;font-size:28px;line-height:1;color:red;");
             Css.SetStyle(reference.Inlines[1],"display:block;font-size:16px;line-height:1;color:black;");
@@ -416,12 +432,18 @@ public sealed class CssFirstLineTests
         const string source="Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau. Alpha beta gamma delta epsilon zeta eta theta.";
         var text=Text(source);
         Add(text,".body {display:block;white-space:normal;line-height:1;column-count:2;column-gap:20px;height:120px;} .body::first-line {font-size:28px;color:red;}");
+        var probe=Text(source,28); Add(probe,".body {display:block;white-space:normal;line-height:1;}");
+        Layout(probe,140,300);
+        var columnPrefix=source[..probe.GetDocumentLines(140)[0].End].TrimEnd();
+        Layout(probe,300,300);
+        var fullPrefix=source[..probe.GetDocumentLines(300)[0].End].TrimEnd();
+        Assert.NotEqual(columnPrefix,fullPrefix);
         Layout(text,300,120);
-        Assert.Equal("Alpha",string.Concat(Draw(text).Where(p=>p.Color==Colors.Red).Select(p=>p.Text)).TrimEnd());
+        Assert.Equal(columnPrefix,string.Concat(Draw(text).Where(p=>p.Color==Colors.Red).Select(p=>p.Text)).TrimEnd());
         Assert.True(Enumerable.Range(0,source.Length).SelectMany(index=>text.DocumentTextBounds(index,1)).Any(rect=>rect.Left>=160));
         text.SelectAll(); Assert.Equal(source,text.SelectedText);
         Css.SetStyle(text,"column-count:1;"); Layout(text,300,120);
-        Assert.Equal("Alpha beta gamma",string.Concat(Draw(text).Where(p=>p.Color==Colors.Red).Select(p=>p.Text)).TrimEnd());
+        Assert.Equal(fullPrefix,string.Concat(Draw(text).Where(p=>p.Color==Colors.Red).Select(p=>p.Text)).TrimEnd());
         Assert.True(text.IsMeasureValid); Assert.True(text.IsArrangeValid);
     }
 
@@ -474,7 +496,7 @@ public sealed class CssFirstLineTests
     [InlineData(true)]
     public void DelayedFontArrivalRecomputesTheFirstLineWithoutChangingItsSource(bool firstLineOnly)
     {
-        using var context=RenderContext.GetOrCreateCurrent(RenderBackend.Metal);
+        using var context=RenderContext.GetOrCreateCurrent(RenderBackend.Software);
         const string source="xxxx xxxx xxxx xxxx xxxx xxxx";
         var resolver=new PendingFontResolver(); var text=Text(source); var original=Assert.Single(text.Inlines);
         text.ClearValue(TextBlock.FontFamilyProperty);
@@ -486,11 +508,12 @@ public sealed class CssFirstLineTests
         Assert.Empty(sheet.Diagnostics); Css.GetStyleSheets(text).Add(sheet); Layout(text,180,300);
         Assert.True(SpinWait.SpinUntil(()=>resolver.Requested,TimeSpan.FromSeconds(5)));
         var before=string.Concat(Draw(text).Where(p=>p.Color==Colors.Red).Select(p=>p.Text)).TrimEnd();
-        resolver.Complete(File.ReadAllBytes(CssFontSizeAdjustTests.Fixture("Primary")));
+        resolver.Complete(FontArrivalFixture());
 #pragma warning disable xUnit1031
         Css.WaitForFontsAsync(text).WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
 #pragma warning restore xUnit1031
-        CssFontFaces.FlushNotifications(text.Dispatcher); Assert.Empty(Css.GetFontLoadErrors(text));
+        CssFontFaces.FlushNotifications(text.Dispatcher);
+        Assert.True(Css.GetFontLoadErrors(text).Count==0,string.Join(Environment.NewLine,Css.GetFontLoadErrors(text)));
         var probe=Text(source,32); probe.ClearValue(TextBlock.FontFamilyProperty);
         Css.SetClass(probe,"reference"); Css.GetStyleSheets(probe).Add(sheet);
         Css.SetStyle(probe,"display:block;white-space:normal;line-height:1;font-family:"+family+";");
@@ -498,7 +521,8 @@ public sealed class CssFirstLineTests
 #pragma warning disable xUnit1031
         Css.WaitForFontsAsync(probe).WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
 #pragma warning restore xUnit1031
-        CssFontFaces.FlushNotifications(probe.Dispatcher); Assert.Empty(Css.GetFontLoadErrors(probe));
+        CssFontFaces.FlushNotifications(probe.Dispatcher);
+        Assert.True(Css.GetFontLoadErrors(probe).Count==0,string.Join(Environment.NewLine,Css.GetFontLoadErrors(probe)));
         foreach(var width in new[]{180,300,180})
         {
             Layout(probe,width,300); Layout(text,width,300);
@@ -510,6 +534,15 @@ public sealed class CssFirstLineTests
             Assert.True(text.IsMeasureValid); Assert.True(text.IsArrangeValid);
         }
         Assert.Same(original,Assert.Single(text.Inlines)); text.SelectAll(); Assert.Equal(source,text.SelectedText);
+    }
+
+    private static byte[] FontArrivalFixture()
+    {
+        // Use the same complete cross-platform font as the font-loading tests;
+        // the macOS metric fixture is intentionally a minimal CoreText face.
+        using var stream=typeof(CssFirstLineTests).Assembly.GetManifestResourceStream("Jalium.UI.Tests.TestAssets.Fonts.Ahem.ttf");
+        Assert.NotNull(stream);
+        using var bytes=new MemoryStream(); stream.CopyTo(bytes); return bytes.ToArray();
     }
 
     [Theory]

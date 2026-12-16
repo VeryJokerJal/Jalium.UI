@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using System.Reflection;
+using Jalium.UI.Animation;
 using Jalium.UI;
 using Jalium.UI.Controls;
 using Jalium.UI.Controls.Themes;
@@ -24,6 +26,7 @@ public class FocusedBorderThemeTests
     public void TextInputControls_ShouldResolveFocusedBorderBrushFromTheme()
     {
         ResetApplicationState();
+        Jalium.UI.Markup.ThemeLoader.Initialize();
         var app = new Application();
 
         try
@@ -36,10 +39,22 @@ public class FocusedBorderThemeTests
             Assert.IsAssignableFrom<Brush>(focusInnerObj);
 
             Assert.Same(focusedBrush, InvokeFocusedBrushResolver(new AutoCompleteBox()));
-            Assert.Same(focusedBrush, InvokeFocusedBrushResolver(new DatePicker()));
             Assert.Same(focusedBrush, InvokeFocusedBrushResolver(new NumberBox()));
             Assert.Same(focusedBrush, InvokeFocusedBrushResolver(new PasswordBox()));
             Assert.Same(focusedBrush, InvokeFocusedBrushResolver(new TextBox()));
+
+            // DatePicker's authored template now owns its chrome. Exercise the
+            // focus trigger and the actual part instead of its removed renderer.
+            var picker = new DatePicker();
+            picker.Measure(new Size(240, 50));
+            picker.Arrange(new Rect(0, 0, 240, 50));
+            var chrome = Assert.IsType<Border>(picker.FindName("PART_Root"));
+            picker.UpdateIsKeyboardFocusWithin(true);
+            Assert.Same(focusedBrush, picker.GetAnimationBaseValue(Control.BorderBrushProperty));
+            long start = Stopwatch.GetTimestamp();
+            AnimationManager.ProcessFrame(start);
+            AnimationManager.ProcessFrame(start + Stopwatch.Frequency);
+            Assert.Same(focusedBrush, chrome.BorderBrush);
         }
         finally
         {

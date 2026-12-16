@@ -693,7 +693,7 @@ public sealed class PasswordBox : Control, IImeSupport, ICssCaretAnimationHost
     /// </summary>
     public void SelectAll()
     {
-        _selectionStart = 0;
+        _selectionStart = _selectionAnchor = 0;
         _selectionLength = _password.Length;
         _caretIndex = _password.Length;
         InvalidatePasswordView();
@@ -705,13 +705,8 @@ public sealed class PasswordBox : Control, IImeSupport, ICssCaretAnimationHost
     /// </summary>
     internal void Select(int start, int length)
     {
-        // Snap both endpoints onto grapheme-cluster boundaries so a programmatic
-        // selection never begins or ends inside an emoji.
-        var snappedStart = GraphemeClusters.Snap(_password, Math.Clamp(start, 0, _password.Length), forward: false);
-        var rawEnd = Math.Clamp(snappedStart + length, snappedStart, _password.Length);
-        var snappedEnd = GraphemeClusters.Snap(_password, rawEnd, forward: true);
-        _selectionStart = snappedStart;
-        _selectionLength = snappedEnd - snappedStart;
+        (_selectionStart, _selectionLength) = GraphemeClusters.SnapSelectionRange(_password, start, length);
+        _selectionAnchor = _selectionStart;
         _caretIndex = _selectionStart + _selectionLength;
         InvalidatePasswordView();
         NotifyLinuxImeContextChanged();
@@ -766,6 +761,7 @@ public sealed class PasswordBox : Control, IImeSupport, ICssCaretAnimationHost
             _caretIndex = entry.CaretIndex;
             _selectionStart = entry.SelectionStart;
             _selectionLength = entry.SelectionLength;
+            _selectionAnchor = _caretIndex == _selectionStart ? _selectionStart + _selectionLength : _selectionStart;
         }
         finally
         {
@@ -795,6 +791,7 @@ public sealed class PasswordBox : Control, IImeSupport, ICssCaretAnimationHost
             _caretIndex = entry.CaretIndex;
             _selectionStart = entry.SelectionStart;
             _selectionLength = entry.SelectionLength;
+            _selectionAnchor = _caretIndex == _selectionStart ? _selectionStart + _selectionLength : _selectionStart;
         }
         finally
         {
@@ -848,6 +845,14 @@ public sealed class PasswordBox : Control, IImeSupport, ICssCaretAnimationHost
     #endregion
 
     #region Rendering
+
+    /// <inheritdoc />
+    protected override void OnRender(DrawingContext drawingContext)
+    {
+        base.OnRender(drawingContext);
+        if (Template is null)
+            RenderPasswordContent(drawingContext);
+    }
 
     /// <inheritdoc />
     internal void RenderPasswordContent(DrawingContext dc)
@@ -2214,14 +2219,7 @@ public sealed class PasswordBox : Control, IImeSupport, ICssCaretAnimationHost
         _isImeComposing = true;
         _imeCompositionString = string.Empty;
         _imeCompositionCursor = 0;
-        _imeCompositionStart = _caretIndex;
-        if (OperatingSystem.IsMacOS())
-            _imeCompositionStart = _selectionLength > 0 ? _selectionStart : _caretIndex;
-        else if (_selectionLength > 0)
-        {
-            DeleteSelection();
-            _imeCompositionStart = _caretIndex;
-        }
+        _imeCompositionStart = _selectionLength > 0 ? _selectionStart : _caretIndex;
 
         InvalidatePasswordView();
     }
@@ -2237,6 +2235,7 @@ public sealed class PasswordBox : Control, IImeSupport, ICssCaretAnimationHost
     /// <inheritdoc />
     internal void OnImeCompositionEnd(string? resultString)
     {
+        ImeTextGeometry.ClearCompositionLayout(this);
         _isImeComposing = false;
         _imeCompositionString = string.Empty;
         _imeCompositionCursor = 0;

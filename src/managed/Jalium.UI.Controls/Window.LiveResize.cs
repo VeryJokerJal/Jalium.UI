@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using System.Diagnostics;
 using Jalium.UI.Interop;
 using static Jalium.UI.Interop.Win32.Win32Constants;
 using static Jalium.UI.Interop.Win32.Win32GdiMethods;
@@ -10,14 +9,28 @@ namespace Jalium.UI;
 public partial class Window
 {
     private const string LiveResizeEdgeProperty = "Jalium.UI.LiveResizeEdge";
+    private const string LiveResizeCaptionHeightProperty = "Jalium.UI.LiveResizeCaptionHeight";
     private int _nativeResizeEdge;
+    private int _nativeResizeCaptionHeight;
     private bool _nativeResizeEdgeHintPublished;
 
     private void PublishLiveResizeEdge(int edge)
     {
-        if (edge is < 1 or > 8 || Handle == 0 ||
-            (_nativeResizeEdgeHintPublished && _nativeResizeEdge == edge))
+        if (edge is < 1 or > 8 || Handle == 0)
             return;
+        int captionHeight = edge is 3 or 4 or 5 && IsTitleBarVisible() && TitleBar is { } caption
+            ? (int)Math.Clamp(Math.Ceiling((caption.VisualBounds.Y + GetCurrentTitleBarHeightDip()) * _dpiScale), 0, int.MaxValue)
+            : 0;
+        if (_nativeResizeEdgeHintPublished && _nativeResizeEdge == edge && _nativeResizeCaptionHeight == captionHeight)
+            return;
+        if (captionHeight != _nativeResizeCaptionHeight)
+        {
+            if (captionHeight == 0)
+                _ = RemoveWin32WindowProperty(Handle, LiveResizeCaptionHeightProperty);
+            else if (!SetWin32WindowProperty(Handle, LiveResizeCaptionHeightProperty, captionHeight))
+                captionHeight = _nativeResizeCaptionHeight;
+            _nativeResizeCaptionHeight = captionHeight;
+        }
         if (SetWin32WindowProperty(Handle, LiveResizeEdgeProperty, edge))
         {
             _nativeResizeEdge = edge;
@@ -29,6 +42,9 @@ public partial class Window
     {
         if (_nativeResizeEdgeHintPublished && Handle != 0)
             _ = RemoveWin32WindowProperty(Handle, LiveResizeEdgeProperty);
+        if (_nativeResizeCaptionHeight != 0 && Handle != 0)
+            _ = RemoveWin32WindowProperty(Handle, LiveResizeCaptionHeightProperty);
+        _nativeResizeCaptionHeight = 0;
         _nativeResizeEdge = 0;
         _nativeResizeEdgeHintPublished = false;
     }
@@ -83,51 +99,18 @@ public partial class Window
         Marshal.StructureToPtr(position, windowPosition, false);
     }
 
-    private void PrepareLiveResize()
+    private void PrepareLiveResizeBackground()
     {
-        if (RenderTarget?.Backend != RenderBackend.D3D12 || Handle == 0 ||
-            HasRenderFlag(RenderFlag_Rendering) || _resizeInProgress || _isClosing)
+        if (RenderTarget?.Backend != RenderBackend.D3D12 || Handle == 0 || _isClosing ||
+            (GetWindowLong(Handle, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0)
             return;
 
-        // Composition-only windows have no GDI image to prepare. Creating a DC
-        // there can publish a separate background during the first resize frame.
-        if ((GetWindowLong(Handle, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) == 0)
-        {
-            nint backgroundDc = GetDC(Handle);
-            try { EraseBackgroundToWindowColor(backgroundDc); }
-            finally { if (backgroundDc != nint.Zero) _ = ReleaseDC(Handle, backgroundDc); }
-        }
-
-        // Establish the stationary-edge copy while the HWND still has its old
-        // rectangle. Relative composition then follows subsequent size deltas
-        // without waiting for a new layout or a separate visual-offset commit.
-        var (width, height) = GetFinalPhysicalResizeSize();
-        TryResizeRenderTarget(width, height, "EnterSizeMove");
-        long preparedResizeVersion = _pendingResizeVersion;
-        long before = Interlocked.Read(ref _successfulPresentCount);
-        var elapsed = Stopwatch.StartNew();
-        do
-        {
-            // The worker may still own an older capture. Keep offering the
-            // current layout until it can acquire the recording slot; a posted
-            // capture callback cannot run while this native message is waiting.
-            ForceRenderFrame();
-            if (IsPrepared()) break;
-            Thread.Sleep(1);
-        } while (elapsed.ElapsedMilliseconds < 40);
-
-        if (IsPrepared())
-            _ = FlushResizeComposition();
-
-        // A successful older frame or a viewport-only resize acknowledgement
-        // does not prove that the stationary-edge image has been presented.
-        bool IsPrepared() => _rtActive
-            ? Interlocked.Read(ref _rtPresentedResizeVersion) >= preparedResizeVersion
-            : Interlocked.Read(ref _successfulPresentCount) != before;
+        // Seed the GDI background for HWNDs that still use redirection. The
+        // compositor can anchor the displayed frame without a synchronous redraw.
+        nint backgroundDc = GetDC(Handle);
+        try { EraseBackgroundToWindowColor(backgroundDc); }
+        finally { if (backgroundDc != nint.Zero) _ = ReleaseDC(Handle, backgroundDc); }
     }
-
-    [LibraryImport("dwmapi.dll", EntryPoint = "DwmFlush")]
-    private static partial int FlushResizeComposition();
 
     [StructLayout(LayoutKind.Sequential)]
     private struct LiveResizeWindowPosition

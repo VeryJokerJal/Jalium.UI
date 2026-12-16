@@ -7,7 +7,7 @@ using Jalium.UI.Styling;
 namespace Jalium.UI.Tests;
 
 [Collection("Application")]
-public class CssImageBrushNativeTests
+public class CssImageBrushNativeTests : ImageDecoderTestBase
 {
     private sealed class TwoFrameDecoder : INativeImageDecoder
     {

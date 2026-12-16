@@ -32,7 +32,7 @@ internal static class RazorLightweightDependencyAnalyzer
     {
         var dependencies = ExtractDependencies(expression);
         var rootIdentifiers = dependencies
-            .Select(RazorCSharpDependencyAnalyzer.GetRootIdentifier)
+            .Select(RazorDependencyPath.GetRootIdentifier)
             .Where(static id => !string.IsNullOrWhiteSpace(id))
             .Distinct(StringComparer.Ordinal)
             .OrderBy(static v => v, StringComparer.Ordinal)
@@ -48,7 +48,7 @@ internal static class RazorLightweightDependencyAnalyzer
     {
         var dependencies = ExtractDependencies(code);
         var rootIdentifiers = dependencies
-            .Select(RazorCSharpDependencyAnalyzer.GetRootIdentifier)
+            .Select(RazorDependencyPath.GetRootIdentifier)
             .Where(static id => !string.IsNullOrWhiteSpace(id))
             .Distinct(StringComparer.Ordinal)
             .OrderBy(static v => v, StringComparer.Ordinal)

@@ -16,8 +16,16 @@ public sealed class XamlTypeRegistryLazyInitializationTests
     public void GeneratedDictionary_RegistersPrebuiltBuilderWithoutXamlTypeRegistryCalls()
     {
         const string jalxaml = """
-            <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation">
+            <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                                xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                                xmlns:vm="clr-namespace:GeneratedRegistry">
                 <Style TargetType="Button" />
+                <DataTemplate x:Key="First" DataType="vm:Marker">
+                    <TextBlock Text="{Binding Label}" />
+                </DataTemplate>
+                <DataTemplate x:Key="Second" DataType="vm:Marker">
+                    <TextBlock Text="{Binding Label}" />
+                </DataTemplate>
             </ResourceDictionary>
             """;
 
@@ -42,7 +50,7 @@ public sealed class XamlTypeRegistryLazyInitializationTests
             syntaxTrees:
             [
                 CSharpSyntaxTree.ParseText(
-                    "namespace GeneratedRegistry { internal sealed class Marker { } }")
+                    "namespace GeneratedRegistry { internal sealed class Marker { public string Label { get; set; } = string.Empty; } }")
             ],
             references: GetMetadataReferences(),
             options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
@@ -84,6 +92,9 @@ public sealed class XamlTypeRegistryLazyInitializationTests
             "XamlTypeRegistry.",
             generatedSource,
             StringComparison.Ordinal);
+        Assert.Equal(1, generatedSource.Split(
+            "[global::System.Diagnostics.CodeAnalysis.DynamicDependency(global::System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicProperties | global::System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicFields, typeof(global::GeneratedRegistry.Marker))]",
+            StringSplitOptions.None).Length - 1);
     }
 
     [Fact]

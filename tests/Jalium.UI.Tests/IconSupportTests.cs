@@ -5,6 +5,7 @@ using Jalium.UI.Media;
 
 namespace Jalium.UI.Tests;
 
+[Collection("Application")]
 public class IconSupportTests
 {
     private sealed class TestDrawingContext : DrawingContextAdapter
@@ -51,50 +52,23 @@ public class IconSupportTests
         public override void Close() { }
     }
 
-    private sealed class SubclassedMenuFlyoutItem : MenuFlyoutItem
-    {
-        public bool DrawIconCalled { get; private set; }
-        public Rect LastIconBounds { get; private set; }
-
-        protected override void DrawIcon(DrawingContext dc, Rect iconBounds, Brush foreground)
-        {
-            DrawIconCalled = true;
-            LastIconBounds = iconBounds;
-            base.DrawIcon(dc, iconBounds, foreground);
-        }
-    }
-
-    private sealed class SubclassedMenuFlyoutSubItem : MenuFlyoutSubItem
-    {
-        public bool DrawIconCalled { get; private set; }
-        public Rect LastIconBounds { get; private set; }
-
-        protected override void DrawIcon(DrawingContext dc, Rect iconBounds, Brush foreground)
-        {
-            DrawIconCalled = true;
-            LastIconBounds = iconBounds;
-            base.DrawIcon(dc, iconBounds, foreground);
-        }
-    }
-
-    private sealed class SubclassedMenuItem : MenuItem
-    {
-        public bool DrawIconCalled { get; private set; }
-
-        protected override void DrawIcon(DrawingContext dc, Rect iconBounds, Brush foreground)
-        {
-            DrawIconCalled = true;
-            base.DrawIcon(dc, iconBounds, foreground);
-        }
-    }
-
     [Fact]
-    public void MenuFlyoutSubItem_CanBeSubclassed_AndIsNotSealed()
+    public void MenuFlyoutSubItem_IsSealed_AndUsesTemplateIconPresenter()
     {
-        // Verifies MenuFlyoutSubItem is unsealed
-        Assert.False(typeof(MenuFlyoutSubItem).IsSealed, "MenuFlyoutSubItem should be unsealed to allow user customization.");
-        var customSubItem = new SubclassedMenuFlyoutSubItem();
-        Assert.IsAssignableFrom<MenuFlyoutSubItem>(customSubItem);
+        var geom = Geometry.Parse("M 0,0 L 8,8 Z");
+        var subItem = new MenuFlyoutSubItem
+        {
+            Text = "Submenu",
+            Icon = geom,
+            Width = 180,
+            Height = 32
+        };
+
+        var presenter = Layout(subItem, new Size(180, 32));
+
+        Assert.True(typeof(MenuFlyoutSubItem).IsSealed);
+        Assert.Same(geom, presenter.Icon);
+        Assert.Null(presenter.VisualIcon);
     }
 
     [Fact]
@@ -109,11 +83,8 @@ public class IconSupportTests
             Height = 32
         };
 
-        item.Measure(new Size(150, 32));
-        item.Arrange(new Rect(0, 0, 150, 32));
-
-        var dc = new TestDrawingContext();
-        item.Render(dc);
+        var presenter = Layout(item, new Size(150, 32));
+        var dc = Render(presenter);
 
         Assert.NotEmpty(dc.DrawnGeometries);
         Assert.Contains(geom, dc.DrawnGeometries);
@@ -123,7 +94,7 @@ public class IconSupportTests
     public void MenuFlyoutSubItem_RendersVectorGeometryIcon()
     {
         var geom = Geometry.Parse("M 2,2 L 12,12 L 2,12 Z");
-        var subItem = new SubclassedMenuFlyoutSubItem
+        var subItem = new MenuFlyoutSubItem
         {
             Text = "Submenu with Vector",
             Icon = geom,
@@ -131,44 +102,38 @@ public class IconSupportTests
             Height = 32
         };
 
-        subItem.Measure(new Size(180, 32));
-        subItem.Arrange(new Rect(0, 0, 180, 32));
+        var presenter = Layout(subItem, new Size(180, 32));
+        var dc = Render(presenter);
 
-        var dc = new TestDrawingContext();
-        subItem.Render(dc);
-
-        Assert.True(subItem.DrawIconCalled, "Custom DrawIcon on MenuFlyoutSubItem should have been called.");
         Assert.NotEmpty(dc.DrawnGeometries);
         Assert.Contains(geom, dc.DrawnGeometries);
     }
 
     [Fact]
-    public void MenuFlyoutItem_CallsVirtualDrawIcon()
+    public void MenuFlyoutItem_ArrangesTemplateIconPresenter()
     {
         var geom = Geometry.Parse("M 0,0 L 5,5");
-        var item = new SubclassedMenuFlyoutItem
+        var item = new MenuFlyoutItem
         {
-            Text = "Custom DrawIcon Item",
+            Text = "Template Icon Item",
             Icon = geom,
             Width = 160,
             Height = 32
         };
 
-        item.Measure(new Size(160, 32));
-        item.Arrange(new Rect(0, 0, 160, 32));
+        var presenter = Layout(item, new Size(160, 32));
 
-        var dc = new TestDrawingContext();
-        item.Render(dc);
-
-        Assert.True(item.DrawIconCalled);
-        Assert.True(item.LastIconBounds.Width > 0 && item.LastIconBounds.Height > 0);
+        Assert.Same(geom, presenter.Icon);
+        Assert.Null(presenter.VisualIcon);
+        Assert.True(presenter.RenderSize.Width > 0);
+        Assert.True(presenter.RenderSize.Height > 0);
     }
 
     [Fact]
-    public void MenuItem_RendersVectorGeometry_AndCallsVirtualDrawIcon()
+    public void MenuItem_RendersVectorGeometry_ThroughTemplateIconPresenter()
     {
         var geom = Geometry.Parse("M 0,0 L 8,8 Z");
-        var item = new SubclassedMenuItem
+        var item = new MenuItem
         {
             Header = "Menu Item",
             Icon = geom,
@@ -176,13 +141,9 @@ public class IconSupportTests
             Height = 30
         };
 
-        item.Measure(new Size(120, 30));
-        item.Arrange(new Rect(0, 0, 120, 30));
+        var presenter = Layout(item, new Size(120, 30));
+        var dc = Render(presenter);
 
-        var dc = new TestDrawingContext();
-        item.Render(dc);
-
-        Assert.True(item.DrawIconCalled);
         Assert.NotEmpty(dc.DrawnGeometries);
         Assert.Contains(geom, dc.DrawnGeometries);
     }
@@ -200,11 +161,10 @@ public class IconSupportTests
             Height = 32
         };
 
-        item.Measure(new Size(150, 32));
-        item.Arrange(new Rect(0, 0, 150, 32));
+        var presenter = Layout(item, new Size(150, 32));
+        Assert.Same(pathIcon, presenter.VisualIcon);
 
-        var dc = new TestDrawingContext();
-        item.Render(dc);
+        var dc = Render(presenter);
 
         Assert.Contains(geom, dc.DrawnGeometries);
     }
@@ -220,14 +180,10 @@ public class IconSupportTests
             Height = 32
         };
 
-        item.Measure(new Size(150, 32));
-        item.Arrange(new Rect(0, 0, 150, 32));
+        var presenter = Layout(item, new Size(150, 32));
+        var dc = Render(presenter);
 
-        var dc = new TestDrawingContext();
-        item.Render(dc);
-
-        // Drawing a symbol will draw text (glyph)
-        Assert.NotEmpty(dc.DrawnTexts);
+        Assert.True(dc.DrawnTexts.Count > 0 || dc.DrawnGeometries.Count > 0);
     }
 
     [Fact]
@@ -241,11 +197,8 @@ public class IconSupportTests
             Height = 32
         };
 
-        item.Measure(new Size(150, 32));
-        item.Arrange(new Rect(0, 0, 150, 32));
-
-        var dc = new TestDrawingContext();
-        item.Render(dc);
+        var presenter = Layout(item, new Size(150, 32));
+        var dc = Render(presenter);
 
         Assert.NotEmpty(dc.DrawnGeometries);
     }
@@ -263,11 +216,11 @@ public class IconSupportTests
             Height = 32
         };
 
-        item.Measure(new Size(150, 32));
-        item.Arrange(new Rect(0, 0, 150, 32));
+        var presenter = Layout(item, new Size(150, 32));
+        var realized = Assert.IsType<PathIcon>(presenter.VisualIcon);
+        Assert.Same(geom, realized.Data);
 
-        var dc = new TestDrawingContext();
-        item.Render(dc);
+        var dc = Render(presenter);
 
         Assert.Contains(geom, dc.DrawnGeometries);
     }
@@ -285,94 +238,66 @@ public class IconSupportTests
             Height = 32
         };
 
+        var presenter = Layout(item, new Size(150, 32));
+
+        Assert.Equal(Visibility.Collapsed, presenter.Visibility);
+
+        item.IsChecked = false;
         item.Measure(new Size(150, 32));
         item.Arrange(new Rect(0, 0, 150, 32));
 
-        var dc = new TestDrawingContext();
-        item.Render(dc);
-
-        // When checked, the checkmark is drawn instead of the custom icon geometry
-        Assert.DoesNotContain(geom, dc.DrawnGeometries);
-
-        // Uncheck and render again
-        item.IsChecked = false;
-        var dcUnchecked = new TestDrawingContext();
-        item.Render(dcUnchecked);
-
-        // Now custom icon is drawn
+        Assert.Equal(Visibility.Visible, presenter.Visibility);
+        var dcUnchecked = Render(presenter);
         Assert.Contains(geom, dcUnchecked.DrawnGeometries);
     }
 
+    private static MenuIconPresenter Layout(MenuFlyoutItem item, Size size)
+    {
+        MenuFlyoutTemplateTestHelper.Apply(item);
+        item.Measure(size);
+        item.Arrange(new Rect(new Point(), size));
+        return Assert.IsType<MenuIconPresenter>(item.FindName("PART_Icon"));
+    }
+
+    private static MenuIconPresenter Layout(MenuItem item, Size size)
+    {
+        LegacyMenuTemplateTestHelper.Apply(item);
+        item.Measure(size);
+        item.Arrange(new Rect(new Point(), size));
+        return Assert.IsType<MenuIconPresenter>(item.FindName("PART_Icon"));
+    }
+
+    private static TestDrawingContext Render(MenuIconPresenter presenter)
+    {
+        var dc = new TestDrawingContext();
+        presenter.Render(dc);
+        return dc;
+    }
+
     [Fact]
-    public void IconElementConverter_ConvertsStrings_Geometries_AndSymbols()
+    public void IconElementConverter_ConvertsSymbolNames_AndTreatsOtherStringsAsGlyphs()
     {
         var converter = new IconElementConverter();
         Assert.True(converter.CanConvertFrom(typeof(string)));
-        Assert.True(converter.CanConvertFrom(typeof(Geometry)));
-        Assert.True(converter.CanConvertFrom(typeof(Symbol)));
-        Assert.True(converter.CanConvertFrom(typeof(IconSource)));
+        Assert.False(converter.CanConvertFrom(typeof(Geometry)));
+        Assert.False(converter.CanConvertFrom(typeof(Symbol)));
+        Assert.False(converter.CanConvertFrom(typeof(IconSource)));
 
-        // Path string
-        var pathResult = converter.ConvertFrom("M0,0 L10,10 Z");
-        var pathIcon = Assert.IsType<PathIcon>(pathResult);
-        Assert.NotNull(pathIcon.Data);
+        var glyph = Assert.IsType<FontIcon>(converter.ConvertFrom("M0,0 L10,10 Z"));
+        Assert.Equal("M0,0 L10,10 Z", glyph.Glyph);
 
-        // Symbol name
         var symbolResult = converter.ConvertFrom("Save");
         var symbolIcon = Assert.IsType<SymbolIcon>(symbolResult);
         Assert.Equal(Symbol.Save, symbolIcon.Symbol);
 
-        // "Symbol." prefix
         var symbolPrefixed = converter.ConvertFrom("Symbol.Cut");
         var cutIcon = Assert.IsType<SymbolIcon>(symbolPrefixed);
         Assert.Equal(Symbol.Cut, cutIcon.Symbol);
 
-        // Direct Geometry
         var geom = Geometry.Parse("M1,1 L2,2");
-        var geomResult = converter.ConvertFrom(geom);
-        var pathFromGeom = Assert.IsType<PathIcon>(geomResult);
-        Assert.Same(geom, pathFromGeom.Data);
-
-        // Direct Symbol
-        var symResult = converter.ConvertFrom(Symbol.Copy);
-        var symIcon = Assert.IsType<SymbolIcon>(symResult);
-        Assert.Equal(Symbol.Copy, symIcon.Symbol);
-
-        // IconSource
-        var pis = new PathIconSource { Data = geom };
-        var sourceResult = converter.ConvertFrom(pis);
-        var elementFromSource = Assert.IsType<PathIcon>(sourceResult);
-        Assert.Same(geom, elementFromSource.Data);
-    }
-
-    [Fact]
-    public void IconSourceConverter_ConvertsStrings_Geometries_AndSymbols()
-    {
-        var converter = new IconSourceConverter();
-        Assert.True(converter.CanConvertFrom(typeof(string)));
-        Assert.True(converter.CanConvertFrom(typeof(Geometry)));
-        Assert.True(converter.CanConvertFrom(typeof(Symbol)));
-
-        // Path string
-        var pathResult = converter.ConvertFrom("M0,0 L15,15");
-        var pathSource = Assert.IsType<PathIconSource>(pathResult);
-        Assert.NotNull(pathSource.Data);
-
-        // Symbol name
-        var symResult = converter.ConvertFrom("Add");
-        var symSource = Assert.IsType<SymbolIconSource>(symResult);
-        Assert.Equal(Symbol.Add, symSource.Symbol);
-
-        // Direct Geometry
-        var geom = Geometry.Parse("M3,3 L7,7");
-        var geomResult = converter.ConvertFrom(geom);
-        var pathFromGeom = Assert.IsType<PathIconSource>(geomResult);
-        Assert.Same(geom, pathFromGeom.Data);
-
-        // Direct Symbol
-        var symbolEnumResult = converter.ConvertFrom(Symbol.Delete);
-        var symbolFromEnum = Assert.IsType<SymbolIconSource>(symbolEnumResult);
-        Assert.Equal(Symbol.Delete, symbolFromEnum.Symbol);
+        Assert.Null(converter.ConvertFrom(geom));
+        Assert.Null(converter.ConvertFrom(Symbol.Copy));
+        Assert.Null(converter.ConvertFrom(new PathIconSource { Data = geom }));
     }
 
     [Fact]

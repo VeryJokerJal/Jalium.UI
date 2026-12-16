@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Reflection;
+using Jalium.UI.Markup;
 using Jalium.UI.Media;
 using Jalium.UI.Threading;
 
@@ -267,7 +268,7 @@ public sealed class DeferredLiteralBrushResourceDictionaryTests
         out object descriptor)
     {
         var dictionary = new ResourceDictionary();
-        dictionary.AddDeferredLiteralSolidColorBrush(key, argb);
+        XamlBuilder.AddDeferredLiteralSolidColorBrush(dictionary, key, argb);
         descriptor = GetStoredEntry(dictionary, key);
         Assert.Equal(GetDescriptorType(), descriptor.GetType());
         return dictionary;

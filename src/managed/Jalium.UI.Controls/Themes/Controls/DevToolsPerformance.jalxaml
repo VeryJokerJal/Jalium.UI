@@ -8,7 +8,7 @@
         <Setter Property="BudgetBrush" Value="{DynamicResource DevTools.Error}" /><Setter Property="GridBrush" Value="{DynamicResource DevTools.BorderSubtle}" />
         <Setter Property="Background" Value="{DynamicResource DevTools.Chrome}" /><Setter Property="BorderBrush" Value="{DynamicResource DevTools.Border}" /><Setter Property="BorderThickness" Value="1" />
         <Setter Property="Template"><ControlTemplate TargetType="dev:DevToolsFrameGraph">
-            <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="4" Padding="{TemplateBinding Padding}">
+            <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="7" Padding="{TemplateBinding Padding}">
                 <VisualStateManager.VisualStateGroups>
                         <VisualStateGroup x:Name="DataStates"><VisualState x:Name="FramesAvailable" /><VisualState x:Name="FramesEmpty"><VisualState.Setters><Setter TargetName="PART_Empty" Property="Visibility" Value="Visible" /></VisualState.Setters></VisualState></VisualStateGroup>
                         <VisualStateGroup x:Name="CommonStates"><VisualState x:Name="Normal" /><VisualState x:Name="Disabled"><VisualState.Setters><Setter Property="Opacity" Value="0.45" /></VisualState.Setters></VisualState></VisualStateGroup>
@@ -129,7 +129,7 @@
         <Setter Property="automation:AutomationProperties.Name" Value="{Binding AutomationName}" />
     </Style>
     <Style x:Key="DevTools.PerformanceList" TargetType="ListBox" BasedOn="{StaticResource DevTools.DiagnosticsList}">
-        <Setter Property="Background" Value="Transparent" /><Setter Property="HorizontalScrollBarVisibility" Value="Disabled" /><Setter Property="ItemContainerStyle" Value="{StaticResource DevTools.PerformanceItem}" />
+        <Setter Property="Background" Value="Transparent" /><Setter Property="ItemContainerStyle" Value="{StaticResource DevTools.PerformanceItem}" />
     </Style>
     <Style TargetType="dev:DevToolsPerformanceView">
         <Setter Property="Background" Value="{DynamicResource DevTools.Surface}" /><Setter Property="Foreground" Value="{DynamicResource DevTools.TextPrimary}" /><Setter Property="FontFamily" Value="{ThemeResource MonoFontFamily}" />
@@ -137,10 +137,10 @@
         <Setter Property="Template"><ControlTemplate TargetType="dev:DevToolsPerformanceView">
             <Grid Background="{TemplateBinding Background}">
                 <VisualStateManager.VisualStateGroups>
-                    <VisualStateGroup x:Name="MetricStates"><VisualState x:Name="MetricsAvailable" /><VisualState x:Name="MetricsEmpty"><VisualState.Setters><Setter TargetName="PART_MetricsList" Property="Visibility" Value="Collapsed" /><Setter TargetName="PART_NoMetrics" Property="Visibility" Value="Visible" /></VisualState.Setters></VisualState></VisualStateGroup>
-                    <VisualStateGroup x:Name="ApiStates"><VisualState x:Name="ApiAvailable" /><VisualState x:Name="ApiEmpty"><VisualState.Setters><Setter TargetName="PART_ApiList" Property="Visibility" Value="Collapsed" /><Setter TargetName="PART_NoApi" Property="Visibility" Value="Visible" /></VisualState.Setters></VisualState></VisualStateGroup>
+                    <VisualStateGroup x:Name="MetricStates"><VisualState x:Name="MetricsAvailable" /><VisualState x:Name="MetricsEmpty"><VisualState.Setters><Setter TargetName="PART_MetricsList" Property="Visibility" Value="Collapsed" /><Setter TargetName="PART_NoMetricsPrompt" Property="Visibility" Value="Visible" /><Setter TargetName="PART_NoMetrics" Property="Visibility" Value="Visible" /></VisualState.Setters></VisualState></VisualStateGroup>
+                    <VisualStateGroup x:Name="ApiStates"><VisualState x:Name="ApiAvailable" /><VisualState x:Name="ApiEmpty"><VisualState.Setters><Setter TargetName="PART_ApiList" Property="Visibility" Value="Collapsed" /><Setter TargetName="PART_NoApiPrompt" Property="Visibility" Value="Visible" /><Setter TargetName="PART_NoApi" Property="Visibility" Value="Visible" /></VisualState.Setters></VisualState></VisualStateGroup>
                     <VisualStateGroup x:Name="FrameStates">
-                        <VisualState x:Name="Waiting"><VisualState.Setters><Setter TargetName="PART_Rate" Property="Foreground" Value="{DynamicResource DevTools.TextMuted}" /></VisualState.Setters></VisualState>
+                        <VisualState x:Name="Waiting"><VisualState.Setters><Setter TargetName="PART_Rate" Property="Foreground" Value="{DynamicResource DevTools.TextMuted}" /><Setter TargetName="PART_FrameDetail" Property="Visibility" Value="Collapsed" /></VisualState.Setters></VisualState>
                         <VisualState x:Name="Idle"><VisualState.Setters><Setter TargetName="PART_Rate" Property="Foreground" Value="{DynamicResource DevTools.TextMuted}" /></VisualState.Setters></VisualState>
                         <VisualState x:Name="Active" /><VisualState x:Name="Healthy"><VisualState.Setters><Setter TargetName="PART_Rate" Property="Foreground" Value="{DynamicResource DevTools.Success}" /></VisualState.Setters></VisualState>
                         <VisualState x:Name="Slow"><VisualState.Setters><Setter TargetName="PART_Rate" Property="Foreground" Value="{DynamicResource DevTools.Warning}" /></VisualState.Setters></VisualState>
@@ -152,14 +152,16 @@
                         <Setter TargetName="PART_MetricsColumn" Property="Width" Value="310" /><Setter TargetName="PART_GapColumn" Property="Width" Value="6" /><Setter TargetName="PART_ApiColumn" Property="Width" Value="*" />
                         <Setter TargetName="PART_MetricsRow" Property="Height" Value="*" /><Setter TargetName="PART_GapRow" Property="Height" Value="0" /><Setter TargetName="PART_ApiRow" Property="Height" Value="0" />
                     </VisualState.Setters></VisualState><VisualState x:Name="Compact"><VisualState.Setters>
+                        <Setter TargetName="PART_RateCard" Property="Width" Value="100" />
+                        <Setter TargetName="PART_RateCard" Property="Padding" Value="7" />
                         <Setter TargetName="PART_MetricsColumn" Property="Width" Value="*" /><Setter TargetName="PART_GapColumn" Property="Width" Value="0" /><Setter TargetName="PART_ApiColumn" Property="Width" Value="0" />
-                        <Setter TargetName="PART_MetricsRow" Property="Height" Value="*" /><Setter TargetName="PART_GapRow" Property="Height" Value="6" /><Setter TargetName="PART_ApiRow" Property="Height" Value="*" />
+                        <Setter TargetName="PART_MetricsRow" Property="Height" Value="0.78*" /><Setter TargetName="PART_GapRow" Property="Height" Value="6" /><Setter TargetName="PART_ApiRow" Property="Height" Value="1.22*" />
                         <Setter TargetName="PART_ApiSurface" Property="Grid.Column" Value="0" /><Setter TargetName="PART_ApiSurface" Property="Grid.Row" Value="2" />
                         <Setter TargetName="PART_Splitter" Property="Grid.Column" Value="0" /><Setter TargetName="PART_Splitter" Property="Grid.Row" Value="1" /><Setter TargetName="PART_Splitter" Property="Width" Value="NaN" /><Setter TargetName="PART_Splitter" Property="Height" Value="6" /><Setter TargetName="PART_Splitter" Property="ResizeDirection" Value="Rows" />
                     </VisualState.Setters></VisualState></VisualStateGroup>
                     <VisualStateGroup x:Name="CommonStates"><VisualState x:Name="Normal" /><VisualState x:Name="Disabled"><VisualState.Setters><Setter Property="Opacity" Value="0.45" /></VisualState.Setters></VisualState></VisualStateGroup>
                 </VisualStateManager.VisualStateGroups>
-                <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" MinHeight="80" MaxHeight="180" /><RowDefinition Height="Auto" /><RowDefinition Height="3*" /></Grid.RowDefinitions>
+                <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" MinHeight="80" MaxHeight="205" /><RowDefinition Height="Auto" /><RowDefinition Height="3*" /></Grid.RowDefinitions>
                 <dev:DevToolsSurface Kind="Toolbar" HorizontalContentAlignment="Stretch">
                     <WrapPanel VerticalAlignment="Center">
                         <dev:DevToolsTag Name="PART_Backend" Text="{TemplateBinding BackendText}" Margin="0,0,8,0" />
@@ -172,26 +174,34 @@
                         <dev:DevToolsTag Name="PART_EngineError" Text="Engine error" Visibility="Collapsed" Foreground="{DynamicResource DevTools.Error}" ToolTip="{TemplateBinding EngineErrorText}" automation:AutomationProperties.HelpText="{TemplateBinding EngineErrorText}" />
                     </WrapPanel>
                 </dev:DevToolsSurface>
-                <Grid Grid.Row="1" Margin="8,8,8,0">
-                    <dev:DevToolsFrameGraph Name="PART_Graph" Height="NaN" SamplesSource="{TemplateBinding SamplesSource}" FrameBudgetMs="{TemplateBinding FrameBudgetMs}" />
-                    <Border Background="{DynamicResource DevTools.Chrome}" BorderBrush="{DynamicResource DevTools.BorderSubtle}" BorderThickness="1" CornerRadius="4" Padding="10,6" Margin="12" HorizontalAlignment="Left" VerticalAlignment="Top">
-                        <StackPanel>
-                            <StackPanel Orientation="Horizontal"><TextBlock Name="PART_Rate" Text="{Binding FrameSummary.RateText, RelativeSource={RelativeSource TemplatedParent}}" ToolTip="{Binding FrameSummary.RateText, RelativeSource={RelativeSource TemplatedParent}}" FontFamily="{TemplateBinding FontFamily}" FontSize="28" Foreground="{DynamicResource DevTools.Accent}" MaxWidth="160" TextTrimming="CharacterEllipsis" /><TextBlock Text="FPS" Style="{StaticResource DevTools.MutedText}" FontSize="10" Margin="7,0,0,4" VerticalAlignment="Bottom" /></StackPanel>
-                            <TextBlock Name="PART_FrameDetail" Text="{Binding FrameSummary.DetailText, RelativeSource={RelativeSource TemplatedParent}}" ToolTip="{Binding FrameSummary.DetailText, RelativeSource={RelativeSource TemplatedParent}}" Style="{StaticResource DevTools.MutedText}" FontSize="10" MaxWidth="260" TextTrimming="CharacterEllipsis" />
+                <Grid Grid.Row="1" Margin="12,12,12,0">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                    <Border Name="PART_RateCard" Width="128" Background="{DynamicResource DevTools.SurfaceAlt}" BorderBrush="{DynamicResource DevTools.Border}" BorderThickness="1" CornerRadius="7" Padding="10" Margin="0,0,8,0">
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="Frame rate" Style="{StaticResource DevTools.MutedText}" />
+                            <Grid>
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                <TextBlock Name="PART_Rate" Text="{Binding FrameSummary.RateText, RelativeSource={RelativeSource TemplatedParent}}" ToolTip="{Binding FrameSummary.RateText, RelativeSource={RelativeSource TemplatedParent}}" FontFamily="{TemplateBinding FontFamily}" FontSize="30" Foreground="{DynamicResource DevTools.Accent}" TextTrimming="CharacterEllipsis" />
+                                <TextBlock Grid.Column="1" Text="FPS" Style="{StaticResource DevTools.Eyebrow}" VerticalAlignment="Bottom" Margin="3,0,0,6" />
+                            </Grid>
                         </StackPanel>
                     </Border>
+                    <dev:DevToolsFrameGraph Name="PART_Graph" Grid.Column="1" Height="NaN" SamplesSource="{TemplateBinding SamplesSource}" FrameBudgetMs="{TemplateBinding FrameBudgetMs}" />
                 </Grid>
                 <WrapPanel Grid.Row="2" Margin="12,4,8,8">
                     <TextBlock Text="● Layout" Foreground="{DynamicResource DevTools.Info}" FontSize="10" Margin="0,0,12,0" /><TextBlock Text="● Render" Foreground="{DynamicResource DevTools.Accent}" FontSize="10" Margin="0,0,12,0" /><TextBlock Text="● Present" Foreground="{DynamicResource DevTools.Success}" FontSize="10" Margin="0,0,12,0" />
                     <TextBlock Text="Budget" Style="{StaticResource DevTools.MutedText}" FontSize="10" Margin="0,0,4,0" /><TextBlock Text="{Binding FrameBudgetMs, RelativeSource={RelativeSource TemplatedParent}}" Foreground="{DynamicResource DevTools.Error}" FontSize="10" /><TextBlock Text="ms" Style="{StaticResource DevTools.MutedText}" FontSize="10" Margin="4,0,0,0" />
+                    <TextBlock Name="PART_FrameDetail" Text="{Binding FrameSummary.DetailText, RelativeSource={RelativeSource TemplatedParent}}" Style="{StaticResource DevTools.MutedText}" FontSize="10" Margin="12,0,0,0" TextWrapping="Wrap" />
                 </WrapPanel>
-                <Grid Name="PART_Body" Grid.Row="3" Margin="8,0,8,8">
+                <Grid Name="PART_Body" Grid.Row="3" Margin="12,0,12,12">
                     <Grid.RowDefinitions><RowDefinition Name="PART_MetricsRow" Height="*" /><RowDefinition Name="PART_GapRow" Height="0" /><RowDefinition Name="PART_ApiRow" Height="0" /></Grid.RowDefinitions>
                     <Grid.ColumnDefinitions><ColumnDefinition Name="PART_MetricsColumn" Width="310" /><ColumnDefinition Name="PART_GapColumn" Width="6" /><ColumnDefinition Name="PART_ApiColumn" Width="*" /></Grid.ColumnDefinitions>
                     <dev:DevToolsSurface Name="PART_MetricsSurface" Kind="Panel" Heading="Renderer snapshot" Padding="10" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
                         <Grid Background="Transparent">
                             <ListBox Name="PART_MetricsList" ItemsSource="{TemplateBinding MetricsSource}" ItemTemplate="{TemplateBinding MetricTemplate}" Style="{StaticResource DevTools.PerformanceList}" automation:AutomationProperties.Name="Renderer metrics" />
-                            <TextBlock Name="PART_NoMetrics" Text="Waiting for renderer snapshot" Style="{StaticResource DevTools.MutedText}" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap" Margin="12" />
+                            <ContentControl Name="PART_NoMetricsPrompt" Style="{StaticResource DevTools.EmptyMessage}" Tag="{x:Static dev:DevToolsIconKind.Chart}" Visibility="Collapsed">
+                                <TextBlock Name="PART_NoMetrics" Text="Waiting for renderer snapshot" Style="{StaticResource DevTools.MutedText}" Visibility="Collapsed" HorizontalAlignment="Center" TextWrapping="Wrap" />
+                            </ContentControl>
                         </Grid>
                     </dev:DevToolsSurface>
                     <GridSplitter Name="PART_Splitter" Grid.Column="1" Width="6" Background="{DynamicResource DevTools.BorderSubtle}" ResizeDirection="Columns" />
@@ -202,7 +212,9 @@
                                 <dev:DevToolsDrawApiRow Name="PART_ApiHeader" IsHeader="True" Margin="0,0,12,0" />
                             </Border>
                             <ListBox Name="PART_ApiList" Grid.Row="2" ItemsSource="{TemplateBinding ApiSource}" ItemTemplate="{TemplateBinding ApiTemplate}" Style="{StaticResource DevTools.PerformanceList}" automation:AutomationProperties.Name="Draw API calls" />
-                            <TextBlock Name="PART_NoApi" Grid.Row="2" Text="Waiting for draw calls" Style="{StaticResource DevTools.MutedText}" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap" Margin="12" />
+                            <ContentControl Name="PART_NoApiPrompt" Grid.Row="2" Style="{StaticResource DevTools.EmptyMessage}" Tag="{x:Static dev:DevToolsIconKind.Code}" Visibility="Collapsed">
+                                <TextBlock Name="PART_NoApi" Text="Waiting for draw calls" Style="{StaticResource DevTools.MutedText}" Visibility="Collapsed" HorizontalAlignment="Center" TextWrapping="Wrap" />
+                            </ContentControl>
                         </Grid>
                     </dev:DevToolsSurface>
                 </Grid>

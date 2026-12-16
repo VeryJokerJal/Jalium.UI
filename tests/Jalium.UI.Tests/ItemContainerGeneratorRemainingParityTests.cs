@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using System.Reflection;
 using Jalium.UI.Controls;
 using Jalium.UI.Controls.Primitives;
@@ -228,5 +229,42 @@ public sealed class ItemContainerGeneratorRemainingParityTests
         Assert.Equal(0, generator.IndexFromContainer(first!, returnLocalIndex: true));
         Assert.Equal(1, generator.IndexFromContainer(second!, returnLocalIndex: false));
         Assert.Equal(1, generator.IndexFromContainer(second!, returnLocalIndex: true));
+    }
+
+    [Fact]
+    public void ContainerLookupTracksAnInsertionBeforeTheGeneratorReceivesIt()
+    {
+        var control = new ObservedItemsControl();
+        control.Items.Add("original");
+        var generator = control.ItemContainerGenerator;
+        DependencyObject? original;
+        using (generator.StartAt(generator.GeneratorPositionFromIndex(0),
+                   GeneratorDirection.Forward, allowStartAtRealizedItem: true))
+            original = generator.GenerateNext(out _);
+        Assert.NotNull(original);
+
+        int notifications = 0;
+        control.Inserting = () =>
+        {
+            notifications++;
+            Assert.Null(generator.ContainerFromIndex(0));
+            Assert.Same(original, generator.ContainerFromIndex(1));
+        };
+
+        control.Items.Insert(0, "inserted");
+        Assert.Equal(1, notifications);
+        Assert.Same(original, generator.ContainerFromIndex(1));
+    }
+
+    private sealed class ObservedItemsControl : ItemsControl
+    {
+        internal Action? Inserting { get; set; }
+
+        protected override void OnItemsChanged(NotifyCollectionChangedEventArgs e)
+        {
+            base.OnItemsChanged(e);
+            if (e.Action == NotifyCollectionChangedAction.Add)
+                Inserting?.Invoke();
+        }
     }
 }

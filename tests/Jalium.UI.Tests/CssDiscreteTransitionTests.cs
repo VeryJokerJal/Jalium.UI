@@ -12,6 +12,8 @@ namespace Jalium.UI.Tests;
 [Collection("Application")]
 public sealed class CssDiscreteTransitionTests
 {
+    public CssDiscreteTransitionTests() => ScrollBarTemplateTestHelper.Register();
+
     [Theory]
     [InlineData("normal", true)]
     [InlineData("allow-discrete, normal", true)]
@@ -273,7 +275,7 @@ public sealed class CssDiscreteTransitionTests
             Css.SetStyle(viewer,
                 "scrollbar-width:auto; transition:scrollbar-width 1s linear allow-discrete");
             CssBorderRadiusTests.Layout(host, 200, 140);
-            var bar = Assert.IsType<ScrollBar>(viewer.GetVisualChild(1));
+            var bar = Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"));
             Assert.Equal(Visibility.Visible, bar.Visibility);
 
             Css.SetStyle(viewer,
@@ -398,7 +400,7 @@ public sealed class CssDiscreteTransitionTests
             CssBorderRadiusTests.Layout(host, 200, 140);
             Assert.False(viewer.HasAutomaticTransition(ScrollViewer.CssScrollBarColorsProperty));
             Assert.NotNull(viewer.CssScrollBarColors);
-            var bar = Assert.IsType<ScrollBar>(viewer.GetVisualChild(1));
+            var bar = Assert.IsType<ScrollBar>(viewer.FindName("PART_VerticalScrollBar"));
             Assert.Equal(Colors.Blue.ToArgb(), ColorOf(bar.Background));
 
             Css.SetStyle(viewer,

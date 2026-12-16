@@ -1545,6 +1545,15 @@ public class TreeSelectorItem : HeaderedItemsControl
     /// <summary>Identifies the unselected header's background while the pointer is over it.</summary>
     public static readonly DependencyProperty HoverBrushProperty = TreeViewItem.HoverBrushProperty.AddOwner(typeof(TreeSelectorItem));
     public Brush? HoverBrush { get => (Brush?)GetValue(HoverBrushProperty); set => SetValue(HoverBrushProperty, value); }
+    /// <summary>Identifies the selected header's background brush.</summary>
+    public static readonly DependencyProperty SelectionBrushProperty = TreeViewItem.SelectionBrushProperty.AddOwner(typeof(TreeSelectorItem));
+    /// <summary>Identifies the selected header's background while the pointer is over it.</summary>
+    public static readonly DependencyProperty SelectionPointerOverBrushProperty = TreeViewItem.SelectionPointerOverBrushProperty.AddOwner(typeof(TreeSelectorItem));
+    /// <summary>Identifies the selected header's outline brush.</summary>
+    public static readonly DependencyProperty SelectionBorderBrushProperty = TreeViewItem.SelectionBorderBrushProperty.AddOwner(typeof(TreeSelectorItem));
+    public Brush? SelectionBrush { get => (Brush?)GetValue(SelectionBrushProperty); set => SetValue(SelectionBrushProperty, value); }
+    public Brush? SelectionPointerOverBrush { get => (Brush?)GetValue(SelectionPointerOverBrushProperty); set => SetValue(SelectionPointerOverBrushProperty, value); }
+    public Brush? SelectionBorderBrush { get => (Brush?)GetValue(SelectionBorderBrushProperty); set => SetValue(SelectionBorderBrushProperty, value); }
 
     /// <inheritdoc />
     protected override Jalium.UI.Automation.Peers.AutomationPeer? OnCreateAutomationPeer()

@@ -100,6 +100,7 @@
     <ClInclude Include="include\d3d12_glyph_atlas.h" />
     <ClInclude Include="include\d3d12_impeller_engine.h" />
     <ClInclude Include="include\d3d12_stroke_mask_cache.h" />
+    <ClInclude Include="include\d3d12_stroke_mesh.h" />
     <ClInclude Include="include\d3d12_coverage_rect.h" />
     <ClInclude Include="include\d3d12_frame_latency_selection.h" />
     <ClInclude Include="include\d3d12_path_engine_selection.h" />

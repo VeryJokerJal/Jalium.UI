@@ -1,3 +1,5 @@
+using Jalium.UI.Diagnostics;
+
 namespace Jalium.UI.Interop;
 
 /// <summary>
@@ -61,6 +63,9 @@ public sealed class RenderContext : IDisposable
     // pin release performs the physical native teardown.
     private int _disposed;
     private bool _retireRequested;
+    // Published under s_sync. In-flight and successful preparation is shared;
+    // an unsuccessful completed task permits a later attempt on this context.
+    private Task<bool>? _devicePrewarmTask;
     // Number of Window.EmptyRendering leases that currently use this context.
     // Each lease also takes one backend-resource pin, covering the gap before a
     // RenderTarget is created and any deferred teardown after it is detached.
@@ -1333,6 +1338,116 @@ public sealed class RenderContext : IDisposable
         catch
         {
             return null;
+        }
+    }
+
+    /// <summary>
+    /// Prepares this context's GPU device and command queue on a background thread.
+    /// </summary>
+    /// <remarks>
+    /// Configure the context before calling this method. Preparation currently supports
+    /// Windows D3D12 contexts with a high-performance or minimum-power GPU preference.
+    /// Monitor-affinity Auto requests wait for the first window so adapter selection
+    /// still follows that window's monitor. No window, swap chain, or font factory is created.
+    /// Concurrent requests share one task, and successful preparation is reused. Failure
+    /// permits a later retry and leaves ordinary render-target creation and fallback intact.
+    /// The native backend stays alive until the task finishes, including when this context
+    /// is disposed or replaced while preparation is running.
+    /// </remarks>
+    /// <returns>
+    /// True when the device is ready; false when preparation is unsupported, unavailable,
+    /// fails, or this context is disposed before the background work starts.
+    /// </returns>
+    /// <exception cref="ObjectDisposedException">This context has already been disposed.</exception>
+    public Task<bool> PrewarmDeviceAsync()
+    {
+        TaskCompletionSource<bool> completion;
+        BackendResourceLease lease;
+        nint handle;
+        lock (s_sync)
+        {
+            ThrowIfDisposed();
+            if (!OperatingSystem.IsWindows() || Backend != RenderBackend.D3D12 ||
+                GpuPreference == GpuPreference.Auto)
+            {
+                return Task.FromResult(false);
+            }
+
+            if (_devicePrewarmTask is { } existing &&
+                (!existing.IsCompleted || (existing.IsCompletedSuccessfully && existing.Result)))
+            {
+                return existing;
+            }
+
+            completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lease = AcquireBackendResourceLease();
+            handle = _handle;
+            _devicePrewarmTask = completion.Task;
+        }
+
+        // Publish the task and take its lifetime pin before scheduling. Native
+        // initialization and final pin release both run outside the context gate.
+        // Driver initialization can block for hundreds of milliseconds. Give it
+        // a dedicated worker so startup image decoding keeps the thread pool.
+        try
+        {
+            _ = Task.Factory.StartNew(
+                () => { completion.TrySetResult(PrewarmDeviceCore(handle, lease)); },
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach,
+                TaskScheduler.Default);
+        }
+        catch (Exception error)
+        {
+            try
+            {
+                lease.Dispose();
+            }
+            catch (Exception releaseError)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"[RenderContext.PrewarmDevice] Failed to release the backend pin: {releaseError}");
+            }
+            System.Diagnostics.Debug.WriteLine(
+                $"[RenderContext.PrewarmDevice] Could not schedule preparation: {error}");
+            completion.TrySetResult(false);
+        }
+        return completion.Task;
+    }
+
+    private bool PrewarmDeviceCore(nint handle, BackendResourceLease lease)
+    {
+        try
+        {
+            try
+            {
+                using var prewarm = StartupDiagnostics.Begin(
+                    "RenderContext.PrewarmDevice", blocksUiThread: false);
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    return false;
+                }
+
+                int result = NativeMethods.ContextPrewarmDevice(handle);
+                if (result != 0)
+                {
+                    System.Diagnostics.Debug.WriteLine(
+                        $"[RenderContext.PrewarmDevice] Native preparation returned {result}; target creation can retry.");
+                }
+                return result == 0;
+            }
+            finally
+            {
+                lease.Dispose();
+            }
+        }
+        catch (Exception error)
+        {
+            // An older native payload may not export the preparation API. A
+            // best-effort optimization must not fault an unobserved startup task.
+            System.Diagnostics.Debug.WriteLine(
+                $"[RenderContext.PrewarmDevice] Preparation unavailable or failed: {error}");
+            return false;
         }
     }
 

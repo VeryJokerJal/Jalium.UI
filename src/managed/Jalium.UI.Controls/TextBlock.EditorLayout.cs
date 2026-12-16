@@ -100,6 +100,10 @@ public partial class TextBlock
             Caret((uint)index, false, out result); return true;
         }
 
+        internal bool Contains(Point point) => _rows.Any(row =>
+            point.Y >= row.Y && point.Y < row.Y + row.Line.Height &&
+            point.X >= row.X && point.X <= row.X + row.Line.Width);
+
         internal TextRangeMetrics[] Selection(int start, int length)
         {
             if (length <= 0) return [];
@@ -127,11 +131,24 @@ public partial class TextBlock
         internal bool Range(uint start, uint length, out TextRangeMetrics result)
         {
             if (length == 0) { Caret(start, false, out var caret); result = new() { TextPosition = start, X = caret.CaretX, Y = caret.CaretY, Height = caret.CaretHeight }; return true; }
-            var boxes = Selection((int)start, (int)length);
-            if (boxes.Length == 0) { result = default; return false; }
-            var top = boxes[0].Y; var line = boxes.Where(box => box.Y == top).ToArray();
-            var left = line.Min(box => box.X); var right = line.Max(box => box.X + box.Width);
-            result = new() { TextPosition = start, Length = length, X = left, Y = top, Width = right - left, Height = line.Max(box => box.Height) }; return true;
+            if (start >= _text.Length || _rows.Count == 0) { result = default; return false; }
+            var rowIndex = RowIndex((int)start, false);
+            var end = rowIndex + 1 < _rows.Count ? _rows[rowIndex + 1].Line.StartIndex : _text.Length;
+            // Like the native range API, report only the first visual fragment.
+            // Include a terminal hard break in its source length even though it
+            // has no ink, so callers can advance to the next row exactly once.
+            var fragmentLength = (uint)Math.Min(length, end - (long)start);
+            var boxes = Selection((int)start, (int)fragmentLength);
+            if (boxes.Length == 0)
+            {
+                Caret(start, false, out var caret);
+                result = new() { TextPosition = start, Length = fragmentLength,
+                    X = caret.CaretX, Y = caret.CaretY, Height = caret.CaretHeight };
+                return fragmentLength > 0;
+            }
+            var left = boxes.Min(box => box.X); var right = boxes.Max(box => box.X + box.Width);
+            result = new() { TextPosition = start, Length = fragmentLength, X = left, Y = boxes[0].Y,
+                Width = right - left, Height = boxes.Max(box => box.Height) }; return true;
         }
 
         internal void Draw(DrawingContext context, FormattedText source, Point origin)

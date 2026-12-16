@@ -6,8 +6,7 @@ namespace Jalium.UI.Controls;
 
 public partial class Border
 {
-    private StyledSideImageKey? _styledSideImageKey;
-    private ImageBrush? _styledSideImageBrush;
+    private RenderCache<StyledSideImageKey, ImageBrush>? _styledSideImageCache;
 
     private readonly record struct StyledSideImageKey(
         Rect Bounds, Rect Inner, CssBorderStyles Styles,
@@ -46,20 +45,21 @@ public partial class Border
             left.Color, top.Color, right.Color, bottom.Color,
             leftAlpha, topAlpha, rightAlpha, bottomAlpha,
             cssRadius, CornerRadius, Shape, SuperEllipseN, pixelWidth, pixelHeight);
-        if (_styledSideImageBrush is null || _styledSideImageKey != key)
+        var brush = RenderCache<StyledSideImageKey, ImageBrush>.Find(_styledSideImageCache, key);
+        if (brush is null)
         {
             var source = BitmapSource.Create(pixelWidth, pixelHeight, 96, 96,
                 PixelFormat.Bgra32, null, BuildStyledSidePixels(key, border), pixelWidth * 4);
-            _styledSideImageBrush = new ImageBrush(source)
+            brush = new ImageBrush(source)
             {
                 Stretch = Stretch.Fill,
                 ViewportUnits = BrushMappingMode.Absolute,
                 Viewport = bounds,
             };
-            _styledSideImageKey = key;
+            RenderCache<StyledSideImageKey, ImageBrush>.Store(ref _styledSideImageCache, key, brush);
         }
 
-        context.DrawGeometry(_styledSideImageBrush, null, ring);
+        context.DrawGeometry(brush, null, ring);
         return true;
     }
 

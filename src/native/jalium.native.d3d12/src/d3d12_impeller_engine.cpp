@@ -643,15 +643,17 @@ void ImpellerD3D12Engine::ClearBatches()
     for (auto& batch : batches_) {
         const size_t bytes = batch.vertices.capacity() * sizeof(ImpellerVertex)
                            + batch.indices.capacity() * sizeof(uint32_t)
-                           + batch.coverageMaskRuns.capacity() * sizeof(D3D12CoverageMaskRun);
+                           + batch.coverageMaskRuns.capacity() * sizeof(D3D12CoverageMaskRun)
+                           + batch.strokeMeshInstances.capacity() * sizeof(D3D12StrokeMeshInstance);
         if (bytes == 0 || bytes > kRetainedBatchBytes ||
             recycledBatchBuffers_.size() >= kRetainedBatchCount ||
             recycledBatchBytes_ > kRetainedBatchBytes - bytes) continue;
         batch.vertices.clear();
         batch.indices.clear();
         batch.coverageMaskRuns.clear();
+        batch.strokeMeshInstances.clear();
         recycledBatchBuffers_.push_back({std::move(batch.vertices), std::move(batch.indices),
-            std::move(batch.coverageMaskRuns)});
+            std::move(batch.coverageMaskRuns), std::move(batch.strokeMeshInstances)});
         recycledBatchBytes_ += bytes;
     }
     batches_.clear();
@@ -666,6 +668,7 @@ ImpellerDrawBatch& ImpellerD3D12Engine::EmplaceBatch()
         batch.vertices = std::move(buffers.vertices);
         batch.indices = std::move(buffers.indices);
         batch.coverageMaskRuns = std::move(buffers.coverageMaskRuns);
+        batch.strokeMeshInstances = std::move(buffers.strokeMeshInstances);
         recycledBatchBuffers_.pop_back();
     }
     return batch;
@@ -1799,23 +1802,38 @@ inline void FnvMix64(uint64_t& h, const void* data, size_t size) noexcept {
         h *= 0x100000001B3ull;
     }
 }
-}  // namespace
 
-uint64_t ImpellerD3D12Engine::HashStrokeInputs(
-    float startX, float startY,
-    const float* commands, uint32_t commandLength,
-    float strokeWidth, bool closed,
-    int32_t lineJoin, float miterLimit, int32_t lineCap,
+uint64_t HashStrokeInputs(
+    float startX, float startY, const float* commands, uint32_t commandLength,
+    float strokeWidth, bool closed, int32_t lineJoin, float miterLimit, int32_t lineCap,
     const float* dashPattern, uint32_t dashCount, float dashOffset,
-    const EngineTransform& transform,
-    int32_t edgeMode) noexcept
+    const EngineTransform& transform, int32_t edgeMode, bool rebasedDashedStroke) noexcept
 {
     uint64_t h = 0xCBF29CE484222325ull;  // FNV-1a 64-bit offset basis
     FnvMix64(h, &startX, sizeof(startX));
     FnvMix64(h, &startY, sizeof(startY));
     FnvMix64(h, &commandLength, sizeof(commandLength));
-    if (commands && commandLength > 0)
+    if (rebasedDashedStroke && commandLength >= 64) {
+        // The line tags are all zero after rebasing. Hash X/Y pairs as words
+        // using Austin Appleby's public-domain MurmurHash64A mixing.
+        constexpr uint64_t kMurmurFactor = 0xc6a4a7935bd1e995ull;
+        constexpr int kMurmurShift = 47;
+        const uint32_t lineLength = commandLength - commandLength % 3;
+        h ^= static_cast<uint64_t>(lineLength / 3) * sizeof(uint64_t) * kMurmurFactor;
+        for (uint32_t i = 0; i < lineLength; i += 3) {
+            uint64_t xy;
+            std::memcpy(&xy, commands + i + 1, sizeof(xy));
+            xy *= kMurmurFactor;
+            xy ^= xy >> kMurmurShift;
+            h = (h ^ (xy * kMurmurFactor)) * kMurmurFactor;
+        }
+        h = (h ^ (h >> kMurmurShift)) * kMurmurFactor;
+        h ^= h >> kMurmurShift;
+        if (lineLength < commandLength)
+            FnvMix64(h, commands + lineLength, sizeof(float)); // ClosePath
+    } else if (commands && commandLength > 0) {
         FnvMix64(h, commands, commandLength * sizeof(float));
+    }
     FnvMix64(h, &strokeWidth, sizeof(strokeWidth));
     uint8_t closedByte = closed ? 1 : 0;
     FnvMix64(h, &closedByte, sizeof(closedByte));
@@ -1841,6 +1859,7 @@ uint64_t ImpellerD3D12Engine::HashStrokeInputs(
     FnvMix64(h, &edgeByte, sizeof(edgeByte));
     return h;
 }
+}  // namespace
 
 std::shared_ptr<const ImpellerD3D12Engine::CachedStrokeRects>
 ImpellerD3D12Engine::StrokeCacheFind(uint64_t key)
@@ -2315,6 +2334,8 @@ bool ImpellerD3D12Engine::EncodeStrokePathPixelCached(
     const EngineTransform& transformIn,
     int32_t edgeMode)
 {
+    if (brush.type == 0 && brush.a == 0.0f) return true;
+
     // Resolve edge mode. D3D12 stroke default = binary mesh + vertex
     // feather AA (vertex-stage analytic coverage via outer-skirt verts at
     // alpha=0 — GPU's bilinear-on-color does the per-pixel coverage
@@ -2324,6 +2345,7 @@ bool ImpellerD3D12Engine::EncodeStrokePathPixelCached(
     // RasterizePathToRects rect-list for the highest quality (preferred
     // for non-animated icons).
     if (edgeMode < 0) edgeMode = 1 /* Aliased = binary mesh + feather */;
+    const bool useAnalytic = (edgeMode != 1 /* Aliased */);
 
     // ───────────────────────────────────────────────────────────────────
     // Quantize transform.dx/dy to 1/8 pixel to maximize cache sharing.
@@ -2358,14 +2380,55 @@ bool ImpellerD3D12Engine::EncodeStrokePathPixelCached(
         transform.dy = fracDyBucket * kInvFracQuant;
     }
 
-    // Emits a cached triangle mesh (origin-relative positions + indices) into
-    // the last solid-fill batch on batches_ when state matches (in-place
-    // coalescing — zero temp batch alloc), or into a freshly emplaced batch
-    // otherwise. Per-vertex work is just (read 8 B position, +offset, write
-    // 24 B vertex with brush color) — vastly cheaper than the previous
-    // PixelRect → 4-vertex expansion. ~200 verts per long bezier stroke vs
-    // ~6000 verts under the scanline path → ≥ 30× fewer per-stroke writes.
-    auto emitCachedMesh = [this, &brush](const CachedStrokeRects& cached, int sx, int sy) {
+    float meshOffsetX = static_cast<float>(intDx);
+    float meshOffsetY = static_cast<float>(intDy);
+    float localLine[3];
+    bool rebasedDashedStroke = false;
+    if (!useAnalytic && brush.type == 0 && dashPattern && dashCount > 0 &&
+        commands && commandLength >= 3 && commands[0] == 0.0f) {
+        // Mesh coverage is translation invariant. Rebase LineTo commands
+        // (including a trailing ClosePath) so translated copies share a mesh.
+        // Its placement retains the original subpixel position.
+        uint32_t lineLength = commandLength;
+        if (lineLength % 3 == 1 && commands[lineLength - 1] == 5.0f) {
+            --lineLength;
+        }
+        if (lineLength % 3 == 0) {
+            float* rebased = localLine;
+            if (commandLength > 3) {
+                rebasedStrokeCommands_.resize(commandLength);
+                rebased = rebasedStrokeCommands_.data();
+            }
+            uint32_t i = 0;
+            for (; i < lineLength && commands[i] == 0.0f; i += 3) {
+                float x = commands[i + 1] - startX;
+                float y = commands[i + 2] - startY;
+                if (!std::isfinite(x) || !std::isfinite(y)) break;
+                rebased[i] = 0.0f;
+                rebased[i + 1] = x;
+                rebased[i + 2] = y;
+            }
+            float originX = startX;
+            float originY = startY;
+            TransformPoint(originX, originY, transform);
+            if (i == lineLength && std::isfinite(originX) && std::isfinite(originY)) {
+                if (lineLength < commandLength) rebased[lineLength] = 5.0f;
+                startX = startY = 0.0f;
+                commands = rebased;
+                transform.dx = transform.dy = 0.0f;
+                meshOffsetX += originX;
+                meshOffsetY += originY;
+                rebasedDashedStroke = true;
+            }
+        }
+    }
+
+    // The window renderer can draw the cached mesh at each translation and
+    // color. Other callers still receive triangles in their existing batches.
+    const bool instanceStroke = strokeMeshBatches_ && rebasedDashedStroke;
+    auto emitCachedMesh = [this, &brush, instanceStroke](const std::shared_ptr<const CachedStrokeRects>& mesh,
+                                                        float fsx, float fsy) {
+        const auto& cached = *mesh;
         size_t vertexCount = cached.positions.size() / 2;
         size_t indexCount  = cached.indices.size();
         if (vertexCount == 0 || indexCount == 0) return;
@@ -2374,12 +2437,13 @@ bool ImpellerD3D12Engine::EncodeStrokePathPixelCached(
         float bg = brush.g * brush.a;
         float bb = brush.b * brush.a;
         float ba = brush.a;
-        float fsx = (float)sx, fsy = (float)sy;
 
+        const uint32_t pipelineType = instanceStroke ? 3 : 0;
         ImpellerDrawBatch* target = nullptr;
         if (!batches_.empty()) {
             auto& last = batches_.back();
-            if (last.pipelineType == 0 && last.stencilContours.empty() &&
+            if (last.pipelineType == pipelineType && last.stencilContours.empty() &&
+                (!instanceStroke || last.strokeMesh == mesh) &&
                 last.hasScissor == hasScissor_ &&
                 (!hasScissor_ ||
                  (last.scissorL == scissorLeft_ && last.scissorT == scissorTop_ &&
@@ -2397,7 +2461,7 @@ bool ImpellerD3D12Engine::EncodeStrokePathPixelCached(
         if (target == nullptr) {
             EmplaceBatch();
             target = &batches_.back();
-            target->pipelineType = 0;
+            target->pipelineType = pipelineType;
             target->hasScissor = hasScissor_;
             if (hasScissor_) {
                 target->scissorL = scissorLeft_;
@@ -2413,6 +2477,13 @@ bool ImpellerD3D12Engine::EncodeStrokePathPixelCached(
                 target->roundedClipCornerRadii[0] = roundedClipCornerRadii_[0]; target->roundedClipCornerRadii[1] = roundedClipCornerRadii_[1];
                 target->roundedClipCornerRadii[2] = roundedClipCornerRadii_[2]; target->roundedClipCornerRadii[3] = roundedClipCornerRadii_[3];
             }
+        }
+
+        if (instanceStroke) {
+            if (!target->strokeMesh) target->strokeMesh = mesh;
+            target->strokeMeshInstances.push_back({fsx, fsy, br, bg, bb, ba});
+            encodedPathCount_++;
+            return;
         }
 
         size_t oldV = target->vertices.size();
@@ -2468,12 +2539,6 @@ bool ImpellerD3D12Engine::EncodeStrokePathPixelCached(
         }
         encodedPathCount_++;
     };
-
-    // EdgeMode dispatch: Antialiased (default) routes through analytic
-    // coverage scanline — same algorithm as fill, matches Vulkan stroke;
-    // Aliased keeps the binary triangle-mesh fast path for pixel-art icons
-    // and one-pixel hairline rulings.
-    const bool useAnalytic = (edgeMode != 1 /* Aliased */);
 
     // Analytic-mode emitter — mirror of EncodeFillPath::emitFillRectsAsBatch.
     // Takes a PixelRect list and emits one 4-vertex quad per rect into the
@@ -2617,10 +2682,9 @@ bool ImpellerD3D12Engine::EncodeStrokePathPixelCached(
     // relative geometry. The edgeMode byte in the hash partitions
     // Antialiased (PixelRect list) and Aliased (triangle mesh) entries
     // so they don't poison each other.
-    uint64_t cacheKey = HashStrokeInputs(
-        startX, startY, commands, commandLength,
-        strokeWidth, closed, lineJoin, miterLimit, lineCap,
-        dashPattern, dashCount, dashOffset, transform, edgeMode);
+    const uint64_t cacheKey = HashStrokeInputs(
+        startX, startY, commands, commandLength, strokeWidth, closed, lineJoin, miterLimit, lineCap,
+        dashPattern, dashCount, dashOffset, transform, edgeMode, rebasedDashedStroke);
     if (useAnalytic) {
         if (auto cached = StrokeAnalyticCacheFind(cacheKey)) {
             path_stats::AddStrokeHit(cached->rects.size());
@@ -2632,7 +2696,7 @@ bool ImpellerD3D12Engine::EncodeStrokePathPixelCached(
         if (auto cached = StrokeCacheFind(cacheKey)) {
             path_stats::AddStrokeHit(cached->positions.size() / 2);
             if (cached->positions.empty()) return false;
-            emitCachedMesh(*cached, intDx, intDy);
+            emitCachedMesh(cached, meshOffsetX, meshOffsetY);
             return true;
         }
     }
@@ -2829,12 +2893,14 @@ bool ImpellerD3D12Engine::EncodeStrokePathPixelCached(
         meshIndices.reserve(contours.size() * 96);
     }
 
+    // A cached solid mesh stores coverage independent of the brush opacity.
+    const float meshAlpha = !useAnalytic && brush.type == 0 ? 1.0f : brush.a;
     auto expandSubStrokeFrom = [&](const float* pts, uint32_t pointCount, bool subClosed) {
         jalium::ExpandStrokePath<ImpellerVertex>(
             meshVerts, meshIndices,
             pts, pointCount,
             pxStrokeWidth, join, miterLimit, cap, subClosed,
-            brush.r, brush.g, brush.b, brush.a,
+            brush.r, brush.g, brush.b, meshAlpha,
             /* collectContours */ nullptr, /* featherScaleInSrc */ 1.0f,
             useAnalytic ? &strokeContours : nullptr);
     };
@@ -2932,16 +2998,16 @@ bool ImpellerD3D12Engine::EncodeStrokePathPixelCached(
     float minY =  std::numeric_limits<float>::infinity();
     float maxX = -std::numeric_limits<float>::infinity();
     float maxY = -std::numeric_limits<float>::infinity();
-    const float invBrushA = (brush.a > 0.0f) ? (1.0f / brush.a) : 0.0f;
+    const float invMeshAlpha = (meshAlpha > 0.0f) ? (1.0f / meshAlpha) : 0.0f;
     for (size_t i = 0; i < meshVerts.size(); i++) {
         const auto& v = meshVerts[i];
         cached->positions[i * 2]     = v.x;
         cached->positions[i * 2 + 1] = v.y;
         // Normalize the vertex alpha back to 0..1 coverage so the cache
         // entry is brush-independent: ExpandStrokePath emitted alpha as
-        // `brushA × coverage`, divide to recover the geometry-only mask.
+        // `meshAlpha × coverage`, divide to recover the geometry-only mask.
         // Outer feather verts come out as coverage=0, inner solid =1.
-        float cov = v.a * invBrushA;
+        float cov = v.a * invMeshAlpha;
         if (cov < 0.0f) cov = 0.0f; else if (cov > 1.0f) cov = 1.0f;
         cached->coverage[i] = (uint8_t)std::lround(cov * 255.0f);
         if (v.x < minX) minX = v.x;
@@ -2954,7 +3020,7 @@ bool ImpellerD3D12Engine::EncodeStrokePathPixelCached(
     cached->bboxR = maxX; cached->bboxB = maxY;
 
     StrokeCacheInsert(cacheKey, cached);
-    emitCachedMesh(*cached, intDx, intDy);
+    emitCachedMesh(cached, meshOffsetX, meshOffsetY);
     return true;
 }
 

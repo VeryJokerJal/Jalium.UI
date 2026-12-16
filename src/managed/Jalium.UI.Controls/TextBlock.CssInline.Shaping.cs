@@ -183,7 +183,11 @@ public partial class TextBlock
             if (!OperatingSystem.IsMacOS() || RenderContext.Current is not
                 { IsValid: true, Backend: RenderBackend.Metal or RenderBackend.Software } ||
                 pieces.Count == 0 || pieces.Any(fragment => !fragment.Source.Atomic &&
-                fragment.Source.Text._visualText.AsSpan(fragment.Line.StartIndex, fragment.Line.Length).Contains('\t'))) return;
+                fragment.Source.Text._visualText.AsSpan(fragment.Line.StartIndex, fragment.Line.Length).Contains('\t')))
+            {
+                SpaceUnshapedPieces(pieces);
+                return;
+            }
             bool justified = CssFlowProperties.LineAlignment(owner, false) == CssFlowTextAlignment.Justify ||
                 CssFlowProperties.LineAlignment(owner, true) == CssFlowTextAlignment.Justify;
             // A cursive word has no internal justification opportunities. It
@@ -204,6 +208,37 @@ public partial class TextBlock
                     group[0].Source.Text._usesAutospaceShaping || justified) && TryShape(group) is { } shaped)
                 { pieces.RemoveRange(start, end - start); pieces.InsertRange(start, shaped); start += shaped.Count; }
                 else start = end;
+            }
+            SpaceUnshapedPieces(pieces);
+        }
+
+        private static void SpaceUnshapedPieces(List<CssInlineFragment> pieces)
+        {
+            // Private first-line boxes and authored inline boxes split text into
+            // separate TextBlocks. Their internal spacing plans cannot see the
+            // adjacent grapheme in another box. Keep this seam in the shared
+            // paragraph even when the backend has no paragraph-shaping API.
+            for (var index = 1; index < pieces.Count; index++)
+            {
+                var before = pieces[index - 1]; var after = pieces[index];
+                if (before.Shape is not null || after.Shape is not null ||
+                    before.Source.Atomic || after.Source.Atomic || before.Source.EmptyFrame || after.Source.EmptyFrame ||
+                    before.Line.Length == 0 || after.Line.Length == 0) continue;
+                var previous = before.Source.Text; var next = after.Source.Text;
+                var end = before.Line.StartIndex + before.Line.Length;
+                var start = GraphemeClusters.PreviousBoundary(previous._visualText, end);
+                var following = after.Line.StartIndex;
+                var followingEnd = GraphemeClusters.NextBoundary(next._visualText, following);
+                var requested = (previous.ComputedLetterSpacingAt(start) + next.ComputedLetterSpacingAt(following)) / 2;
+                if (!double.IsFinite(requested) || requested == 0) continue;
+                if (!CanShape(before) || !CanShape(after) || ShapeBoundary(before, after) ||
+                    previous.IsInvisibleLetterSpacingUnit(start, end) ||
+                    next.IsInvisibleLetterSpacingUnit(following, followingEnd)) continue;
+                var adjacent = previous._visualText[start..end] + next._visualText[following..followingEnd];
+                if (Array.BinarySearch(GraphemeClusters.GetBoundaries(adjacent), end - start) < 0) continue;
+                var limit = Math.Min(previous.MeasureInternallySpacedRange(start, end),
+                    next.MeasureInternallySpacedRange(following, followingEnd));
+                before.TrailingLetterSpacing = Math.Max(-limit, requested);
             }
         }
 

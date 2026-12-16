@@ -1560,7 +1560,7 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
         if (line.PaintWrap is not null)
             return originX + GetPaintWrapBoundaryX(line, index);
         var contentWidth = GetContentWidth(TextContentSize.Width);
-        var physicalWidth = line.Width + line.HangingStart + line.HangingEnd;
+        var physicalWidth = line.Width + line.HangingStart + line.HangingEnd + (InlineFragment(line)?.TrailingLetterSpacing ?? 0);
         if (TryGetJustifiedLine(line, contentWidth, out var justified))
         {
             var justifiedPhysical = justified.FilledWidth +
@@ -2264,17 +2264,7 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
 
     private void ApplySelection(int start, int length)
     {
-        var text = _displayText;
-        var textLength = text.Length;
-        var rawStart = Math.Clamp(start, 0, textLength);
-        var rawLength = Math.Clamp(length, 0, textLength - rawStart);
-        // Snap the selection outward onto grapheme-cluster boundaries so an emoji
-        // is never partially highlighted.
-        var clampedStart = GraphemeClusters.Snap(text, rawStart, forward: false);
-        var clampedEnd = rawLength <= 0
-            ? clampedStart
-            : GraphemeClusters.Snap(text, rawStart + rawLength, forward: true);
-        var clampedLength = clampedEnd - clampedStart;
+        var (clampedStart, clampedLength) = GraphemeClusters.SnapSelectionRange(_displayText, start, length);
 
         if (_selectionStart == clampedStart && _selectionLength == clampedLength)
         {
@@ -2381,6 +2371,7 @@ public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, 
         foreach (var i in GraphemeClusters.GetBoundaries(lineText))
         {
             var width = justified || _hasWordSpacing || _hasLetterSpacing || _usesCapsShaping || _usesAutospaceShaping ||
+                (InlineFragment(line)?.TrailingLetterSpacing ?? 0) != 0 ||
                 ContainsPreservedTab(line.StartIndex, line.Length) || _hasPaintTextChanges ||
                 line.SoftHyphenVisible || line.HyphenChange is { HasChanges: true }
                 ? GetInlineBoundaryX(line, lineOriginX, line.StartIndex + i) - lineOriginX

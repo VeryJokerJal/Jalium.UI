@@ -29,6 +29,7 @@ public class DevToolsInspector : Control
         nameof(SelectedView), typeof(DevToolsInspectorView), typeof(DevToolsInspector), new FrameworkPropertyMetadata(DevToolsInspectorView.Visual,
             FrameworkPropertyMetadataOptions.BindsTwoWayByDefault, OnSelectedViewChanged), v => v is DevToolsInspectorView view && Enum.IsDefined(view));
     public static readonly DependencyProperty TreeContentProperty = Property(nameof(TreeContent), typeof(object));
+    public static readonly DependencyProperty VisibleNodeCountProperty = Property(nameof(VisibleNodeCount), typeof(int), -1);
     public static readonly DependencyProperty DetailsContentProperty = Property(nameof(DetailsContent), typeof(object));
     public static readonly DependencyProperty CompactWidthProperty = DependencyProperty.Register(nameof(CompactWidth), typeof(double), typeof(DevToolsInspector), new PropertyMetadata(760d, OnPresentationChanged), value => value is double width && double.IsFinite(width) && width >= 0);
     public static readonly DependencyProperty IsDetailsEmptyProperty = DependencyProperty.Register(nameof(IsDetailsEmpty), typeof(bool), typeof(DevToolsInspector), new PropertyMetadata(false, OnPresentationChanged));
@@ -72,6 +73,8 @@ public class DevToolsInspector : Control
     public string SearchText { get => (string?)GetValue(SearchTextProperty) ?? string.Empty; set => SetValue(SearchTextProperty, value); }
     public DevToolsInspectorView SelectedView { get => (DevToolsInspectorView)GetValue(SelectedViewProperty)!; set => SetValue(SelectedViewProperty, value); }
     public object? TreeContent { get => GetValue(TreeContentProperty); set => SetValue(TreeContentProperty, value); }
+    /// <summary>The number of rows in the current projection, or -1 when the host does not provide a count.</summary>
+    public int VisibleNodeCount { get => (int)GetValue(VisibleNodeCountProperty)!; set => SetValue(VisibleNodeCountProperty, value); }
     public object? DetailsContent { get => GetValue(DetailsContentProperty); set => SetValue(DetailsContentProperty, value); }
     public double CompactWidth { get => (double)GetValue(CompactWidthProperty)!; set => SetValue(CompactWidthProperty, value); }
     public bool IsCompact => (bool)GetValue(IsCompactProperty)!;
@@ -151,6 +154,8 @@ public class DevToolsInspector : Control
     private static GridLength? LocalLength(DependencyObject part, DependencyProperty property) => part.ReadLocalValue(property) is GridLength length ? length : null;
     private static void Restore(DependencyObject? part, DependencyProperty property, GridLength? length) { if (length is GridLength value) part?.SetValue(property, value); }
     private void OnDetailsViewportSizeChanged(object sender, SizeChangedEventArgs e) => QueueFocusedDetailsReveal();
+    internal void ScrollDetailsToTop() => _detailsScrollViewer?.ScrollToTop();
+
     private void QueueFocusedDetailsReveal()
     {
         CancelFocusReveal();

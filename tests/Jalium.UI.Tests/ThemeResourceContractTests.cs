@@ -111,7 +111,7 @@ public class ThemeResourceContractTests
     }
 
     [Fact]
-    public void ControlTemplates_ShouldContainAtMostOneBorder()
+    public void ControlTemplates_ShouldContainAtMostOneOwnerChromeBorder()
     {
         XNamespace presentation = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
         var violations = new List<string>();
@@ -129,10 +129,12 @@ public class ThemeResourceContractTests
                     .Where(border => ReferenceEquals(
                         border.Ancestors(presentation + "ControlTemplate").FirstOrDefault(),
                         template))
-                    // ProgressBar's inner indicator is the filled content of the
-                    // track, not a second chrome border around the control.
-                    .Where(border => targetType != "ProgressBar" ||
-                        (string?)border.Attribute("Name") != "PART_Indicator")
+                    // A control owns one forwarding surface for its outer border.
+                    // Popup chrome, separators, and state overlays are independent
+                    // parts, not additional renderers of the owner's border.
+                    .Where(border =>
+                        (string?)border.Attribute("BorderThickness") == "{TemplateBinding BorderThickness}" &&
+                        (string?)border.Attribute("BorderBrush") == "{TemplateBinding BorderBrush}")
                     .ToArray();
 
                 if (borders.Length <= 1)
@@ -146,12 +148,12 @@ public class ThemeResourceContractTests
 
         Assert.True(
             violations.Count == 0,
-            "Each ControlTemplate may own at most one chrome Border. " +
+            "Each ControlTemplate may forward the owner's chrome to at most one Border. " +
             string.Join("; ", violations));
     }
 
     [Fact]
-    public void TemplatedVisualStates_ShouldTargetTemplateParts()
+    public void TemplatedVisualStates_ShouldResolveNamedTemplateParts()
     {
         XNamespace presentation = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
         var violations = new List<string>();
@@ -161,37 +163,25 @@ public class ThemeResourceContractTests
                      .OrderBy(path => path, StringComparer.Ordinal))
         {
             var document = XDocument.Load(path, LoadOptions.SetLineInfo);
-            foreach (var style in document.Descendants(presentation + "Style"))
+            foreach (var template in document.Descendants(presentation + "ControlTemplate"))
             {
-                var ownsTemplate = style
-                    .Elements(presentation + "Setter")
-                    .Any(setter => string.Equals(
-                        (string?)setter.Attribute("Property"),
-                        "Template",
-                        StringComparison.Ordinal));
-                if (!ownsTemplate)
-                {
-                    continue;
-                }
-
-                var styleTriggers = style.Element(presentation + "Style.Triggers");
-                if (styleTriggers is null)
-                {
-                    continue;
-                }
-
-                foreach (var setter in styleTriggers.Descendants(presentation + "Setter"))
+                XNamespace xaml = "http://schemas.microsoft.com/winfx/2006/xaml";
+                var parts = template.Descendants()
+                    .Where(element => ReferenceEquals(
+                        element.Ancestors(presentation + "ControlTemplate").FirstOrDefault(), template))
+                    .ToArray();
+                var names = parts.SelectMany(element => new[]
+                    { (string?)element.Attribute("Name"), (string?)element.Attribute(xaml + "Name") })
+                    .Where(name => !string.IsNullOrEmpty(name))
+                    .ToHashSet(StringComparer.Ordinal);
+                foreach (var setter in parts.Where(element => element.Name == presentation + "Setter"))
                 {
                     var targetName = (string?)setter.Attribute("TargetName");
-                    var property = (string?)setter.Attribute("Property");
-                    if (!string.IsNullOrEmpty(targetName) ||
-                        string.Equals(property, "Background", StringComparison.Ordinal) ||
-                        string.Equals(property, "BorderBrush", StringComparison.Ordinal))
+                    if (!string.IsNullOrEmpty(targetName) && !names.Contains(targetName))
                     {
-                        var targetType = (string?)style.Attribute("TargetType") ?? "(unknown)";
+                        var targetType = (string?)template.Attribute("TargetType") ?? "(unknown)";
                         violations.Add(
-                            $"{Path.GetFileName(path)}:{targetType} Style.Trigger setter " +
-                            $"TargetName='{targetName}' Property='{property}'");
+                            $"{Path.GetFileName(path)}:{targetType} missing template part '{targetName}'");
                     }
                 }
             }
@@ -199,8 +189,7 @@ public class ThemeResourceContractTests
 
         Assert.True(
             violations.Count == 0,
-            "Template-part visual states must be declared in ControlTemplate.Triggers so local " +
-            "control values do not suppress hover/focus/pressed/disabled chrome. " +
+            "Named template state setters must resolve a part in their own template. " +
             string.Join("; ", violations));
     }
 

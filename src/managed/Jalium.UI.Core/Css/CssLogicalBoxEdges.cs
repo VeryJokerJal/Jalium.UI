@@ -21,6 +21,8 @@ public static class CssLogicalBoxEdges
     public static string? PhysicalName(string name, bool rightToLeft, CssWritingMode writingMode)
     {
         if (name is "left" or "top" or "right" or "bottom") return name;
+        if (name is "width" or "height" or "min-width" or "min-height" or
+            "max-width" or "max-height" or "overflow-x" or "overflow-y") return name;
         var vertical = CssWritingModeProperties.IsVertical(writingMode);
         if (name is "inline-size" or "min-inline-size" or "max-inline-size" or "overflow-inline")
         {

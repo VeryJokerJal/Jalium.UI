@@ -22,7 +22,15 @@ namespace Jalium.UI.Markup;
 /// <summary>
 /// Provides methods for parsing XAML and creating object trees.
 /// </summary>
-[RequiresUnreferencedCode("XAML loading uses XamlTypeRegistry types whose ctors / overrides may use reflection on user-supplied targets, and may invoke Razor reflection.")]
+/// <remarks>
+/// Dynamic XAML in a trimmed application requires every runtime element and static
+/// owner type to be registered with <see cref="XamlTypeRegistry.RegisterType{T}()"/>
+/// or the <see cref="XamlTypeRegistry.RegisterType(Type)"/> overload for static owners.
+/// Binding models and custom markup extensions must also preserve or register the
+/// members they access. Generated JALXAML supplies metadata for its known fallback
+/// operations; it cannot infer types introduced only by external runtime text.
+/// </remarks>
+[RequiresUnreferencedCode("Dynamic XAML resolves types and members by name. Register runtime element and static-owner types with XamlTypeRegistry.RegisterType(Type) or RegisterType<T>(), and preserve or register binding-model and custom markup-extension members. Types introduced only by external runtime text are not automatically retained.")]
 public partial class XamlReader
 {
     private const int RestrictiveMaxCharacters = 4 * 1024 * 1024;
@@ -765,35 +773,7 @@ public partial class XamlReader
     }
 
     private static void RegisterNamedElementsInScope(object root, Dictionary<string, object> namedElements)
-    {
-        if (root is not DependencyObject dependencyObject || namedElements.Count == 0)
-        {
-            return;
-        }
-
-        var nameScope = NameScope.GetNameScope(dependencyObject);
-        if (nameScope == null)
-        {
-            nameScope = new NameScope();
-            NameScope.SetNameScope(dependencyObject, nameScope);
-        }
-
-        foreach (var (name, element) in namedElements)
-        {
-            var existing = nameScope.FindName(name);
-            if (ReferenceEquals(existing, element))
-            {
-                continue;
-            }
-
-            if (existing != null)
-            {
-                nameScope.UnregisterName(name);
-            }
-
-            nameScope.RegisterName(name, element);
-        }
-    }
+        => XamlBuildScope.RegisterNames(root, namedElements);
 
     [RequiresUnreferencedCode("Wires named XAML elements onto fields/properties of the component runtime type via reflection. Code-behind types reachable from XAML are preserved via XamlTypeRegistry/DAM annotations.")]
     private static void WireUpNamedElements(object component, Dictionary<string, object> namedElements)
@@ -1875,8 +1855,6 @@ public partial class XamlReader
             ?? reader.GetAttribute("Key", JalxamlNamespaces.WpfXamlMarkup);
     }
 
-    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("AOT", "IL3050:RequiresDynamicCode",
-        Justification = "This is the runtime XAML markup-extension resolution tail; invoking it is the documented consumer responsibility under AOT. The base MarkupExtension.ProvideValue carries RequiresDynamicCode only because 'some extensions (e.g. x:Array) construct arrays of a runtime-supplied element Type' — that single extension is the dynamic-code case. The built-in extensions reachable here (Binding/StaticResource/DynamicResource/TemplateBinding/x:Static etc.) construct no runtime-typed arrays, so no dynamic code is emitted at this call site.")]
     [RequiresUnreferencedCode("Resource key markup extensions may resolve static members through reflection.")]
     private static object? ResolveDictionaryKey(string? resourceKey, object owner, XamlParserContext context)
     {
@@ -2124,8 +2102,7 @@ public partial class XamlReader
     private static void ParseControlTemplateContent(XmlReader reader, ControlTemplate template, XamlParserContext context)
     {
         int depth = reader.Depth;
-        var visualTreeXaml = new System.Text.StringBuilder();
-        bool hasVisualTree = false;
+        string? visualTreeXaml = null;
         bool skipRead = false; // Flag to skip Read() after ReadOuterXml()
 
         while (skipRead || reader.Read())
@@ -2163,13 +2140,12 @@ public partial class XamlReader
                     SkipElement(reader);
                 }
             }
-            else if (!hasVisualTree)
+            else if (visualTreeXaml is null)
             {
                 // First non-property child is the visual tree root
                 // Capture it as XML for deferred parsing
                 var wasEmpty = reader.IsEmptyElement;
-                visualTreeXaml.Append(InjectAmbientNamespaces(reader.ReadOuterXml(), reader));
-                hasVisualTree = true;
+                visualTreeXaml = InjectAmbientNamespaces(reader.ReadOuterXml(), reader);
 
                 // For non-empty elements, ReadOuterXml advances the reader past the end tag
                 // to the next node, so we must process that node without calling Read() again.
@@ -2186,9 +2162,9 @@ public partial class XamlReader
         }
 
         // Store the captured XAML for deferred parsing
-        if (hasVisualTree)
+        if (visualTreeXaml is not null)
         {
-            template.VisualTreeXaml = visualTreeXaml.ToString();
+            template.VisualTreeXaml = visualTreeXaml;
             template.SourceAssembly = context.SourceAssembly;
             template.AmbientResourceDictionaries = context.SnapshotAmbientResourceDictionaries();
 
@@ -2234,8 +2210,7 @@ public partial class XamlReader
     private static void ParseDataTemplateContent(XmlReader reader, DataTemplate template, XamlParserContext context)
     {
         int depth = reader.Depth;
-        var visualTreeXaml = new System.Text.StringBuilder();
-        bool hasVisualTree = false;
+        string? visualTreeXaml = null;
         bool skipRead = false; // Flag to skip Read() after ReadOuterXml()
 
         while (skipRead || reader.Read())
@@ -2256,7 +2231,7 @@ public partial class XamlReader
             {
                 ParsePropertyElement(reader, template, context);
             }
-            else if (!hasVisualTree)
+            else if (visualTreeXaml is null)
             {
                 // Capture the visual tree as XML.
                 // ReadOuterXml 对非空元素会推进 reader 到该元素之后的下一节点，
@@ -2264,8 +2239,7 @@ public partial class XamlReader
                 // wasEmpty 区分,否则空元素根（如 <StackPanel/>）会被当作"第二个根"
                 // 二次进入此分支,继而被错误地抛 "only one visual tree root" 异常。
                 var wasEmpty = reader.IsEmptyElement;
-                visualTreeXaml.Append(InjectAmbientNamespaces(reader.ReadOuterXml(), reader));
-                hasVisualTree = true;
+                visualTreeXaml = InjectAmbientNamespaces(reader.ReadOuterXml(), reader);
                 skipRead = !wasEmpty;
             }
             else
@@ -2275,9 +2249,9 @@ public partial class XamlReader
         }
 
         // Store the captured XAML for deferred parsing
-        if (hasVisualTree)
+        if (visualTreeXaml is not null)
         {
-            template.VisualTreeXaml = visualTreeXaml.ToString();
+            template.VisualTreeXaml = visualTreeXaml;
             template.SourceAssembly = context.SourceAssembly;
             if (context.DesignerOptions is { } designerOptions)
                 template.XamlParserOverride = (xaml, assembly) => ParseTemplateXaml(xaml, assembly, designerOptions);
@@ -2295,8 +2269,7 @@ public partial class XamlReader
         XamlParserContext context)
     {
         int depth = reader.Depth;
-        var visualTreeXaml = new System.Text.StringBuilder();
-        bool hasVisualTree = false;
+        string? visualTreeXaml = null;
         bool skipRead = false;
 
         while (skipRead || reader.Read())
@@ -2317,15 +2290,14 @@ public partial class XamlReader
             {
                 ParsePropertyElement(reader, template, context);
             }
-            else if (!hasVisualTree)
+            else if (visualTreeXaml is null)
             {
                 // 与 DataTemplate / ControlTemplate 同样的空元素处理：ReadOuterXml
                 // 对 self-closing 元素不推进 reader,如果一律 skipRead=true 会把同一个
                 // 根元素当成"第二个 visual tree root" 抛异常,典型现场是
                 // <ItemsPanelTemplate><StackPanel Orientation="Horizontal" /></ItemsPanelTemplate>。
                 var wasEmpty = reader.IsEmptyElement;
-                visualTreeXaml.Append(InjectAmbientNamespaces(reader.ReadOuterXml(), reader));
-                hasVisualTree = true;
+                visualTreeXaml = InjectAmbientNamespaces(reader.ReadOuterXml(), reader);
                 skipRead = !wasEmpty;
             }
             else
@@ -2335,9 +2307,9 @@ public partial class XamlReader
         }
 
         // Store the captured XAML for deferred parsing
-        if (hasVisualTree)
+        if (visualTreeXaml is not null)
         {
-            template.VisualTreeXaml = visualTreeXaml.ToString();
+            template.VisualTreeXaml = visualTreeXaml;
             template.SourceAssembly = context.SourceAssembly;
             if (context.DesignerOptions is { } designerOptions)
                 template.XamlParserOverride = (xaml, assembly) => ParseTemplateXaml(xaml, assembly, designerOptions);
@@ -2376,7 +2348,7 @@ public partial class XamlReader
         if (string.IsNullOrEmpty(xaml))
             return null;
 
-        using var xmlReader = JalxamlParser.CreateReader(xaml);
+        using var xmlReader = JalxamlReader.CreateForTemplate(xaml);
         var context = new XamlParserContext
         {
             SourceAssembly = sourceAssembly,
@@ -3719,23 +3691,10 @@ public partial class XamlReader
     // ============================================================
 
     internal static XamlParserContext CreateBuilderContext(object? component, Uri? baseUri, Assembly? sourceAssembly)
-    {
-        var context = new XamlParserContext
-        {
-            BaseUri = baseUri,
-            SourceAssembly = sourceAssembly,
-            CodeBehindInstance = component,
-        };
-        AddInheritedAmbientResources(context);
-        return context;
-    }
+        => XamlBuildScope.Create(component, baseUri, sourceAssembly);
 
     private static void AddInheritedAmbientResources(XamlParserContext context)
-    {
-        if (TemplateAmbientResourceContext.Current is not { } ambient) return;
-        for (var index = ambient.Count - 1; index >= 0; index--)
-            context.PushParent(ambient[index]);
-    }
+        => XamlBuildScope.AddInheritedAmbientResources(context);
 
     [RequiresUnreferencedCode("XamlBuilder.SetProperty forwards to the runtime XamlReader.SetProperty path which uses reflection / type converters / markup extensions.")]
     internal static object BuilderSetProperty(object instance, string propertyName, object? value, XamlParserContext context)
@@ -4993,9 +4952,6 @@ internal sealed class XamlParserContext : IAmbientResourceProvider
         if (!entry.Index.TryGetValue(typeName, out var type))
             return null;
 
-        // Parity with the old ResolveTypeInNamespace hit path: promote into the simple-name
-        // registry so later namespace-agnostic lookups short-circuit at step 2.
-        XamlTypeRegistry.RegisterType(typeName, type);
         return type;
     }
 
@@ -5050,10 +5006,15 @@ internal sealed class XamlParserContext : IAmbientResourceProvider
         return index;
     }
 
+    [RequiresUnreferencedCode(
+        "Falls back to Assembly.GetTypes when an assembly has no source-generated AOT type catalog.")]
     private static IEnumerable<Type?> SafeGetTypes(Assembly assembly)
     {
         if (assembly.IsDynamic)
             return Array.Empty<Type?>();
+
+        if (AotTypeRegistry.TryGetCompleteTypes(assembly, out var registeredTypes))
+            return registeredTypes;
 
         try
         {
@@ -5099,19 +5060,11 @@ internal sealed class XamlParserContext : IAmbientResourceProvider
         // An explicit namespace/assembly must not borrow a same-named type from
         // another scope. Known compatibility facades resolve to the implementation
         // assembly even when the facade itself has not yet been loaded.
-        return assembly?.GetType(fullName);
+        return assembly == null ? null : ResolveAssemblyType(assembly, fullName);
     }
 
     [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026:RequiresUnreferencedCode",
         Justification = "This is the user-defined-type fallback of the runtime XAML reader, reached only after the AOT-safe XamlTypeRegistry (which preserves every framework type) misses. Resolving a user type named in jalxaml via Assembly.GetType is the documented consumer responsibility under AOT — the RUC contract is already declared at the public XamlReader.Load/Parse boundary (see the class-level RequiresUnreferencedCode), and user code-behind types reachable from XAML are preserved via XamlTypeRegistry registration / the SourceGenerator's DynamicDependency emission.")]
-    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2073:DynamicallyAccessedMembers",
-        Justification = "The [return: DynamicallyAccessedMembers] promises preserved members on the resolved type so downstream reflective construction is safe. For the registry hit path that guarantee holds (registered types carry the DAM annotation on Register<T>/RegisterType). For this Assembly.GetType fallback the resolved user type is a runtime-discovered token that cannot carry DAM statically; its preservation is the documented consumer responsibility (XamlReader.Load/Parse RUC contract + SourceGenerator DynamicDependency), so the return annotation is satisfied by the consumer-side preservation rather than a static flow.")]
-    [return: DynamicallyAccessedMembers(
-        DynamicallyAccessedMemberTypes.PublicConstructors |
-        DynamicallyAccessedMemberTypes.PublicProperties |
-        DynamicallyAccessedMemberTypes.PublicFields |
-        DynamicallyAccessedMemberTypes.PublicMethods |
-        DynamicallyAccessedMemberTypes.NonPublicFields)]
     private Type? ResolveTypeInNamespace(string clrNamespace, string typeName, Assembly? preferredAssembly = null)
     {
         // Try the AOT-friendly static type registry first. It's keyed by simple name and is
@@ -5131,10 +5084,6 @@ internal sealed class XamlParserContext : IAmbientResourceProvider
         var fullNameKey = new FullNameCacheKey(fullName, SourceAssembly);
         if (TypeResolutionCacheHolder.FullNames.TryGetValue(fullNameKey, out var cached))
         {
-            if (cached != null)
-            {
-                XamlTypeRegistry.RegisterType(typeName, cached);
-            }
             return cached;
         }
 
@@ -5155,20 +5104,25 @@ internal sealed class XamlParserContext : IAmbientResourceProvider
 
         if (preferredAssembly != null)
         {
-            result = preferredAssembly.GetType(fullName);
+            result = ResolveAssemblyType(preferredAssembly, fullName);
         }
 
         if (result == null && SourceAssembly != null && !ReferenceEquals(SourceAssembly, preferredAssembly))
         {
-            result = SourceAssembly.GetType(fullName);
+            result = ResolveAssemblyType(SourceAssembly, fullName);
         }
 
         TypeResolutionCacheHolder.FullNames.TryAdd(fullNameKey, result);
-        if (result != null)
-        {
-            XamlTypeRegistry.RegisterType(typeName, result);
-        }
         return result;
+    }
+
+    [RequiresUnreferencedCode(
+        "Falls back to Assembly.GetType when the source-generated AOT catalog has no matching type.")]
+    private static Type? ResolveAssemblyType(Assembly assembly, string fullName)
+    {
+        return AotTypeRegistry.TryGetType(assembly, fullName, out var registered)
+            ? registered
+            : assembly.GetType(fullName);
     }
 
     private readonly record struct PendingGridReference(Grid Grid, UIElement Element, string PropertyName, string Reference);
@@ -5180,10 +5134,45 @@ internal sealed class XamlParserContext : IAmbientResourceProvider
 /// </summary>
 public static class XamlTypeRegistry
 {
+    private const DynamicallyAccessedMemberTypes BuiltinTypeMembers =
+        DynamicallyAccessedMemberTypes.PublicConstructors |
+        DynamicallyAccessedMemberTypes.PublicProperties |
+        DynamicallyAccessedMemberTypes.PublicFields |
+        DynamicallyAccessedMemberTypes.PublicMethods;
+
+    private const DynamicallyAccessedMemberTypes StartupTypeMembers =
+        BuiltinTypeMembers |
+        DynamicallyAccessedMemberTypes.NonPublicConstructors |
+        DynamicallyAccessedMemberTypes.NonPublicFields;
+
+    private sealed class RegisteredXamlType
+    {
+        internal RegisteredXamlType(
+            [DynamicallyAccessedMembers(BuiltinTypeMembers)] Type type)
+        {
+            Type = type;
+        }
+
+        [DynamicallyAccessedMembers(BuiltinTypeMembers)]
+        internal Type Type { get; }
+    }
+
+    private sealed class RegisteredStartupType
+    {
+        internal RegisteredStartupType(
+            [DynamicallyAccessedMembers(StartupTypeMembers)] Type type)
+        {
+            Type = type;
+        }
+
+        [DynamicallyAccessedMembers(StartupTypeMembers)]
+        internal Type Type { get; }
+    }
+
     // Preserve the registration dictionary used by existing runtime XAML hosts.
     // Keep it pointed at the explicit, lazy holder rather than initializing the
     // built-in type catalog when this class is first touched.
-    private static readonly IDictionary<string, Type> _types = ExplicitTypesHolder.Types;
+    private static readonly IDictionary<string, RegisteredXamlType> _types = ExplicitTypesHolder.Types;
 
     // Registration made by application/source-generated code must remain cheap during module
     // initialization. In particular, registering an x:Class/StartupUri or a directly known
@@ -5193,7 +5182,7 @@ public static class XamlTypeRegistry
     {
         static ExplicitTypesHolder() { }
 
-        internal static readonly ConcurrentDictionary<string, Type> Types =
+        internal static readonly ConcurrentDictionary<string, RegisteredXamlType> Types =
             new(StringComparer.Ordinal);
     }
 
@@ -5201,18 +5190,22 @@ public static class XamlTypeRegistry
     {
         static StartupTypesHolder() { }
 
-        internal static readonly ConcurrentDictionary<string, Type> FullNames =
+        internal static readonly ConcurrentDictionary<string, RegisteredStartupType> FullNames =
             new(StringComparer.Ordinal);
-        internal static readonly ConcurrentDictionary<string, Type> Uris =
+        internal static readonly ConcurrentDictionary<string, RegisteredStartupType> Uris =
             new(StringComparer.OrdinalIgnoreCase);
+        internal static readonly ConcurrentDictionary<string, Action<object>> Initializers =
+            new(StringComparer.OrdinalIgnoreCase);
+        internal static readonly ConcurrentDictionary<Assembly, StartupUriCatalog> Assemblies = new();
     }
 
-    private const DynamicallyAccessedMemberTypes BuiltinTypeMembers =
-        DynamicallyAccessedMemberTypes.PublicConstructors |
-        DynamicallyAccessedMemberTypes.PublicProperties |
-        DynamicallyAccessedMemberTypes.PublicFields |
-        DynamicallyAccessedMemberTypes.PublicMethods |
-        DynamicallyAccessedMemberTypes.NonPublicFields;
+    private sealed class StartupUriCatalog
+    {
+        internal readonly ConcurrentDictionary<string, RegisteredStartupType> Types =
+            new(StringComparer.OrdinalIgnoreCase);
+        internal readonly ConcurrentDictionary<string, Action<object>> Initializers =
+            new(StringComparer.OrdinalIgnoreCase);
+    }
 
     [return: DynamicallyAccessedMembers(BuiltinTypeMembers)]
     private static Type? ResolveBuiltinType(string typeName) =>
@@ -5605,21 +5598,14 @@ public static class XamlTypeRegistry
     /// <summary>
     /// Gets a type by its simple name.
     /// </summary>
-    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2073:DynamicallyAccessedMembers",
-        Justification = "Explicit registrations enter through DAM-annotated RegisterType APIs, while builtin resolver methods carry the same return DAM contract and return direct typeof tokens. The trimmer cannot propagate DAM through ConcurrentDictionary value types, so it cannot statically prove the explicit branch satisfies the [return: DAM] promise; the registration entry points uphold it.")]
-    [return: DynamicallyAccessedMembers(
-        DynamicallyAccessedMemberTypes.PublicConstructors |
-        DynamicallyAccessedMemberTypes.PublicProperties |
-        DynamicallyAccessedMemberTypes.PublicFields |
-        DynamicallyAccessedMemberTypes.PublicMethods |
-        DynamicallyAccessedMemberTypes.NonPublicFields)]
+    [return: DynamicallyAccessedMembers(BuiltinTypeMembers)]
     public static Type? GetType(string typeName)
     {
         // Explicit registrations always win. This fast path also lets source-generated
         // typeof(T) registrations be queried without evaluating any builtin name group.
         if (ExplicitTypesHolder.Types.TryGetValue(typeName, out var registered))
         {
-            return registered;
+            return registered.Type;
         }
 
         // String switches use ordinal, case-sensitive matching. Each typeof arm executes only
@@ -5631,7 +5617,7 @@ public static class XamlTypeRegistry
         // searched. Re-check before publishing the builtin result so manual overrides retain
         // their precedence even on the first lookup racing explicit registration.
         return ExplicitTypesHolder.Types.TryGetValue(typeName, out registered)
-            ? registered
+            ? registered.Type
             : builtin;
     }
 
@@ -5640,50 +5626,31 @@ public static class XamlTypeRegistry
     /// Call this for any custom types used in XAML.
     /// </summary>
     public static void RegisterType(
-        [DynamicallyAccessedMembers(
-            DynamicallyAccessedMemberTypes.PublicConstructors |
-            DynamicallyAccessedMemberTypes.PublicProperties |
-            DynamicallyAccessedMemberTypes.PublicFields |
-            DynamicallyAccessedMemberTypes.PublicMethods |
-            DynamicallyAccessedMemberTypes.NonPublicFields)]
+        [DynamicallyAccessedMembers(BuiltinTypeMembers)]
         Type type)
     {
         ArgumentNullException.ThrowIfNull(type);
-        ExplicitTypesHolder.Types[type.Name] = type;
+        ExplicitTypesHolder.Types[type.Name] = new RegisteredXamlType(type);
     }
 
     /// <summary>
     /// Registers a custom non-static type for XAML parsing.
     /// </summary>
-    public static void RegisterType<[DynamicallyAccessedMembers(
-        DynamicallyAccessedMemberTypes.PublicConstructors |
-        DynamicallyAccessedMemberTypes.PublicProperties |
-        DynamicallyAccessedMemberTypes.PublicFields |
-        DynamicallyAccessedMemberTypes.PublicMethods |
-        DynamicallyAccessedMemberTypes.NonPublicFields)] T>()
+    public static void RegisterType<
+        [DynamicallyAccessedMembers(BuiltinTypeMembers)] T>()
     {
-        ExplicitTypesHolder.Types[typeof(T).Name] = typeof(T);
+        ExplicitTypesHolder.Types[typeof(T).Name] = new RegisteredXamlType(typeof(T));
+        AotTypeRegistry.Register<T>();
     }
 
     /// <summary>
     /// Registers a custom type with a specific name.
     /// </summary>
-    public static void RegisterType<[DynamicallyAccessedMembers(
-        DynamicallyAccessedMemberTypes.PublicConstructors |
-        DynamicallyAccessedMemberTypes.PublicProperties |
-        DynamicallyAccessedMemberTypes.PublicFields |
-        DynamicallyAccessedMemberTypes.PublicMethods |
-        DynamicallyAccessedMemberTypes.NonPublicFields)] T>(string name)
+    public static void RegisterType<
+        [DynamicallyAccessedMembers(BuiltinTypeMembers)] T>(string name)
     {
-        ExplicitTypesHolder.Types[name] = typeof(T);
-    }
-
-    /// <summary>
-    /// Registers a type by name for runtime-discovered types (e.g., from clr-namespace resolution).
-    /// </summary>
-    internal static void RegisterType(string name, Type type)
-    {
-        ExplicitTypesHolder.Types[name] = type;
+        ExplicitTypesHolder.Types[name] = new RegisteredXamlType(typeof(T));
+        AotTypeRegistry.Register<T>();
     }
 
     // Full-name index for x:Class types (e.g. "Jalium.UI.Gallery.Modules.Main.Views.MainWindow").
@@ -5719,37 +5686,25 @@ public static class XamlTypeRegistry
     /// </param>
     public static void RegisterStartupType(
         string fullName,
-        [DynamicallyAccessedMembers(
-            DynamicallyAccessedMemberTypes.PublicConstructors |
-            DynamicallyAccessedMemberTypes.NonPublicConstructors |
-            DynamicallyAccessedMemberTypes.PublicProperties |
-            DynamicallyAccessedMemberTypes.PublicFields |
-            DynamicallyAccessedMemberTypes.PublicMethods |
-            DynamicallyAccessedMemberTypes.NonPublicFields)]
+        [DynamicallyAccessedMembers(StartupTypeMembers)]
         Type type)
     {
         ArgumentNullException.ThrowIfNull(fullName);
         ArgumentNullException.ThrowIfNull(type);
-        StartupTypesHolder.FullNames[fullName] = type;
+        StartupTypesHolder.FullNames[fullName] = new RegisteredStartupType(type);
     }
 
     /// <summary>
     /// Looks up a type previously registered via <see cref="RegisterStartupType"/> by CLR full name.
     /// Returns <c>null</c> if no type with that full name was registered.
     /// </summary>
-    [return: DynamicallyAccessedMembers(
-        DynamicallyAccessedMemberTypes.PublicConstructors |
-        DynamicallyAccessedMemberTypes.NonPublicConstructors |
-        DynamicallyAccessedMemberTypes.PublicProperties |
-        DynamicallyAccessedMemberTypes.PublicFields |
-        DynamicallyAccessedMemberTypes.PublicMethods |
-        DynamicallyAccessedMemberTypes.NonPublicFields)]
+    [return: DynamicallyAccessedMembers(StartupTypeMembers)]
     public static Type? GetStartupType(string fullName)
     {
         ArgumentNullException.ThrowIfNull(fullName);
         if (StartupTypesHolder.FullNames.TryGetValue(fullName, out var type))
         {
-            return type;
+            return type.Type;
         }
 
         return null;
@@ -5765,18 +5720,15 @@ public static class XamlTypeRegistry
     /// </summary>
     public static void RegisterStartupUri(
         string startupUri,
-        [DynamicallyAccessedMembers(
-            DynamicallyAccessedMemberTypes.PublicConstructors |
-            DynamicallyAccessedMemberTypes.NonPublicConstructors |
-            DynamicallyAccessedMemberTypes.PublicProperties |
-            DynamicallyAccessedMemberTypes.PublicFields |
-            DynamicallyAccessedMemberTypes.PublicMethods |
-            DynamicallyAccessedMemberTypes.NonPublicFields)]
+        [DynamicallyAccessedMembers(StartupTypeMembers)]
         Type type)
     {
         ArgumentNullException.ThrowIfNull(startupUri);
         ArgumentNullException.ThrowIfNull(type);
-        StartupTypesHolder.Uris[startupUri] = type;
+        var entry = new RegisteredStartupType(type);
+        StartupTypesHolder.Assemblies.GetOrAdd(type.Assembly, static _ => new())
+            .Types[startupUri] = entry;
+        StartupTypesHolder.Uris[startupUri] = entry;
     }
 
     /// <summary>
@@ -5784,17 +5736,59 @@ public static class XamlTypeRegistry
     /// <see cref="RegisterStartupUri"/>. Returns null when no matching spelling was
     /// registered — the caller then falls back to the legacy manifest-resource path.
     /// </summary>
-    [return: DynamicallyAccessedMembers(
-        DynamicallyAccessedMemberTypes.PublicConstructors |
-        DynamicallyAccessedMemberTypes.NonPublicConstructors |
-        DynamicallyAccessedMemberTypes.PublicProperties |
-        DynamicallyAccessedMemberTypes.PublicFields |
-        DynamicallyAccessedMemberTypes.PublicMethods |
-        DynamicallyAccessedMemberTypes.NonPublicFields)]
+    [return: DynamicallyAccessedMembers(StartupTypeMembers)]
     public static Type? GetStartupTypeByUri(string startupUri)
     {
         ArgumentNullException.ThrowIfNull(startupUri);
-        return StartupTypesHolder.Uris.TryGetValue(startupUri, out var type) ? type : null;
+        return StartupTypesHolder.Uris.TryGetValue(startupUri, out var type) ? type.Type : null;
+    }
+
+    [return: DynamicallyAccessedMembers(StartupTypeMembers)]
+    internal static Type? GetStartupTypeByUriInAssembly(string startupUri, Assembly assembly)
+    {
+        return StartupTypesHolder.Assemblies.TryGetValue(assembly, out var catalog) &&
+            catalog.Types.TryGetValue(startupUri, out var type) ? type.Type : null;
+    }
+
+    /// <summary>
+    /// Registers the strongly typed initializer for an existing generated component.
+    /// This lets Application.LoadComponent use the same generated body as its
+    /// constructor without requiring embedded XAML or private-method reflection.
+    /// </summary>
+    public static void RegisterComponentInitializer<T>(string componentUri, Action<T> initialize)
+        where T : class
+    {
+        ArgumentNullException.ThrowIfNull(componentUri);
+        ArgumentNullException.ThrowIfNull(initialize);
+        Action<object> initializer = component =>
+        {
+            if (component is not T typed)
+                throw new ArgumentException($"Component URI '{componentUri}' expects '{typeof(T).FullName}', not '{component.GetType().FullName}'.", nameof(component));
+            initialize(typed);
+        };
+        StartupTypesHolder.Assemblies.GetOrAdd(typeof(T).Assembly, static _ => new())
+            .Initializers[componentUri] = initializer;
+        StartupTypesHolder.Initializers[componentUri] = initializer;
+    }
+
+    /// <summary>Initializes a registered component without parsing XML or inspecting its members.</summary>
+    public static bool TryInitializeComponent(string componentUri, object component)
+    {
+        ArgumentNullException.ThrowIfNull(componentUri);
+        ArgumentNullException.ThrowIfNull(component);
+        if (!StartupTypesHolder.Initializers.TryGetValue(componentUri, out var initialize))
+            return false;
+        initialize(component);
+        return true;
+    }
+
+    internal static bool TryInitializeComponentInAssembly(string componentUri, Assembly assembly, object component)
+    {
+        if (!StartupTypesHolder.Assemblies.TryGetValue(assembly, out var catalog) ||
+            !catalog.Initializers.TryGetValue(componentUri, out var initialize))
+            return false;
+        initialize(component);
+        return true;
     }
 
     /// <summary>

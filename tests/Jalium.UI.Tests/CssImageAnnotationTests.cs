@@ -299,6 +299,7 @@ public sealed class CssImageAnnotationTests
         var after = new TextBlock { Text = "之后", Focusable = true };
         foreach (var text in new[] { before, child, after }) KeyboardNavigation.SetIsTabStop(text, true);
         var owner = new StackPanel(); owner.Children.Add(child); Css.SetClass(owner, "picture");
+        Jalium.UI.Automation.AutomationProperties.SetAutomationId(owner, "replacement-container");
         var root = new StackPanel(); root.Children.Add(before); root.Children.Add(owner); root.Children.Add(after);
         var window = new DisplayedTestWindow { Content = root, Width = 500, Height = 600, TitleBarStyle = WindowTitleBarStyle.Native };
         try

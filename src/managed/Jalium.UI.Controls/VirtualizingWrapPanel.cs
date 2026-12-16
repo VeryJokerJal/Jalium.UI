@@ -1,5 +1,6 @@
 using Jalium.UI.Controls.Primitives;
 using Jalium.UI.Controls.Virtualization;
+using Jalium.UI.Diagnostics;
 using Jalium.UI.Media;
 
 namespace Jalium.UI.Controls;
@@ -185,6 +186,8 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
     // and behave as before.
     private const int MaxRealizesPerFrame = 6;
     private bool _deferredCatchUpPending;
+    private bool _startupRealizationTraced;
+    private int _startupTracedMeasures;
 
     #endregion
 
@@ -255,9 +258,20 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
     /// <inheritdoc />
     protected override Size MeasureOverride(Size availableSize)
     {
+        bool traceStartupMeasure = _startupTracedMeasures < 3 && StartupDiagnostics.IsEnabled;
+        int startupMeasure = traceStartupMeasure ? ++_startupTracedMeasures : 0;
+        int realizedBefore = traceStartupMeasure ? _realizedContainers.Count : 0;
+        var viewportBefore = traceStartupMeasure ? _viewport : default;
+        using var startupMeasureScope = traceStartupMeasure
+            ? StartupDiagnostics.Begin("VirtualizingWrapPanel.StartupMeasure", blocksUiThread: true)
+            : default;
+
         if (!ShouldVirtualize())
         {
-            return MeasureNonVirtualized(availableSize);
+            var desiredSize = MeasureNonVirtualized(availableSize);
+            if (traceStartupMeasure)
+                RecordStartupMeasure(startupMeasure, availableSize, availableSize, viewportBefore, GetItemCount(), realizedBefore, virtualizing: false);
+            return desiredSize;
         }
 
         var itemCount = GetItemCount();
@@ -282,6 +296,8 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
         {
             ClearRealizedContainers(recycle: true);
             _extent = new Size(0, 0);
+            if (traceStartupMeasure)
+                RecordStartupMeasure(startupMeasure, availableSize, layoutSize, viewportBefore, itemCount, realizedBefore);
             return new Size(0, 0);
         }
 
@@ -291,7 +307,10 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
         if (_itemWidth <= 0 || _itemHeight <= 0)
         {
             // Could not determine — fall back to non-virtualizing measure.
-            return MeasureNonVirtualized(availableSize);
+            var desiredSize = MeasureNonVirtualized(availableSize);
+            if (traceStartupMeasure)
+                RecordStartupMeasure(startupMeasure, availableSize, layoutSize, viewportBefore, itemCount, realizedBefore, virtualizing: false);
+            return desiredSize;
         }
 
         var crossAxis = Orientation == Orientation.Horizontal ? layoutSize.Width : layoutSize.Height;
@@ -364,32 +383,45 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
         // Viewport always realizes — pass a huge budget so the helper never
         // bails. (Could be hundreds of items if the viewport itself is huge,
         // but the user explicitly scrolled there so this is unavoidable.)
+        bool traceInitialRealization = !_startupRealizationTraced && StartupDiagnostics.IsEnabled;
+        _startupRealizationTraced = true;
         int unlimited = int.MaxValue;
-        RealizeRange(viewportFirstIndex, viewportLastIndex, ref unlimited);
+        using (traceInitialRealization
+            ? StartupDiagnostics.Begin("VirtualizingWrapPanel.InitialViewportRealize", blocksUiThread: true)
+            : default)
+        {
+            RealizeRange(viewportFirstIndex, viewportLastIndex, ref unlimited);
+        }
 
         // Cache area: budget-limited. Forward first (forward scroll is the
         // common case), then backward fills what remains.
         int budget = MaxRealizesPerFrame;
-        var fwd = RealizeRange(viewportLastIndex + 1, lastIndex, ref budget);
+        int fwd;
         int bwd;
-        if (firstIndex > viewportFirstIndex - 1)
+        using (traceInitialRealization
+            ? StartupDiagnostics.Begin("VirtualizingWrapPanel.InitialCacheRealize", blocksUiThread: true)
+            : default)
         {
-            bwd = 0;  // nothing to do
-        }
-        else if (budget > 0)
-        {
-            bwd = RealizeRange(firstIndex, viewportFirstIndex - 1, ref budget);
-        }
-        else
-        {
-            // Backward range non-empty but no budget left → must defer.
-            // Check if any of those indices is still un-realized.
-            bool anyMissing = false;
-            for (int i = firstIndex; i <= viewportFirstIndex - 1; ++i)
+            fwd = RealizeRange(viewportLastIndex + 1, lastIndex, ref budget);
+            if (firstIndex > viewportFirstIndex - 1)
             {
-                if (!_realizedContainers.ContainsKey(i)) { anyMissing = true; break; }
+                bwd = 0;  // nothing to do
             }
-            bwd = anyMissing ? -1 : 0;
+            else if (budget > 0)
+            {
+                bwd = RealizeRange(firstIndex, viewportFirstIndex - 1, ref budget);
+            }
+            else
+            {
+                // Backward range non-empty but no budget left → must defer.
+                // Check if any of those indices is still un-realized.
+                bool anyMissing = false;
+                for (int i = firstIndex; i <= viewportFirstIndex - 1; ++i)
+                {
+                    if (!_realizedContainers.ContainsKey(i)) { anyMissing = true; break; }
+                }
+                bwd = anyMissing ? -1 : 0;
+            }
         }
         bool reachedAll = fwd >= 0 && bwd >= 0;
 
@@ -407,7 +439,21 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
             }
         }
 
+        if (traceStartupMeasure)
+            RecordStartupMeasure(startupMeasure, availableSize, layoutSize, viewportBefore, itemCount, realizedBefore,
+                viewportFirstIndex, viewportLastIndex, firstIndex, lastIndex);
         return CoerceDesiredSize(layoutSize);
+    }
+
+    private void RecordStartupMeasure(int pass, Size availableSize, Size layoutSize, Size viewportBefore,
+        int itemCount, int realizedBefore, int viewportFirstIndex = -1, int viewportLastIndex = -1,
+        int cacheFirstIndex = -1, int cacheLastIndex = -1, bool virtualizing = true)
+    {
+        int firstRealized = _realizedContainers.Count > 0 ? _realizedContainers.Keys[0] : -1;
+        int lastRealized = _realizedContainers.Count > 0 ? _realizedContainers.Keys[^1] : -1;
+        StartupDiagnostics.Mark(FormattableString.Invariant(
+            $"VirtualizingWrapPanel.StartupMeasureSummary type={GetType().Name} name={Name} pass={pass} virtualizing={virtualizing} items={itemCount} realizedBefore={realizedBefore} realizedAfter={_realizedContainers.Count} firstRealized={firstRealized} lastRealized={lastRealized} viewportRange={viewportFirstIndex}..{viewportLastIndex} cacheRange={cacheFirstIndex}..{cacheLastIndex} available={availableSize.Width:F2}x{availableSize.Height:F2} layout={layoutSize.Width:F2}x{layoutSize.Height:F2} viewportBefore={viewportBefore.Width:F2}x{viewportBefore.Height:F2} viewportAfter={_viewport.Width:F2}x{_viewport.Height:F2} itemSize={_itemWidth:F2}x{_itemHeight:F2} itemsPerRow={_itemsPerRow} scrollOffset={_scrollOffset:F2} recoveryAxis={_viewportRecoveryArrangeAxis:F2} catchUpPending={_deferredCatchUpPending}"),
+            blocksUiThread: true);
     }
 
     /// <inheritdoc />

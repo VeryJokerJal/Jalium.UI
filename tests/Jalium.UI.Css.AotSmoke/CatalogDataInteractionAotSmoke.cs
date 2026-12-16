@@ -1,0 +1,468 @@
+using System.ComponentModel;
+using System.Globalization;
+using Jalium.UI;
+using Jalium.UI.Automation.Provider;
+using Jalium.UI.Controls;
+using Jalium.UI.Controls.Primitives;
+using Jalium.UI.Data;
+using Jalium.UI.Input;
+using Jalium.UI.Interop;
+using Jalium.UI.Media;
+using Calendar = Jalium.UI.Controls.Calendar;
+using static ControlAotSmoke;
+
+internal static class CatalogDataInteractionAotSmoke
+{
+    internal static bool TryRun(FrameworkElement element, FrameworkElement host,
+        out CatalogControlInteractionAotSmoke.Coverage coverage)
+    {
+        switch (element)
+        {
+            case DataGrid dataGrid:
+                GridScene(dataGrid, host, element.GetType());
+                coverage = Direct("data source notification, selection, cell edit/commit and header sort");
+                return true;
+            case DataGridRow or DataGridCell or DataGridColumnHeader or DataGridRowHeader or DataGridColumnDragIndicator:
+                GridScene(new DataGrid(), host, element.GetType());
+                coverage = Generated("DataGrid", element is DataGridColumnDragIndicator
+                    ? "real column drag shows its indicators and commits column reordering"
+                    : "source notification, cell edit/commit, row/header selection and sort");
+                return true;
+            case TreeDataGrid treeDataGrid:
+                TreeGridScene(treeDataGrid, host, element.GetType());
+                coverage = Direct("typed children, expander click, source notification and row selection");
+                return true;
+            case TreeDataGridRow or TreeDataGridCellPresenter:
+                TreeGridScene(new TreeDataGrid(), host, element.GetType());
+                coverage = Generated("TreeDataGrid", "expander click, nested source notification and row selection");
+                return true;
+            case TreeSelector selector:
+                TreeSelectorScene(selector, host, element.GetType());
+                coverage = Direct("actual tree item selection and selection-chip remove command");
+                return true;
+            case TreeSelectorItem or TreeSelectorSelectionItem:
+                TreeSelectorScene(new TreeSelector(), host, element.GetType());
+                coverage = Generated("TreeSelector", "tree item selection and selection-chip remove command");
+                return true;
+            case PropertyGrid propertyGrid:
+                PropertyScene(propertyGrid, host, element.GetType());
+                coverage = Direct("registered model notification, selected row and numeric editor commit");
+                return true;
+            case PropertyGridRow or PropertyGridEditor:
+                PropertyScene(new PropertyGrid(), host, element.GetType());
+                coverage = Generated("PropertyGrid", "registered model notification, selected row and editor commit");
+                return true;
+            case ColorRamp or ColorPreview:
+                ColorScene(host, element.GetType());
+                coverage = Generated("ColorPicker", "hex/source color update and two-way hue-ramp edit");
+                return true;
+            case CalendarItem or CalendarButton or CalendarDayButton:
+                CalendarScene(host, element.GetType());
+                coverage = Generated("Calendar", "date/month command and owner selection/navigation");
+                return true;
+            case DatePickerTextBox:
+                DateInputScene(host);
+                coverage = Generated("DatePicker", "formatted date source update and text/Enter commit");
+                return true;
+            case AutoCompleteBox autoComplete:
+                AutoCompleteScene(autoComplete, host);
+                coverage = Direct("prefix filtering, suggestion selection and Tab acceptance without inserting a tab");
+                return true;
+            case EditorCompletionList completion:
+                CompletionScene(completion, host);
+                coverage = Direct("typed completion rows, selection and accept command");
+                return true;
+            case EditorTextHint hint:
+                HintScene(hint, host);
+                coverage = Direct("signature segments, active parameter and counter presentation updates");
+                return true;
+            case GridViewColumnHeader:
+                GridViewHeaderScene(host);
+                coverage = Generated("ListView/GridView", "column header update/click and source-bound visible row");
+                return true;
+            default:
+                coverage = default;
+                return false;
+        }
+    }
+
+    private static CatalogControlInteractionAotSmoke.Coverage Direct(string description) =>
+        new(true, true, true, description);
+
+    private static CatalogControlInteractionAotSmoke.Coverage Generated(string owner, string description) =>
+        new(true, true, true, $"exact-type instance generated by real {owner} owner, default template and own native ink verified; {description}");
+
+    private static void SetHost(FrameworkElement host, FrameworkElement owner)
+    {
+        Check(host is Border, "Catalog data scene needs its real Border host");
+        ((Border)host).Child = owner;
+        owner.HorizontalAlignment = HorizontalAlignment.Left;
+        owner.VerticalAlignment = VerticalAlignment.Top;
+    }
+
+    private static void GridScene(DataGrid grid, FrameworkElement host, Type requestedType)
+    {
+        AotTypeRegistry.Register<CatalogRow>();
+        var first = new CatalogRow { Name = "First data row", Code = "A1" };
+        var second = new CatalogRow { Name = "Second data row", Code = "B2" };
+        grid.AutoGenerateColumns = false;
+        grid.HeadersVisibility = DataGridHeadersVisibility.All;
+        grid.Width = 520;
+        grid.Height = 220;
+        grid.ItemsSource = new[] { first, second };
+        var nameColumn = new DataGridTextColumn { Header = "Name", Width = new DataGridLength(220), Binding = new Binding(nameof(CatalogRow.Name)) };
+        var codeColumn = new DataGridTextColumn { Header = "Code", Width = new DataGridLength(180), Binding = new Binding(nameof(CatalogRow.Code)) };
+        grid.Columns.Add(nameColumn);
+        grid.Columns.Add(codeColumn);
+        SetHost(host, grid);
+        Layout(host);
+        Check(ContainsText(grid, first.Name), "DataGrid did not display its typed data source");
+        first.Name = "Source changed";
+        Layout(host);
+        Check(ContainsText(grid, first.Name), "DataGrid missed a source notification");
+        grid.SelectedIndex = 0;
+        grid.CurrentCell = new DataGridCellInfo(first, nameColumn);
+        Check(grid.BeginEdit(), "Catalog DataGrid did not begin editing its current cell");
+        var editingCell = Descendants<DataGridCell>(grid).Single(cell => cell.IsEditing);
+        Check(editingCell.Content is TextBox, "DataGrid column did not generate its text editor");
+        ((TextBox)editingCell.Content!).SetCurrentValue(TextBox.TextProperty, "Committed data row");
+        Check(grid.CommitEdit() && first.Name == "Committed data row", "DataGrid did not commit its actual cell editor");
+        Layout(host);
+        var row = Descendants<DataGridRow>(grid).Single(value => ReferenceEquals(value.Item, first));
+        Check(row.IsSelected && ReferenceEquals(row.ParentDataGrid, grid), "DataGrid row selection/owner was lost");
+        Check(Descendants<DataGridRowHeader>(row).Single().IsRowSelected, "DataGrid row header did not follow selection");
+        var header = Descendants<DataGridColumnHeader>(grid).Single(value => ReferenceEquals(value.Column, nameColumn));
+        header.PerformClick();
+        Layout(host);
+        Check(nameColumn.SortDirection.HasValue && header.SortDirection == nameColumn.SortDirection,
+            "DataGrid column header click did not sort or synchronize its sort state");
+
+        if (requestedType == typeof(DataGridColumnDragIndicator) || requestedType == typeof(DataGridDropLocationIndicator))
+        {
+            header = Descendants<DataGridColumnHeader>(grid).Single(value => ReferenceEquals(value.Column, nameColumn));
+            grid.StartColumnDrag(header, nameColumn);
+            var destination = new Point(450, 12);
+            try
+            {
+                grid.UpdateColumnDrag(destination);
+                Layout(host);
+                RequireRendered(ExactDescendant(grid, requestedType));
+                grid.EndColumnDrag(destination);
+                Check(ReferenceEquals(grid.Columns[1], nameColumn), "DataGrid column drag did not reorder its columns");
+            }
+            finally
+            {
+                grid.CancelColumnDrag();
+            }
+            Layout(host);
+        }
+        else
+        {
+            RequireRendered(requestedType == typeof(DataGrid) ? grid : ExactDescendant(grid, requestedType));
+        }
+    }
+
+    private static void TreeGridScene(TreeDataGrid grid, FrameworkElement host, Type requestedType)
+    {
+        AotTypeRegistry.Register<CatalogRow>();
+        var child = new CatalogRow { Name = "Child row", Code = "C1" };
+        var branch = new CatalogRow { Name = "Branch row", Code = "B1", Children = new[] { child } };
+        grid.Width = 520;
+        grid.Height = 220;
+        grid.ChildrenSelector = static item => ((CatalogRow)item).Children;
+        grid.ItemsSource = new[] { branch };
+        grid.Columns.Add(new DataGridTextColumn { Header = "Tree name", Width = new DataGridLength(320), Binding = new Binding(nameof(CatalogRow.Name)) });
+        SetHost(host, grid);
+        Layout(host);
+        Check(grid.FlattenedCount == 1 && ContainsText(grid, branch.Name), "TreeDataGrid initial branch did not render");
+        var presenter = Descendants<TreeDataGridCellPresenter>(grid).Single();
+        Check(presenter.HasChildren && presenter.Level == 0, "TreeDataGrid branch presenter lost hierarchy metadata");
+        ((ToggleButton)presenter.FindName("PART_Expander")!).PerformClick();
+        Layout(host);
+        Check(grid.IsExpanded(0) && grid.FlattenedCount == 2 && ReferenceEquals(grid.GetItemAt(1), child),
+            "TreeDataGrid expander click did not materialize its child");
+        child.Name = "Updated child row";
+        Layout(host);
+        Check(ContainsText(grid, child.Name), "TreeDataGrid child missed a source notification");
+        grid.SelectedIndex = 1;
+        Layout(host);
+        var childRow = Descendants<TreeDataGridRow>(grid).Single(row => ReferenceEquals(row.DataContext, child));
+        Check(ReferenceEquals(grid.SelectedItem, child) && childRow.IsSelected && ReferenceEquals(childRow.ParentTreeDataGrid, grid),
+            "TreeDataGrid row selection did not reach its owner");
+        var childPresenter = Descendants<TreeDataGridCellPresenter>(childRow).Single();
+        Check(childPresenter.Level == 1 && childPresenter.IndentWidth == childPresenter.IndentSize,
+            "TreeDataGrid child presenter did not apply its level indentation");
+        RequireRendered(requestedType == typeof(TreeDataGrid) ? grid :
+            requestedType == typeof(TreeDataGridRow) ? childRow : childPresenter);
+    }
+
+    private static void TreeSelectorScene(TreeSelector selector, FrameworkElement host, Type requestedType)
+    {
+        selector.Width = 340;
+        selector.SelectionMode = SelectionMode.Multiple;
+        selector.ItemsSource = new[] { "First tree choice", "Second tree choice" };
+        SetHost(host, selector);
+        Layout(host);
+        selector.SelectAll();
+        Layout(host);
+        Check(selector.SelectedItems.Count == 2, "TreeSelector did not select its typed items");
+        selector.IsDropDownOpen = true;
+        try
+        {
+            Layout(host);
+            var popup = (Popup)selector.FindName("PART_Popup")!;
+            Check(popup.Child is FrameworkElement, "TreeSelector has no real popup content");
+            Layout((FrameworkElement)popup.Child!);
+            var item = (TreeSelectorItem)selector.ItemContainerGenerator.ContainerFromIndex(0)!;
+            Check(item.GetType() == typeof(TreeSelectorItem) && ReferenceEquals(item.ParentSelector, selector),
+                "TreeSelector did not generate an exact-type owned item");
+            var provider = (ISelectionItemProvider)item.GetAutomationPeer()!;
+            provider.RemoveFromSelection();
+            Check(!item.IsSelected && selector.SelectedItems.Count == 1, "Tree item removal did not update its selector");
+            provider.AddToSelection();
+            Check(item.IsSelected && selector.SelectedItems.Count == 2, "Tree item selection did not update its selector");
+            Layout((FrameworkElement)popup.Child!);
+            if (requestedType == typeof(TreeSelectorItem)) RequireRendered(item);
+        }
+        finally
+        {
+            selector.IsDropDownOpen = false;
+        }
+        Layout(host);
+        var chip = Descendants<TreeSelectorSelectionItem>(selector).First();
+        Check(chip.GetType() == typeof(TreeSelectorSelectionItem), "TreeSelector did not generate its exact selection-chip type");
+        if (requestedType == typeof(TreeSelectorSelectionItem)) RequireRendered(chip);
+        var removed = chip.Content;
+        ((ButtonBase)chip.FindName("PART_RemoveButton")!).PerformClick();
+        Layout(host);
+        Check(selector.SelectedItems.Count == 1 && !selector.SelectedItems.Contains(removed),
+            "TreeSelector selection-chip remove command did not update its real owner");
+        if (requestedType == typeof(TreeSelector)) RequireRendered(selector);
+    }
+
+    private static void PropertyScene(PropertyGrid grid, FrameworkElement host, Type requestedType)
+    {
+        AotTypeRegistry.Register<PropertyModel>();
+        var model = new PropertyModel();
+        grid.Width = 500;
+        grid.SortMode = PropertyGridSortMode.Alphabetical;
+        grid.SelectedObject = model;
+        SetHost(host, grid);
+        Layout(host);
+        var row = Descendants<PropertyGridRow>(grid).Single(value => value.Property?.Name == nameof(PropertyModel.Count));
+        var editor = (PropertyGridEditor)row.FindName("PART_Editor")!;
+        var input = (TextBox)editor.FindName("PART_TextBox")!;
+        Check(ReferenceEquals(row.Owner, grid) && ReferenceEquals(editor.Owner, grid), "PropertyGrid generated row/editor lost its owner");
+        model.Count = 12;
+        Layout(host);
+        Check(input.Text == "12", "PropertyGrid generated editor missed its model notification");
+        grid.SelectedProperty = row.Property;
+        Check(row.IsSelected, "PropertyGrid generated row did not follow selected property");
+        Check(editor.BeginEdit(), "PropertyGrid generated editor did not enter edit mode");
+        input.SetCurrentValue(TextBox.TextProperty, "37");
+        Check(editor.CommitEdit() && model.Count == 37 && !editor.IsEditing, "PropertyGrid generated editor did not commit its source value");
+        Layout(host);
+        var actual = requestedType == typeof(PropertyGrid) ? (FrameworkElement)grid :
+            requestedType == typeof(PropertyGridRow) ? row : editor;
+        Check(actual.GetType() == requestedType, "PropertyGrid generated an unexpected catalog type");
+        RequireRendered(actual);
+    }
+
+    private static void ColorScene(FrameworkElement host, Type requestedType)
+    {
+        var picker = new ColorPicker { Color = Colors.Red };
+        SetHost(host, picker);
+        Layout(host);
+        var ramp = (ColorRamp)picker.FindName("PART_HueSlider")!;
+        var preview = (ColorPreview)picker.FindName("PART_Preview")!;
+        Check(ramp.GetType() == typeof(ColorRamp) && preview.GetType() == typeof(ColorPreview), "ColorPicker generated an unexpected editor type");
+        picker.HexText = "#0000FF";
+        Check(picker.CommitHexValue(), "ColorPicker hex edit did not commit");
+        Check(preview.Color == Colors.Blue && Math.Abs(ramp.Value - 240) < .001, "ColorPicker source color did not update its preview/ramp");
+        ramp.SetCurrentValue(RangeBase.ValueProperty, 120.0);
+        Layout(host);
+        Check(picker.Color == Color.FromRgb(0, 255, 0) && preview.Color == picker.Color,
+            "ColorPicker hue-ramp edit did not update its owner and preview");
+        RequireRendered(requestedType == typeof(ColorRamp) ? ramp : preview);
+    }
+
+    private static void CalendarScene(FrameworkElement host, Type requestedType)
+    {
+        var date = new DateTime(2026, 7, 15);
+        var calendar = new Calendar { DisplayDate = date };
+        SetHost(host, calendar);
+        if (requestedType == typeof(CalendarButton)) calendar.DisplayMode = CalendarMode.Year;
+        Layout(host);
+        if (requestedType == typeof(CalendarButton))
+        {
+            var period = Descendants<CalendarButton>(calendar).Single(button => button.DataContext is CalendarDateItem item && item.Date.Month == 7);
+            Check(period.GetType() == requestedType && ReferenceEquals(period.Owner, calendar), "Calendar did not generate an exact owned month button");
+            RequireRendered(period);
+            period.PerformClick();
+            Layout(host);
+            Check(calendar.DisplayMode == CalendarMode.Month && calendar.DisplayDate.Month == 7, "Calendar month button did not navigate its real owner");
+        }
+        var day = Descendants<CalendarDayButton>(calendar).Single(button => button.Date == date);
+        day.PerformClick();
+        Layout(host);
+        Check(calendar.SelectedDate == date && day.IsSelected && ReferenceEquals(day.Owner, calendar), "Calendar day command did not select its date");
+        if (requestedType == typeof(CalendarItem))
+        {
+            var item = (CalendarItem)ExactDescendant(calendar, requestedType);
+            Check(ReferenceEquals(item.Owner, calendar), "CalendarItem lost its real owner");
+            item.NextButton!.PerformClick();
+            Check(calendar.DisplayDate.Month == 8, "CalendarItem next command did not navigate");
+            item.PreviousButton!.PerformClick();
+            Layout(host);
+            Check(calendar.DisplayDate.Month == 7, "CalendarItem previous command did not restore the month");
+            RequireRendered(item);
+        }
+        else if (requestedType == typeof(CalendarDayButton)) RequireRendered(day);
+    }
+
+    private static void DateInputScene(FrameworkElement host)
+    {
+        var picker = new DatePicker
+        {
+            SelectedDate = new DateTime(2026, 7, 15), DateFormat = "yyyy-MM-dd", Width = 340,
+            Foreground = Brushes.Magenta
+        };
+        SetHost(host, picker);
+        Layout(host);
+        var input = (DatePickerTextBox)picker.FindName("PART_TextBox")!;
+        Check(input.GetType() == typeof(DatePickerTextBox) && input.Text == "2026-07-15", "DatePicker did not populate its real typed text part");
+        picker.SelectedDate = new DateTime(2026, 7, 16);
+        Check(input.Text == "2026-07-16", "DatePicker source update did not reach its text part");
+        var edited = new DateTime(2026, 8, 23);
+        input.SetCurrentValue(TextBox.TextProperty, edited.ToString("d", CultureInfo.CurrentCulture));
+        input.RaiseEvent(new KeyEventArgs(UIElement.PreviewKeyDownEvent, Jalium.UI.Input.Key.Enter,
+            ModifierKeys.None, true, false, Environment.TickCount) { Source = input });
+        Layout(host);
+        Check(picker.SelectedDate == edited && !picker.HasValidationError && input.Text == "2026-08-23", "DatePicker text/Enter did not commit the edited date");
+        // The authored DatePickerTextBox style uses TextBox's self-painted body
+        // and has no separate Template. Its actual owner supplies the template.
+        RequireRendered(input, picker);
+        var pixels = NativeControlRenderingSmoke.Capture(input, RenderContext.Current!);
+        Check(HasDateTextInk(pixels), "DatePickerTextBox's committed date produced no native foreground glyph pixels");
+    }
+
+    private static void AutoCompleteScene(AutoCompleteBox input, FrameworkElement host)
+    {
+        input.Width = 340;
+        input.ItemsSource = new[] { "apple", "apricot", "banana" };
+        input.MinimumPrefixLength = 1;
+        input.MinimumPopulateDelay = TimeSpan.Zero;
+        input.Text = "ap";
+        Layout(host);
+        Check(input.IsDropDownOpen && input.FilteredItems.Count == 2 && input.Text == "ap", "AutoCompleteBox filtering did not retain its authored prefix");
+        Key(input, Jalium.UI.Input.Key.Tab);
+        input.RaiseEvent(new TextCompositionEventArgs(UIElement.TextInputEvent, "\t", 1) { Source = input });
+        Layout(host);
+        Check(input.Text == "apple" && !input.IsDropDownOpen && Equals(input.SelectedItem, "apple"), "AutoCompleteBox did not accept its actual suggestion without inserting a tab");
+        RequireRendered(input);
+    }
+
+    private static void CompletionScene(EditorCompletionList completion, FrameworkElement host)
+    {
+        int accepted = 0;
+        completion.Width = 420;
+        completion.Height = 140;
+        completion.ItemsSource = new[]
+        {
+            new EditorCompletionRow("CompleteFirst", "first detail", "M", new RelayCommand(() => accepted = 1)),
+            new EditorCompletionRow("CompleteSecond", "second detail", "P", new RelayCommand(() => accepted = 2))
+        };
+        Layout(host);
+        completion.SelectedIndex = 1;
+        var selected = (EditorCompletionRow)completion.SelectedItem!;
+        Check(selected.Label == "CompleteSecond" && ContainsText(completion, selected.Label), "Completion list did not select/render its typed row");
+        Descendants<Button>(completion).Single(button => ReferenceEquals(button.Command, selected.AcceptCommand)).PerformClick();
+        Check(accepted == 2, "Completion row did not execute its exact accept command");
+        RequireRendered(completion);
+    }
+
+    private static void HintScene(EditorTextHint hint, FrameworkElement host)
+    {
+        hint.Width = 420;
+        hint.VerticalAlignment = VerticalAlignment.Top;
+        hint.Segments = new[] { new EditorSignatureSegment("Run(", false), new EditorSignatureSegment("value", true), new EditorSignatureSegment(")", false) };
+        hint.Counter = "1/2";
+        Layout(host);
+        Check(ContainsText(hint, "value") && ContainsText(hint, "1/2"), "Editor signature hint lost its segments or overload counter");
+        hint.Segments = new[] { new EditorSignatureSegment("Run(", false), new EditorSignatureSegment("updated", true), new EditorSignatureSegment(")", false) };
+        hint.Counter = "2/2";
+        Layout(host);
+        Check(ContainsText(hint, "updated") && ContainsText(hint, "2/2") && !ContainsText(hint, "value"), "Editor signature hint did not update its active parameter/counter");
+        RequireRendered(hint);
+    }
+
+    private static void GridViewHeaderScene(FrameworkElement host)
+    {
+        AotTypeRegistry.Register<CatalogRow>();
+        var model = new CatalogRow { Name = "List row" };
+        var column = new GridViewColumn { Header = "Initial header", Width = 320, DisplayMemberBinding = new Binding(nameof(CatalogRow.Name)) };
+        var view = new GridView();
+        view.Columns.Add(column);
+        var list = new ListView { View = view, ItemsSource = new[] { model }, Width = 500, Height = 180 };
+        SetHost(host, list);
+        Layout(host);
+        Check(ContainsText(list, model.Name), "GridView header scene did not bind its real row");
+        column.Header = "Updated header";
+        Layout(host);
+        var header = Descendants<GridViewColumnHeader>(list).Single(value => ReferenceEquals(value.Column, column));
+        Check(header.GetType() == typeof(GridViewColumnHeader) && Equals(header.Content, "Updated header"), "GridView did not regenerate/update its exact typed header");
+        int clicks = 0;
+        header.Click += (_, _) => clicks++;
+        header.PerformClick();
+        Check(clicks == 1, "GridView column header did not deliver its click");
+        model.Name = "Updated list row";
+        Layout(host);
+        Check(ContainsText(list, model.Name), "GridView data row missed its source notification");
+        RequireRendered(header);
+    }
+
+    private static FrameworkElement ExactDescendant(DependencyObject owner, Type requestedType) =>
+        Descendants<FrameworkElement>(owner).FirstOrDefault(element => element.GetType() == requestedType)
+        ?? throw new InvalidOperationException($"Real {owner.GetType().Name} owner did not generate {requestedType.Name}");
+
+    private static void RequireRendered(FrameworkElement actual, Control? templateOwner = null)
+    {
+        Check(actual.Visibility == Visibility.Visible && actual.RenderSize.Width > 0 && actual.RenderSize.Height > 0,
+            $"Populated {actual.GetType().Name} is not visible with a positive rendered size");
+        if ((templateOwner ?? actual as Control) is { } control)
+            Check(control.TemplateRootInternal != null, $"Populated {actual.GetType().Name} lost its real {control.GetType().Name} template");
+        var context = RenderContext.Current ?? throw new InvalidOperationException("Catalog has no active native render context");
+        Check(NativeControlRenderingSmoke.HasInk(NativeControlRenderingSmoke.Capture(actual, context)),
+            $"Populated {actual.GetType().Name} itself produced no native ink");
+    }
+
+    private static bool HasDateTextInk(byte[] pixels)
+    {
+        for (int index = 0; index < pixels.Length; index += 4)
+            if (pixels[index] > 170 && pixels[index + 1] < 100 && pixels[index + 2] > 170 && pixels[index + 3] > 170)
+                return true;
+        return false;
+    }
+
+    private static bool ContainsText(DependencyObject owner, string text) =>
+        Descendants<TextBlock>(owner).Any(block => block.Text == text) || Descendants<AccessText>(owner).Any(block => block.Text == text);
+
+    private static void Key(UIElement target, Key key) =>
+        target.RaiseEvent(new KeyEventArgs(UIElement.KeyDownEvent, key, ModifierKeys.None, true, false, Environment.TickCount) { Source = target });
+
+    private sealed class CatalogRow : INotifyPropertyChanged
+    {
+        private string _name = string.Empty;
+        public string Name { get => _name; set { _name = value; PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Name))); } }
+        public string Code { get; set; } = string.Empty;
+        public CatalogRow[] Children { get; set; } = Array.Empty<CatalogRow>();
+        public event PropertyChangedEventHandler? PropertyChanged;
+    }
+
+    private sealed class PropertyModel : INotifyPropertyChanged
+    {
+        private int _count = 7;
+        public int Count { get => _count; set { _count = value; PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Count))); } }
+        public event PropertyChangedEventHandler? PropertyChanged;
+    }
+}

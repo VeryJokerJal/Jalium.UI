@@ -60,14 +60,14 @@ public sealed class ThreadingDispatcherParityTests
             context.Post(_ => order.Add("background"), null);
             dispatcher.BeginInvoke(WpfPriority.Normal, () => order.Add("normal"));
 
-            // ProcessQueue intentionally bounds a batch to the number of items that
-            // existed when pumping began. The reentrant Normal work consumes the last
-            // slot ahead of Background, which remains correctly ordered for the next batch.
+            // ProcessQueue preserves priority within the entry cohort. Reentrant
+            // work belongs to the next batch, so a chain of Normal callbacks cannot
+            // indefinitely starve the Background work already queued on entry.
             dispatcher.ProcessQueue();
-            Assert.Equal(new[] { "legacy", "normal", "reentrant" }, order);
+            Assert.Equal(new[] { "legacy", "normal", "background" }, order);
 
             dispatcher.ProcessQueue();
-            Assert.Equal(new[] { "legacy", "normal", "reentrant", "background" }, order);
+            Assert.Equal(new[] { "legacy", "normal", "background", "reentrant" }, order);
         });
     }
 

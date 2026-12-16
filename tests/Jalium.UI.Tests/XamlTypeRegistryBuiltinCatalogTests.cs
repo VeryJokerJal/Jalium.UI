@@ -12,8 +12,7 @@ public sealed class XamlTypeRegistryBuiltinCatalogTests
         DynamicallyAccessedMemberTypes.PublicConstructors |
         DynamicallyAccessedMemberTypes.PublicProperties |
         DynamicallyAccessedMemberTypes.PublicFields |
-        DynamicallyAccessedMemberTypes.PublicMethods |
-        DynamicallyAccessedMemberTypes.NonPublicFields;
+        DynamicallyAccessedMemberTypes.PublicMethods;
 
     [Fact]
     public void BuiltinCatalog_MatchesFrozenRevisedReleaseGolden()

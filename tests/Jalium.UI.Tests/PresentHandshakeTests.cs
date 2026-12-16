@@ -339,7 +339,7 @@ public class PresentHandshakeTests
         var result = InvokePrivate(
             window,
             "ApplyRenderTargetResize",
-            400, 300, "test-stage", false);
+            400, 300, "test-stage");
 
         Assert.Equal("Completed", result!.ToString());
         Assert.Equal(0, serialSeenByNativeResize);
@@ -369,7 +369,7 @@ public class PresentHandshakeTests
         var result = InvokePrivate(
             window,
             "ApplyRenderTargetResize",
-            400, 300, "test-stage", false);
+            400, 300, "test-stage");
 
         Assert.Equal("Completed", result!.ToString());
         Assert.Equal(1, serialSeenByNativeResize);
@@ -631,7 +631,6 @@ public class PresentHandshakeTests
         // A resize version above the committed one makes the worker apply the
         // native resize as part of this capture's frame transaction.
         SetCaptureField(cap, "ResizeVersion", 1);
-        SetCaptureField(cap, "RequireNativeSameSize", false);
         return cap;
     }
 

@@ -339,7 +339,11 @@ public sealed class CssMaskTests
         var resolver = new Images(animated: true); var owner = new Border { Background = Brushes.Red };
         Attach(owner, "mask:url('animated.gif') 0 0 / 100% 100% no-repeat;", resolver); Ready(owner);
         var resource = ((CssMaskImages)owner.GetValue(CssMaskProperties.ImagesProperty)!).Resources[0];
-        var bitmap = Assert.IsType<BitmapImage>(resource.Get(CssNode.Get(owner))); var animation = Assert.IsType<AnimatedBitmap>(bitmap.AnimatedSubstitute);
+        var bitmap = Assert.IsType<BitmapImage>(resource.Get(CssNode.Get(owner)));
+        // Preload publishes the static first frame before the worker finishes
+        // decoding the animated substitute. Observe that second publication.
+        PumpUntil(() => bitmap.AnimatedSubstitute is not null);
+        var animation = Assert.IsType<AnimatedBitmap>(bitmap.AnimatedSubstitute);
         animation.Stop();
         try
         {

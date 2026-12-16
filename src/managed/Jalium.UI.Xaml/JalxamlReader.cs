@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Xml;
 
@@ -57,12 +58,12 @@ internal sealed class JalxamlReader : XmlReader, IXmlLineInfo
         public string? Source;
     }
 
-    private sealed class AttrEntry
+    private struct AttrEntry
     {
-        public string LocalName = string.Empty;
-        public string Prefix = string.Empty;
-        public string NamespaceUri = string.Empty;
-        public string Value = string.Empty;
+        public string LocalName;
+        public string Prefix;
+        public string NamespaceUri;
+        public string Value;
         public int LineNumber;
         public int LinePosition;
     }
@@ -70,6 +71,8 @@ internal sealed class JalxamlReader : XmlReader, IXmlLineInfo
     // ─────────────────────────────────────────────────────────────
     // State
     // ─────────────────────────────────────────────────────────────
+
+    private static readonly ConditionalWeakTable<string, List<Event>> s_templateTokens = new();
 
     private readonly string _source;
     private readonly List<Event> _events;
@@ -84,6 +87,16 @@ internal sealed class JalxamlReader : XmlReader, IXmlLineInfo
     // ─────────────────────────────────────────────────────────────
 
     public static new JalxamlReader Create(string jalxaml) => Create(jalxaml, dataResolver: null);
+
+    internal static JalxamlReader CreateForTemplate(string source)
+    {
+        if (source.Contains('@'))
+            return Create(source);
+
+        // Static templates share tokens. Each reader owns its cursor and name table.
+        var events = s_templateTokens.GetValue(source, static markup => new Tokenizer(markup).Tokenize());
+        return new JalxamlReader(source, events);
+    }
 
     /// <summary>
     /// Creates a reader that can resolve names inside <c>@{ }</c> / <c>@foreach</c> / <c>@for</c>
@@ -117,10 +130,14 @@ internal sealed class JalxamlReader : XmlReader, IXmlLineInfo
     }
 
     private JalxamlReader(string source, Func<string, object?>? dataResolver = null)
+        : this(source, new Tokenizer(source, dataResolver).Tokenize())
+    {
+    }
+
+    private JalxamlReader(string source, List<Event> events)
     {
         _source = source;
-        var tokenizer = new Tokenizer(source, dataResolver);
-        _events = tokenizer.Tokenize();
+        _events = events;
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -585,6 +602,9 @@ internal sealed class JalxamlReader : XmlReader, IXmlLineInfo
 
     private sealed class Tokenizer
     {
+        [ThreadStatic]
+        private static List<AttrEntry>? t_attributeBuffer;
+
         // Current source being tokenized. This is mutable so that nested code-block
         // expansions can temporarily swap in an expanded XML string.
         private string _src;
@@ -597,8 +617,10 @@ internal sealed class JalxamlReader : XmlReader, IXmlLineInfo
         // nodes at this depth preserve whitespace instead of being collapsed.
         private readonly Stack<bool> _preserveWhitespace = new();
 
-        // Namespace scope stack: one dictionary per element depth.
+        // Elements share their parent's namespace scope until they declare a namespace.
         private readonly List<Dictionary<string, string>> _nsStack = new();
+        private List<AttrEntry> _attributeBuffer = null!;
+        private Dictionary<string, (string Prefix, string LocalName)>.AlternateLookup<ReadOnlySpan<char>>? _qualifiedNames;
 
         // Events produced
         private readonly List<Event> _events = new();
@@ -622,12 +644,26 @@ internal sealed class JalxamlReader : XmlReader, IXmlLineInfo
 
         public List<Event> Tokenize()
         {
-            TokenizeCurrentSource();
+            var attributes = t_attributeBuffer ?? new List<AttrEntry>();
+            // A Razor expansion can invoke another reader on the same thread.
+            t_attributeBuffer = null;
+            _attributeBuffer = attributes;
+            try
+            {
+                TokenizeCurrentSource();
 
-            // Second pass: any @RenderSection calls that encountered a not-yet-defined
-            // section emitted a <RazorSectionHost> element; now that we've seen the
-            // whole document, attempt to back-fill them for sections defined later.
-            return _events;
+                // Second pass: any @RenderSection calls that encountered a not-yet-defined
+                // section emitted a <RazorSectionHost> element; now that we've seen the
+                // whole document, attempt to back-fill them for sections defined later.
+                return _events;
+            }
+            finally
+            {
+                _attributeBuffer = null!;
+                attributes.Clear();
+                if (attributes.Capacity <= 256)
+                    t_attributeBuffer ??= attributes;
+            }
         }
 
         /// <summary>
@@ -858,9 +894,9 @@ internal sealed class JalxamlReader : XmlReader, IXmlLineInfo
             var (prefix, localName) = ReadQualifiedName();
 
             // Collect attributes
-            var attrs = new List<AttrEntry>();
-            var scopeNs = new Dictionary<string, string>(_nsStack[^1], StringComparer.Ordinal);
-            var scopeAdded = false;
+            var attrs = _attributeBuffer;
+            var inheritedScope = _nsStack[^1];
+            var scopeNs = inheritedScope;
 
             while (_pos < _src.Length)
             {
@@ -886,21 +922,20 @@ internal sealed class JalxamlReader : XmlReader, IXmlLineInfo
                 var value = ReadAttributeValue();
 
                 // xmlns declarations
-                if (attrPrefix == string.Empty && attrLocal == "xmlns")
+                if (attrPrefix == "xmlns" || (attrPrefix == string.Empty && attrLocal == "xmlns"))
                 {
-                    scopeNs[string.Empty] = value;
-                    scopeAdded = true;
-                }
-                else if (attrPrefix == "xmlns")
-                {
-                    scopeNs[attrLocal] = value;
-                    scopeAdded = true;
+                    if (ReferenceEquals(scopeNs, inheritedScope))
+                        scopeNs = new Dictionary<string, string>(inheritedScope, StringComparer.Ordinal);
+
+                    var declaredPrefix = attrPrefix == "xmlns" ? attrLocal : string.Empty;
+                    scopeNs[declaredPrefix] = value;
                 }
 
                 attrs.Add(new AttrEntry
                 {
                     Prefix = attrPrefix,
                     LocalName = attrLocal,
+                    NamespaceUri = string.Empty,
                     Value = value,
                     LineNumber = attrLine,
                     LinePosition = attrCol
@@ -916,22 +951,14 @@ internal sealed class JalxamlReader : XmlReader, IXmlLineInfo
             if (_pos < _src.Length && _src[_pos] == '>')
                 Advance();
 
-            // Resolve attribute namespace URIs now that xmlns decls are known
-            foreach (var a in attrs)
+            // Resolve namespace prefixes in the final array after reading every
+            // declaration on the element. Unprefixed attributes have no namespace.
+            var resolvedAttributes = attrs.Count > 0 ? attrs.ToArray() : null;
+            foreach (ref var attribute in resolvedAttributes.AsSpan())
             {
-                if (a.Prefix == "xmlns" || (a.Prefix == string.Empty && a.LocalName == "xmlns"))
-                {
-                    a.NamespaceUri = string.Empty;
-                }
-                else if (a.Prefix == string.Empty)
-                {
-                    // Unprefixed attributes have no namespace in XML 1.0
-                    a.NamespaceUri = string.Empty;
-                }
-                else
-                {
-                    a.NamespaceUri = scopeNs.TryGetValue(a.Prefix, out var uri) ? uri : string.Empty;
-                }
+                if (attribute.Prefix.Length > 0 && attribute.Prefix != "xmlns" &&
+                    scopeNs.TryGetValue(attribute.Prefix, out var uri))
+                    attribute.NamespaceUri = uri;
             }
 
             // Resolve element namespace
@@ -950,7 +977,7 @@ internal sealed class JalxamlReader : XmlReader, IXmlLineInfo
                 NamespaceUri = elementNs,
                 IsEmptyElement = isEmpty,
                 Depth = _depth,
-                Attributes = attrs.Count > 0 ? attrs.ToArray() : null,
+                Attributes = resolvedAttributes,
                 LineNumber = startLine,
                 LinePosition = startCol,
                 SourceStart = startPos,
@@ -972,6 +999,7 @@ internal sealed class JalxamlReader : XmlReader, IXmlLineInfo
                     break;
                 }
             }
+            attrs.Clear();
 
             if (!isEmpty)
             {
@@ -986,7 +1014,6 @@ internal sealed class JalxamlReader : XmlReader, IXmlLineInfo
                 // For empty elements, matching end is itself
                 elementEvent.MatchingEndIndex = eventIndex;
                 elementEvent.InnerSourceEnd = elementEvent.InnerSourceStart;
-                _ = scopeAdded; // scope dict is only used for attribute resolution here
             }
         }
 
@@ -1079,6 +1106,20 @@ internal sealed class JalxamlReader : XmlReader, IXmlLineInfo
         /// </summary>
         private void ReadTextContent()
         {
+            if (!_preserveWhitespace.Peek())
+            {
+                int whitespaceEnd = _pos;
+                while (whitespaceEnd < _src.Length && char.IsWhiteSpace(_src[whitespaceEnd]))
+                    whitespaceEnd++;
+
+                if (whitespaceEnd > _pos &&
+                    (whitespaceEnd == _src.Length || IsMarkupStart(whitespaceEnd)))
+                {
+                    Advance(whitespaceEnd - _pos);
+                    return;
+                }
+            }
+
             var sb = new StringBuilder();
             var textStartLine = _line;
             var textStartCol = _col;
@@ -1089,12 +1130,8 @@ internal sealed class JalxamlReader : XmlReader, IXmlLineInfo
                 var c = _src[_pos];
 
                 // End of text content — next XML construct starts
-                if (c == '<' && _pos + 1 < _src.Length)
-                {
-                    var next = _src[_pos + 1];
-                    if (next == '/' || next == '!' || next == '?' || IsNameStartChar(next))
-                        break;
-                }
+                if (c == '<' && IsMarkupStart(_pos))
+                    break;
 
                 // Razor directive handling
                 if (c == '@' && _pos + 1 < _src.Length)
@@ -1182,6 +1219,15 @@ internal sealed class JalxamlReader : XmlReader, IXmlLineInfo
             }
 
             FlushText(sb, ref textStartLine, ref textStartCol, ref textStartPos);
+        }
+
+        private bool IsMarkupStart(int position)
+        {
+            if (position + 1 >= _src.Length || _src[position] != '<')
+                return false;
+
+            char next = _src[position + 1];
+            return next == '/' || next == '!' || next == '?' || IsNameStartChar(next);
         }
 
         /// <summary>
@@ -1716,10 +1762,23 @@ internal sealed class JalxamlReader : XmlReader, IXmlLineInfo
             while (_pos < _src.Length && IsNameChar(_src[_pos]))
                 Advance();
 
-            var name = _src[nameStart.._pos];
+            var name = _src.AsSpan(nameStart, _pos - nameStart);
+
+            // Repeated names are more common across elements than among the
+            // attributes of one element. Keep short fragments on the direct path.
+            if (_qualifiedNames is null && _events.Count >= 16)
+                _qualifiedNames = new Dictionary<string, (string Prefix, string LocalName)>(StringComparer.Ordinal)
+                    .GetAlternateLookup<ReadOnlySpan<char>>();
+
+            if (_qualifiedNames is { } names && names.TryGetValue(name, out var cached))
+                return cached;
+
             var colonIdx = name.IndexOf(':');
-            if (colonIdx < 0) return (string.Empty, name);
-            return (name[..colonIdx], name[(colonIdx + 1)..]);
+            var parts = colonIdx < 0 ? (string.Empty, name.ToString())
+                : (name[..colonIdx].ToString(), name[(colonIdx + 1)..].ToString());
+            if (_qualifiedNames is { } cache && cache.Dictionary.Count < 64)
+                cache.Dictionary.Add(colonIdx < 0 ? parts.Item2 : name.ToString(), parts);
+            return parts;
         }
 
         private string ReadAttributeValue()
@@ -1728,19 +1787,28 @@ internal sealed class JalxamlReader : XmlReader, IXmlLineInfo
             var quote = _src[_pos];
             if (quote != '"' && quote != '\'') return string.Empty;
             Advance();
-            var valueStart = _pos;
-            var sb = new StringBuilder();
+            var fragmentStart = _pos;
+            StringBuilder? decoded = null;
             while (_pos < _src.Length && _src[_pos] != quote)
             {
-                if (_src[_pos] == '&')
+                if (_src[_pos] != '&')
                 {
-                    if (TryReadEntity(sb)) continue;
+                    Advance();
+                    continue;
                 }
-                sb.Append(_src[_pos]);
-                Advance();
+
+                decoded ??= new StringBuilder();
+                decoded.Append(_src.AsSpan(fragmentStart, _pos - fragmentStart));
+                if (!TryReadEntity(decoded))
+                {
+                    decoded.Append('&');
+                    Advance();
+                }
+                fragmentStart = _pos;
             }
+            var tail = _src.AsSpan(fragmentStart, _pos - fragmentStart);
             if (_pos < _src.Length) Advance(); // closing quote
-            return sb.ToString();
+            return decoded is null ? tail.ToString() : decoded.Append(tail).ToString();
         }
 
         /// <summary>

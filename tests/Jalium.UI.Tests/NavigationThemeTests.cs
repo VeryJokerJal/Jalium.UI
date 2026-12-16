@@ -3,6 +3,7 @@ using Jalium.UI;
 using Jalium.UI.Controls;
 using Jalium.UI.Controls.Themes;
 using Jalium.UI.Markup;
+using Jalium.UI.Media;
 
 namespace Jalium.UI.Tests;
 
@@ -83,7 +84,7 @@ public class NavigationThemeTests
     }
 
     [Fact]
-    public void NavigationViewItemResolvers_ShouldUseThemeResources()
+    public void NavigationViewItemTemplates_ShouldUseLiveThemeResources()
     {
         ResetApplicationState();
         var app = new Application();
@@ -92,17 +93,28 @@ public class NavigationThemeTests
         {
             var header = new NavigationViewItemHeader { Content = "Header" };
             var separator = new NavigationViewItemSeparator();
+            var host = new StackPanel();
+            host.Children.Add(header);
+            host.Children.Add(separator);
+            host.Measure(new Size(320, 100));
+            host.Arrange(new Rect(0, 0, 320, 100));
+            host.UpdateLayout();
 
-            var foregroundMethod = typeof(NavigationViewItemHeader).GetMethod("ResolveForegroundBrush",
-                BindingFlags.Instance | BindingFlags.NonPublic);
-            var backgroundMethod = typeof(NavigationViewItemSeparator).GetMethod("ResolveBackgroundBrush",
-                BindingFlags.Instance | BindingFlags.NonPublic);
+            // These controls now paint through their authored templates. The
+            // resource identity must reach the live control and template part.
+            var separatorChrome = Assert.IsType<Border>(separator.TemplateRootInternal);
+            Assert.Same(app.Resources["TextSecondary"], header.Foreground);
+            Assert.Same(app.Resources["ControlBorder"], separator.Background);
+            Assert.Same(separator.Background, separatorChrome.Background);
 
-            Assert.NotNull(foregroundMethod);
-            Assert.NotNull(backgroundMethod);
-
-            Assert.Same(app.Resources["TextSecondary"], foregroundMethod!.Invoke(header, null));
-            Assert.Same(app.Resources["ControlBorder"], backgroundMethod!.Invoke(separator, null));
+            var headingInk = new SolidColorBrush(Colors.Red);
+            var separatorInk = new SolidColorBrush(Colors.Blue);
+            app.Resources["TextSecondary"] = headingInk;
+            app.Resources["ControlBorder"] = separatorInk;
+            host.UpdateLayout();
+            Assert.Same(headingInk, header.Foreground);
+            Assert.Same(separatorInk, separator.Background);
+            Assert.Same(separatorInk, separatorChrome.Background);
         }
         finally
         {

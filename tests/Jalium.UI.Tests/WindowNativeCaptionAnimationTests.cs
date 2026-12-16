@@ -24,9 +24,12 @@ public sealed class WindowNativeCaptionAnimationTests
             {
                 _ = Win32Methods.SendMessage(window.Handle, 0x0214 /* WM_SIZING */, edge, 0);
                 Assert.Equal((nint)edge, GetResizeEdge(window.Handle, "Jalium.UI.LiveResizeEdge"));
+                nint captionHeight = edge == 1 ? 0 : (int)Math.Ceiling(window.TitleBarHeight * window.DpiScale);
+                Assert.Equal(captionHeight, GetResizeEdge(window.Handle, "Jalium.UI.LiveResizeCaptionHeight"));
             }
             window.WindowState = WindowState.Maximized;
             Assert.Equal(0, GetResizeEdge(window.Handle, "Jalium.UI.LiveResizeEdge"));
+            Assert.Equal(0, GetResizeEdge(window.Handle, "Jalium.UI.LiveResizeCaptionHeight"));
             window.WindowState = WindowState.Normal;
             EnterInteractiveMode(window, false);
             _ = Win32Methods.SendMessage(window.Handle, 0x0214, 4, 0);

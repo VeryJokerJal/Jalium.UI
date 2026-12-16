@@ -214,6 +214,11 @@ public partial class TextBlock
                 }
                 if (overflow) overflowingToken = true;
             }
+            // An overflowing, unbreakable token can terminate immediately before
+            // an explicit break. The break belongs to that same line even when
+            // the token exceeds the available width; do not emit an extra empty
+            // line when the next iteration starts at the break.
+            if (end < limit && units[end].HardBreak) hardBreak = true;
             FloatsAt(end);
             var consumed = hardBreak ? end + 1 : end;
             var visibleEnd = end;

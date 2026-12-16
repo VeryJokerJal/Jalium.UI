@@ -154,6 +154,7 @@ public partial class TextBlock
         internal double TextX, TextY, TabOrigin, Left, Right, MarginLeft, MarginRight;
         internal double OuterLeft, OuterRight, FlowLeft, FlowRight, MetricTop;
         internal double InitialAdvance, InitialShiftX;
+        internal double TrailingLetterSpacing;
         // Hanging characters retain their source and physical inline box. Only
         // the paragraph's fitting/alignment advance excludes this amount.
         internal double HangingWhitespace;
@@ -165,8 +166,10 @@ public partial class TextBlock
         internal bool First, Last;
         internal bool HasLeftEdge => Source.Clone || (Source.RightToLeft ? Last : First);
         internal bool HasRightEdge => Source.Clone || (Source.RightToLeft ? First : Last);
-        internal double BoxWidth => Line.Width + Line.StartPadding + Line.EndPadding + Left + Right;
-        internal double Width => BoxWidth + OuterLeft + OuterRight + InitialAdvance;
+        // Negative tracking reduces the paragraph advance without clipping
+        // glyph ink to a shortened source box.
+        internal double BoxWidth => Line.Width + Line.StartPadding + Line.EndPadding + Left + Right + Math.Max(0, TrailingLetterSpacing);
+        internal double Width => BoxWidth + OuterLeft + OuterRight + InitialAdvance + Math.Min(0, TrailingLetterSpacing);
     }
 
     private sealed class CssInlineSource(UIElement element, TextBlock? text, bool anonymous, Thickness insets, Thickness margin)
@@ -982,6 +985,7 @@ public partial class TextBlock
                     LogicalRect = new(fragment.Rect.X - union.X, fragment.Rect.Y - union.Y, fragment.Rect.Width, fragment.Rect.Height),
                     TabOrigin = fragment.TabOrigin, Left = fragment.Left, Right = fragment.Right,
                     MarginLeft = fragment.MarginLeft, MarginRight = fragment.MarginRight,
+                    TrailingLetterSpacing = fragment.TrailingLetterSpacing,
                     First = fragment.First, Last = fragment.Last,
                     Justification = fragment.Justification,
                     Shape = fragment.Shape,

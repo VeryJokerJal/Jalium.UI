@@ -866,39 +866,16 @@ public class NumberBox : TextBoxBase, IImeSupport
         if (IsReadOnly || string.IsNullOrEmpty(textToInsert))
             return;
 
-        // Filter to only allow valid numeric characters
-        var filteredText = FilterNumericInput(textToInsert);
-        if (string.IsNullOrEmpty(filteredText))
-            return;
-
-        PushUndo();
-
-        // Delete selection if any
-        if (_selectionLength > 0)
-        {
-            DeleteSelectionInternal();
-        }
-
-        // Ensure caret is within bounds
-        if (_caretIndex < 0) _caretIndex = 0;
-        if (_caretIndex > _text.Length) _caretIndex = _text.Length;
-
-        // Insert text
-        DisplayText = _text.Substring(0, _caretIndex) + filteredText + _text.Substring(_caretIndex);
-        _caretIndex += filteredText.Length;
-
-        ResetCaretBlink();
-        EnsureCaretVisible();
-        InvalidateVisual();
+        int start = Math.Clamp(_selectionLength > 0 ? _selectionStart : _caretIndex, 0, _text.Length);
+        int length = Math.Clamp(_selectionLength, 0, _text.Length - start);
+        ((IImeSupport)this).TryReplaceImeText(start, length, textToInsert);
     }
 
-    private string FilterNumericInput(string input, string? retainedText = null, int? insertionIndex = null)
+    private string FilterNumericInput(string input, string retainedText, int insertionIndex)
     {
         var result = new System.Text.StringBuilder();
         var decimalSeparator = CultureInfo.CurrentCulture.NumberFormat.NumberDecimalSeparator[0];
         var negativeSeparator = CultureInfo.CurrentCulture.NumberFormat.NegativeSign[0];
-        retainedText ??= _text;
-        int index = insertionIndex ?? _caretIndex;
         bool hasDecimal = retainedText.Contains(decimalSeparator) || retainedText.Contains('.');
         bool hasSign = retainedText.StartsWith(negativeSeparator.ToString()) || retainedText.StartsWith("-", StringComparison.Ordinal);
 
@@ -920,7 +897,7 @@ public class NumberBox : TextBoxBase, IImeSupport
             else if (c == negativeSeparator || c == '-')
             {
                 // Only allow negative sign at the beginning
-                if (index == 0 && result.Length == 0 && !hasSign)
+                if (insertionIndex == 0 && result.Length == 0 && !hasSign)
                 {
                     result.Append(negativeSeparator);
                     hasSign = true;
@@ -1677,17 +1654,9 @@ public class NumberBox : TextBoxBase, IImeSupport
     public void OnImeCompositionStart()
     {
         _isImeComposing = true;
-        _imeCompositionStart = _caretIndex;
+        _imeCompositionStart = _selectionLength > 0 ? _selectionStart : _caretIndex;
         _imeCompositionString = string.Empty;
         _imeCompositionCursor = 0;
-
-        if (OperatingSystem.IsMacOS())
-            _imeCompositionStart = _selectionLength > 0 ? _selectionStart : _caretIndex;
-        else if (_selectionLength > 0)
-        {
-            DeleteSelection();
-            _imeCompositionStart = _caretIndex;
-        }
 
         InvalidateVisual();
     }
@@ -1703,6 +1672,7 @@ public class NumberBox : TextBoxBase, IImeSupport
     /// <inheritdoc />
     public void OnImeCompositionEnd(string? resultString)
     {
+        ImeTextGeometry.ClearCompositionLayout(this);
         _isImeComposing = false;
         _imeCompositionString = string.Empty;
         _imeCompositionCursor = 0;

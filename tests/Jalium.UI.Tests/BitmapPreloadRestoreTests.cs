@@ -3,7 +3,7 @@ using Jalium.UI.Media.Imaging;
 namespace Jalium.UI.Tests;
 
 [Collection("Application")]
-public sealed class BitmapPreloadRestoreTests
+public sealed class BitmapPreloadRestoreTests : ImageDecoderTestBase
 {
     [Fact]
     public async Task ReclaimedEagerPreloadsShareAnOffThreadRestore()

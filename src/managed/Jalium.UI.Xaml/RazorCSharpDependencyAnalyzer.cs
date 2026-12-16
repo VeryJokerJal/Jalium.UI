@@ -10,26 +10,11 @@ namespace Jalium.UI.Markup;
 /// Roslyn-based dependency analyzer. Only referenced when <see cref="RazorScriptingFeature.IsSupported"/>
 /// is true — ILC will trim this entire class (and transitively all Roslyn types) when the feature
 /// switch is set to false.
-/// The actual implementation lives in <c>RazorRoslynScriptCompiler.cs</c> to isolate Roslyn usings.
-/// This partial declaration exposes the <see cref="GetRootIdentifier"/> helper which does NOT
-/// depend on Roslyn and is used by non-Roslyn code paths.
+/// Shared path-only helpers live in <see cref="RazorDependencyPath"/>, so the
+/// lightweight path never initializes this class's Roslyn parse options.
 /// </summary>
 internal static partial class RazorCSharpDependencyAnalyzer
 {
-    internal static string GetRootIdentifier(string path)
-    {
-        var dotIndex = path.IndexOf('.');
-        var bracketIndex = path.IndexOf('[');
-        if (dotIndex < 0)
-            return bracketIndex < 0 ? path : path[..bracketIndex];
-
-        if (bracketIndex < 0)
-            return path[..dotIndex];
-
-        var endIndex = Math.Min(dotIndex, bracketIndex);
-        return path[..endIndex];
-    }
-
     // --- from RazorRoslynScriptCompiler.cs ---
     private static readonly CSharpParseOptions ScriptParseOptions = CSharpParseOptions.Default.WithKind(SourceCodeKind.Script);
 
@@ -97,7 +82,7 @@ internal static partial class RazorCSharpDependencyAnalyzer
         var declaredIdentifiers = CollectDeclaredIdentifiers(root);
         var dependencies = CollectDependencies(root, declaredIdentifiers);
         var rootIdentifiers = dependencies
-            .Select(GetRootIdentifier)
+            .Select(RazorDependencyPath.GetRootIdentifier)
             .Where(static value => !string.IsNullOrWhiteSpace(value))
             .Distinct(StringComparer.Ordinal)
             .OrderBy(static value => value, StringComparer.Ordinal)

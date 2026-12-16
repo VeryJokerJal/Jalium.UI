@@ -5,6 +5,7 @@ using Jalium.UI.Media;
 using Jalium.UI.Media.Rendering;
 using Jalium.UI.Media.Imaging;
 using Jalium.UI.Styling;
+using System.Diagnostics;
 using System.Reflection;
 
 namespace Jalium.UI.Tests;
@@ -12,6 +13,8 @@ namespace Jalium.UI.Tests;
 [Collection("Application")]
 public sealed class CssBackgroundLayerNativeTests
 {
+    public CssBackgroundLayerNativeTests() => ScrollBarTemplateTestHelper.Register();
+
     [RequiresWindowsBackendFact(RenderBackend.Software)]
     public void Software_TransparentImageCompositesOverColor() => Verify(RenderBackend.Software);
 
@@ -30,11 +33,19 @@ public sealed class CssBackgroundLayerNativeTests
         using var drawing = new RenderTargetDrawingContext(target, context);
 
         byte[] Render(FrameworkElement element, string style, bool recorded = false,
-            FrameworkElement? renderRoot = null, Action<FrameworkElement>? beforeDraw = null)
+            FrameworkElement? renderRoot = null, Action<FrameworkElement>? beforeDraw = null,
+            double surfaceHeight = 40)
         {
             Css.SetStyle(element, style);
             var root = renderRoot ?? element;
-            CssBorderRadiusTests.Layout(root, 80, 40);
+            // Pixel probes below address this finite surface. Authored theme
+            // Height/HorizontalAlignment values must not silently resize it.
+            root.Width = 80;
+            root.Height = surfaceHeight;
+            CssBorderRadiusTests.Layout(root, 80, surfaceHeight);
+            Assert.True(root.RenderSize == new Size(80, surfaceHeight),
+                $"{backend} {element.GetType().Name} recorded={recorded}: expected 80x{surfaceHeight} surface, got {root.RenderSize}");
+            SettleBackgroundTransitions(root);
             beforeDraw?.Invoke(element);
             target.SetFullInvalidation();
             var deadline = Environment.TickCount64 + 2000;
@@ -138,7 +149,7 @@ public sealed class CssBackgroundLayerNativeTests
         }
 
         const string directControlBackgroundStyle =
-            "border:4px solid transparent;padding:3px;background-color:blue;" +
+            "border:4px solid transparent;border-radius:0;padding:3px;background-color:blue;" +
             "background-image:linear-gradient(to right,red,lime);" +
             "background-size:20px 10px;background-position:right bottom;" +
             "background-repeat:no-repeat;background-origin:content-box;" +
@@ -159,15 +170,20 @@ public sealed class CssBackgroundLayerNativeTests
                 $"{backend} recorded={recorded}: ScrollBar background escaped radius");
             Assert.True(Channel(roundedBar, 80, 39, 0) > 245);
 
-            var statusBarPixels = Render(new StatusBar(), directControlBackgroundStyle, recorded);
+            // The authored theme has Height=26. These pixel coordinates test an
+            // 80x40 background surface, so request that size explicitly.
+            var statusBar = new StatusBar { Width = 80, Height = 40 };
+            var statusBarPixels = Render(statusBar, directControlBackgroundStyle, recorded,
+                beforeDraw: element => Assert.Equal(new Size(80, 40), element.RenderSize));
             Assert.True(Channel(statusBarPixels, 45, 50, 0) < 8,
                 $"{backend} recorded={recorded}: StatusBar background escaped content box");
             Assert.True(Channel(statusBarPixels, 50, 50, 0) > 245);
             Assert.True(Channel(statusBarPixels, 100, 59, 2) > 100);
             Assert.True(Channel(statusBarPixels, 110, 59, 1) > 100);
 
-            var roundedStatusBar = Render(new StatusBar(),
-                "border-radius:50%;background-color:blue", recorded);
+            var roundedStatusBar = Render(new StatusBar { Width = 80, Height = 40 },
+                "border-radius:50%;background-color:blue", recorded,
+                beforeDraw: element => Assert.Equal(new Size(80, 40), element.RenderSize));
             Assert.True(Channel(roundedStatusBar, 41, 31, 0) < 8,
                 $"{backend} recorded={recorded}: StatusBar background escaped radius");
             Assert.True(Channel(roundedStatusBar, 80, 50, 0) > 245);
@@ -250,6 +266,9 @@ public sealed class CssBackgroundLayerNativeTests
 
             TimePicker DirectTimePicker() => new()
             {
+                // The default theme requests at least 150px; this deliberately
+                // small background-paint surface is 80px wide.
+                MinWidth = 0,
                 Foreground = Brushes.Transparent,
                 PlaceholderText = string.Empty,
             };
@@ -271,6 +290,7 @@ public sealed class CssBackgroundLayerNativeTests
                 IsColorSpectrumVisible = false,
                 IsColorSliderVisible = false,
                 IsColorPreviewVisible = false,
+                IsHexInputVisible = false,
             };
             var colorPickerPixels = Render(DirectColorPicker(), directControlBackgroundStyle, recorded);
             Assert.True(Channel(colorPickerPixels, 45, 50, 0) < 8,
@@ -336,18 +356,24 @@ public sealed class CssBackgroundLayerNativeTests
                          new ToggleMenuFlyoutItem { Width = 80, Height = 40 },
                      })
             {
-                var menuPixels = Render(menuControl, directControlBackgroundStyle, recorded);
-                Assert.True(Channel(menuPixels, 45, 50, 0) < 8,
+                // CommandBar has MinHeight=48; flyout content has a 34px minimum
+                // plus this scenario's two 7px border/padding insets. Keep those
+                // real theme minima and use a 48px surface for this control family.
+                const int menuHeight = 48, menuCenterY = 30 + menuHeight / 2;
+                const int gradientSampleY = 30 + menuHeight - 7 - 4;
+                var menuPixels = Render(menuControl, directControlBackgroundStyle, recorded,
+                    surfaceHeight: menuHeight);
+                Assert.True(Channel(menuPixels, 45, menuCenterY, 0) < 8,
                     $"{backend} {menuControl.GetType().Name} recorded={recorded}: background escaped content box");
-                Assert.True(Channel(menuPixels, 50, 50, 0) > 245);
-                Assert.True(Channel(menuPixels, 100, 59, 2) > 100);
-                Assert.True(Channel(menuPixels, 110, 59, 1) > 100);
+                Assert.True(Channel(menuPixels, 50, menuCenterY, 0) > 245);
+                Assert.True(Channel(menuPixels, 100, gradientSampleY, 2) > 100);
+                Assert.True(Channel(menuPixels, 110, gradientSampleY, 1) > 100);
 
                 var radiusPixels = Render(menuControl,
-                    "border-radius:50%;background-color:blue", recorded);
+                    "border-radius:50%;background-color:blue", recorded, surfaceHeight: menuHeight);
                 Assert.True(Channel(radiusPixels, 41, 31, 0) < 8,
                     $"{backend} {menuControl.GetType().Name} recorded={recorded}: background escaped radius");
-                Assert.True(Channel(radiusPixels, 80, 50, 0) > 245);
+                Assert.True(Channel(radiusPixels, 80, menuCenterY, 0) > 245);
             }
 
             foreach (Control separator in new Control[]
@@ -696,6 +722,51 @@ public sealed class CssBackgroundLayerNativeTests
         Assert.True(Channel(local, 80, 50, 1) > 100 &&
                     Channel(local, 80, 50, 2) < 8,
             $"{backend}: CSS background layers displaced a native local brush");
+    }
+
+    private static void SettleBackgroundTransitions(FrameworkElement root)
+    {
+        var properties = new List<(UIElement Element, DependencyProperty Property)>();
+        Visit(root);
+        if (!properties.Any(pair => pair.Element.HasAutomaticTransition(pair.Property))) return;
+
+        // Offscreen painting does not pump the composition clock. Advance its
+        // real timestamps past the declared durations, including a child chrome
+        // transition started by a parent template-binding update.
+        var timestamp = Stopwatch.GetTimestamp();
+        Jalium.UI.Animation.AnimationManager.ProcessFrame(timestamp);
+        for (int wave = 0; wave <= properties.Count; wave++)
+        {
+            var active = properties.Where(pair => pair.Element.HasAutomaticTransition(pair.Property)).ToArray();
+            if (active.Length == 0) break;
+            var seconds = active.Max(pair => pair.Element.TransitionDuration.HasTimeSpan
+                ? pair.Element.TransitionDuration.TimeSpan.TotalSeconds : 1);
+            timestamp += (long)((seconds + 0.01) * Stopwatch.Frequency);
+            Jalium.UI.Animation.AnimationManager.ProcessFrame(timestamp);
+        }
+        foreach (var pair in properties)
+            Assert.False(pair.Element.HasAutomaticTransition(pair.Property),
+                $"{pair.Element.GetType().Name}.{pair.Property.Name} did not settle after its declared transition duration");
+
+        void Visit(DependencyObject node)
+        {
+            if (node is Border border)
+            {
+                properties.Add((border, Border.BackgroundProperty));
+                properties.Add((border, Border.BorderBrushProperty));
+            }
+            else if (node is Control control)
+            {
+                properties.Add((control, Control.BackgroundProperty));
+                properties.Add((control, Control.BorderBrushProperty));
+            }
+            else if (node is Panel panel)
+                properties.Add((panel, Panel.BackgroundProperty));
+            else if (node is TextBlock text)
+                properties.Add((text, TextBlock.BackgroundProperty));
+            for (int index = 0; index < VisualTreeHelper.GetChildrenCount(node); index++)
+                if (VisualTreeHelper.GetChild(node, index) is { } child) Visit(child);
+        }
     }
 
     private static void ResetTheme()

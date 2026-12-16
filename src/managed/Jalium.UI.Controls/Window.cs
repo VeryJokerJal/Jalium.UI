@@ -527,6 +527,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     // millisecond, so startup can prove that the hidden first-frame render
     // populated the swap chain before making the native window visible.
     private long _successfulPresentCount;
+    internal long SuccessfulPresentCount => Interlocked.Read(ref _successfulPresentCount);
     private long _lastSuccessfulPresentTickMs;
     private long _lastBackendReclaimedPresentCount = -1;
 
@@ -916,6 +917,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     private int _appliedDwmTopMarginPhysical = -1;
     private bool _attemptedAutoWindowIcon;
     private bool _contentRendered;
+    private int _startupFramesTraced;
     private bool _isSyncingPosition;
     private Rect _restoreBounds;
     // Pre-fullscreen snapshot: bounds (screen px), WS style, and WindowState to restore.
@@ -6304,7 +6306,6 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         }
 
         _hasPendingResize = false;
-        _pendingResizeRequiresNativeSameSize = false;
         ClearPendingRenderThreadCapture();
 
         // Android currently renders inline, but retain a hard join boundary in
@@ -7490,6 +7491,10 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             }
         }
 
+        using var renderTargetSetup = StartupDiagnostics.Begin(
+            "Window.RenderTargetSetup",
+            blocksUiThread: true);
+
         // Set D2D DPI so DIP coordinates map correctly to physical pixels
         float dpi = (float)(_dpiScale * 96.0);
         RenderTarget?.SetDpi(dpi, dpi);
@@ -7549,6 +7554,10 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     /// </summary>
     private RenderTarget CreateRenderTargetForPlatform(RenderContext context, int width, int height)
     {
+        using var platformTargetCreation = StartupDiagnostics.Begin(
+            "Window.PlatformRenderTargetCreate",
+            blocksUiThread: true);
+
         if (_platformWindow != null)
         {
             var surface = _platformWindow.GetSurface();
@@ -7557,8 +7566,15 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
         if (PlatformFactory.IsWindows && context.Backend == RenderBackend.D3D12)
         {
-            Dispatcher.CoreDispatcher.EnsureWindowsCompositionQueue();
-            var target = context.CreateRenderTargetForComposition(Handle, width, height);
+            using (StartupDiagnostics.Begin("Window.CompositionQueue", blocksUiThread: true))
+            {
+                Dispatcher.CoreDispatcher.EnsureWindowsCompositionQueue();
+            }
+            RenderTarget target;
+            using (StartupDiagnostics.Begin("Window.NativeRenderTargetCreate", blocksUiThread: true))
+            {
+                target = context.CreateRenderTargetForComposition(Handle, width, height);
+            }
             _preserveGdiPresentation |= ShouldPreserveGdiPresentation(
                 true, context.Backend, RenderContext.IsBackendSelectionAutomatic(context));
             return target;
@@ -8939,11 +8955,9 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
                 case WM_WINDOWPOSCHANGED:
                     // DefWindowProc translates this sent message into WM_SIZE.
-                    // Keep the matching D3D12 viewport change queued until this
-                    // outer SetWindowPos transaction has returned. Committing a
-                    // DComp child offset from the nested WM_SIZE lets DWM observe
-                    // the temporary full-window NC coordinate space and shifts
-                    // the frame by the side-border width for one refresh.
+                    // Let the outer SetWindowPos transaction finish before
+                    // applying the viewport. The compositor keeps displaying
+                    // the previous frame while the client bounds settle.
                     window._insideWindowPosChanged = true;
                     try
                     {
@@ -9109,7 +9123,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                 case WM_ENTERSIZEMOVE:
                     window.BeginLiveResizeCaptionSuppression();
                     window._isSizing = true;
-                    window.PrepareLiveResize();
+                    window.PrepareLiveResizeBackground();
                     // Disable VSync during resize for faster frame updates.
                     // FIX #2: drain the render thread around the swap-chain param
                     // change — Present is not safe against a concurrent sync-interval
@@ -9546,7 +9560,6 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     private int _pendingResizeWidth;
     private int _pendingResizeHeight;
     private long _pendingResizeVersion;
-    private bool _pendingResizeRequiresNativeSameSize;
     private int _latestPhysicalClientWidth;
     private int _latestPhysicalClientHeight;
     private Size? _lastAcceptedClientSize;
@@ -9572,12 +9585,10 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
     private void QueueLatestRenderTargetResize(
         int physicalWidth,
-        int physicalHeight,
-        bool requireNativeSameSize)
+        int physicalHeight)
     {
         _pendingResizeWidth = physicalWidth;
         _pendingResizeHeight = physicalHeight;
-        _pendingResizeRequiresNativeSameSize |= requireNativeSameSize;
         unchecked { _pendingResizeVersion++; }
         _hasPendingResize = true;
 
@@ -9602,7 +9613,6 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         }
 
         _hasPendingResize = false;
-        _pendingResizeRequiresNativeSameSize = false;
     }
 
     private void TryResizeRenderTarget(int physicalWidth, int physicalHeight, string stage)
@@ -9615,10 +9625,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         // inside an existing reserved allocation; the normal HWND target coalesces
         // ResizeBuffers to a safe frame boundary like the other native-window
         // backends.
-        QueueLatestRenderTargetResize(
-            physicalWidth,
-            physicalHeight,
-            stage is "EnterSizeMove" or "ExitSizeMove");
+        QueueLatestRenderTargetResize(physicalWidth, physicalHeight);
 
         // The render worker owns the D3D12 target for its entire lifetime. Keep
         // WM_SIZE fully real-time (managed Width/Height and layout are already
@@ -9673,13 +9680,8 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         int w = _pendingResizeWidth;
         int h = _pendingResizeHeight;
         long version = _pendingResizeVersion;
-        bool requireNativeSameSize = _pendingResizeRequiresNativeSameSize;
         if (ResizeTraceEnabled) Debug.WriteLine($"[resize-trace] FLUSH {w}x{h}");
-        var result = ApplyRenderTargetResize(
-            w,
-            h,
-            requireNativeSameSize ? "SynchronizedResize" : "PendingResize",
-            requireNativeSameSize);
+        var result = ApplyRenderTargetResize(w, h, "PendingResize");
 
         if (result == RenderTargetResizeCommitResult.Deferred)
         {
@@ -9695,7 +9697,6 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         if (_hasPendingResize && _pendingResizeVersion == version)
         {
             _hasPendingResize = false;
-            _pendingResizeRequiresNativeSameSize = false;
         }
 
         if (result == RenderTargetResizeCommitResult.Completed)
@@ -9710,8 +9711,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     private RenderTargetResizeCommitResult ApplyRenderTargetResize(
         int physicalWidth,
         int physicalHeight,
-        string stage,
-        bool requireNativeSameSize)
+        string stage)
     {
         var renderTarget = RenderTarget;
         if (renderTarget == null || !renderTarget.IsValid)
@@ -9729,7 +9729,6 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         // backends whose size is already authoritative. Vulkan owns this guard
         // natively because an OUT_OF_DATE WSI can require a same-size rebuild.
         if (renderTarget.Backend != RenderBackend.Vulkan &&
-            !requireNativeSameSize &&
             renderTarget.Width == physicalWidth && renderTarget.Height == physicalHeight)
         {
             if (ResizeTraceEnabled) Debug.WriteLine($"[resize-trace] SKIP-SAME-SIZE {physicalWidth}x{physicalHeight} stage={stage}");
@@ -10988,7 +10987,6 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         public int PhysicalWidth;
         public int PhysicalHeight;
         public long ResizeVersion;
-        public bool RequireNativeSameSize;
         public bool SimplifyEffects;
         public RenderCaptureScheduler? Scheduler;
         public long SchedulerTicket;
@@ -11034,8 +11032,6 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     // UI-owned pending resize fields are cleared only after observing this ack,
     // so a later animation capture cannot overwrite and lose an unconsumed resize.
     private long _rtCommittedResizeVersion;
-    // Published only after EndDraw succeeds, including its composition placement.
-    private long _rtPresentedResizeVersion;
     private bool _renderThreadDisabledForSchemaGap;  // latched after un-recordable content; do not resurrect the render thread on RT recreate
     // Serializes every direct native draw session that can run outside the UI
     // render lifecycle. In particular, the pre-show background frame and the
@@ -11574,8 +11570,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         if (cap.ResizeVersion != 0 &&
             cap.ResizeVersion > Interlocked.Read(ref _rtCommittedResizeVersion))
         {
-            bool needsNativeResize = cap.RequireNativeSameSize ||
-                rt.Width != cap.PhysicalWidth ||
+            bool needsNativeResize = rt.Width != cap.PhysicalWidth ||
                 rt.Height != cap.PhysicalHeight;
             if (needsNativeResize)
             {
@@ -11676,8 +11671,6 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                         cap.RecordedTimestampTicks - cap.UiStartedTimestampTicks,
                         Stopwatch.GetTimestamp() - replayTimestampTicks,
                         Stopwatch.Frequency, CompositionTarget.RefreshRate);
-                Interlocked.Exchange(ref _rtPresentedResizeVersion,
-                    Interlocked.Read(ref _rtCommittedResizeVersion));
                 RecordSuccessfulPresent();
                 // Interlocked + plain bool store — safe from this worker (see
                 // ResetEndDrawInvalidStateTracking for the ordering argument).
@@ -11708,6 +11701,8 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                     beginBlockingWaitNs = gpuStats.FrameWaitableWaitNs +
                         gpuStats.FrameGpuWaitNs;
                     presentBlockNs = gpuStats.PresentBlockNs;
+                    _rtPipelineTrace?.MarkNativeTimings(cap.SchedulerTicket, gpuStats.FrameWaitableWaitNs,
+                        gpuStats.FrameGpuWaitNs, presentBlockNs);
                     if (publishWorkerDiagnostics)
                     {
                         Jalium.UI.Diagnostics.RenderDiagnostics.PublishGpuSnapshot(
@@ -11924,8 +11919,6 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         int capturePhysicalHeight = captureHasPendingResize
             ? _pendingResizeHeight
             : renderTarget.Height;
-        bool captureRequiresNativeSameSize = captureHasPendingResize &&
-            _pendingResizeRequiresNativeSameSize;
         bool captureSimplifiesEffects = _isSizing;
 
         var host = Visual.RenderCacheHost;
@@ -12020,7 +12013,6 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                 PhysicalWidth = capturePhysicalWidth,
                 PhysicalHeight = capturePhysicalHeight,
                 ResizeVersion = captureHasPendingResize ? captureResizeVersion : 0,
-                RequireNativeSameSize = captureRequiresNativeSameSize,
                 SimplifyEffects = captureSimplifiesEffects,
                 HudLayoutMs = hudLayoutMs,
                 HudRecordMs = hudRecordMs,
@@ -12549,6 +12541,11 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             ClearRenderFlag(RenderRequestsDuringFrame);
             frameLifecycleGeneration = _renderLifecycleGeneration;
         }
+        bool traceStartupFrame = _startupFramesTraced < 3 && StartupDiagnostics.IsEnabled;
+        if (traceStartupFrame) _startupFramesTraced++;
+        using var startupFrame = traceStartupFrame
+            ? StartupDiagnostics.Begin("Window.StartupFrame", blocksUiThread: true)
+            : default;
         _lastRenderFrameStart = Stopwatch.GetTimestamp();
         _rtUiFrameStartTimestamp = _rtPhaseCaptureEnabled ? _lastRenderFrameStart : 0;
 
@@ -12569,6 +12566,9 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
         bool TryBeginOwnedNativeDrawSession()
         {
+            using var beginDraw = traceStartupFrame
+                ? StartupDiagnostics.Begin("Window.StartupFrame.BeginDraw", blocksUiThread: true)
+                : default;
             if (!TryBeginDrawOrScheduleRetry())
             {
                 return false;
@@ -12587,6 +12587,9 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
             try
             {
+                using var endDraw = traceStartupFrame
+                    ? StartupDiagnostics.Begin("Window.StartupFrame.EndDraw", blocksUiThread: true)
+                    : default;
                 return CompleteEndDrawOrHandleFailure();
             }
             finally
@@ -12679,7 +12682,12 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             {
                 long resizeVersionBeforeLayout = _pendingResizeVersion;
 
-                UpdateLayoutForRender();
+                using (var layout = traceStartupFrame
+                    ? StartupDiagnostics.Begin("Window.StartupFrame.Layout", blocksUiThread: true)
+                    : default)
+                {
+                    UpdateLayoutForRender();
+                }
                 if (!IsRenderLifecycleCurrent(frameLifecycleGeneration, frameRenderTarget))
                     return;
 
@@ -12689,6 +12697,9 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                 // layout is replayed — never by parking the worker from the UI.
                 if (!_rtActive)
                 {
+                    using var resize = traceStartupFrame
+                        ? StartupDiagnostics.Begin("Window.StartupFrame.Resize", blocksUiThread: true)
+                        : default;
                     FlushPendingRenderTargetResize();
                 }
                 if (RenderTarget == null || !RenderTarget.IsValid)
@@ -12953,7 +12964,12 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                     _debugHud.OnFull();
                     ClearBackground(frameRenderTarget);
                     _drawingContext.Offset = Point.Zero;
-                    RenderTreeOrCapture(_drawingContext);
+                    using (var tree = traceStartupFrame
+                        ? StartupDiagnostics.Begin("Window.StartupFrame.RenderTree", blocksUiThread: true)
+                        : default)
+                    {
+                        RenderTreeOrCapture(_drawingContext);
+                    }
                     if (AbortRenderFrameIfLifecycleChanged(frameLifecycleGeneration, frameRenderTarget)) return;
                     _debugHud.MarkRender();
                     DevToolsOverlay?.DrawOverlay(_drawingContext);
@@ -12962,6 +12978,9 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                     if (AbortRenderFrameIfLifecycleChanged(frameLifecycleGeneration, frameRenderTarget)) return;
                     // EndDraw/present 失败不再丢脏：直接 return，捕获集由 finally 归还。
                     if (!CompleteOwnedNativeDrawSession()) { return; }
+                    using var postPresent = traceStartupFrame
+                        ? StartupDiagnostics.Begin("Window.StartupFrame.PostPresent", blocksUiThread: true)
+                        : default;
                     MarkFullFramePainted(fullFrameStartTick);
                     // Present 成功——捕获的脏状态已经上屏，此刻才真正消费掉。
                     // RC4-c：结构性 full 跳过了 ComputeDirtyRegions（LastDirtyBounds 的
@@ -13918,9 +13937,15 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             // shape on the first frame as on every subsequent one.
             long fStart = System.Diagnostics.Stopwatch.GetTimestamp();
             long fMeasureStart = fStart;
-            Measure(availableSize);
+            using (StartupDiagnostics.Begin("Window.FirstLayout.Measure", blocksUiThread: true))
+            {
+                Measure(availableSize);
+            }
             long fMeasureEnd = System.Diagnostics.Stopwatch.GetTimestamp();
-            Arrange(new Rect(0, 0, availableSize.Width, availableSize.Height));
+            using (StartupDiagnostics.Begin("Window.FirstLayout.Arrange", blocksUiThread: true))
+            {
+                Arrange(new Rect(0, 0, availableSize.Width, availableSize.Height));
+            }
             long fEnd = System.Diagnostics.Stopwatch.GetTimestamp();
             PublishLayoutPassStatsFromTicks(
                 totalTicks:   fEnd - fStart,
@@ -17690,12 +17715,12 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
     private static string? BuildTaskbarIconResource(string displayNameSource)
     {
-        if (HasExecutableExtension(displayNameSource))
-        {
-            return $"{displayNameSource},0";
-        }
+        if (!OperatingSystem.IsWindows() || !HasExecutableExtension(displayNameSource))
+            return null;
 
-        return null;
+        // The Shell expects a negative resource ID here for an executable.
+        int resourceId = Controls.Helpers.IconHelper.GetExecutableIconGroupId(displayNameSource);
+        return resourceId > 0 ? FormattableString.Invariant($"{displayNameSource},-{resourceId}") : null;
     }
 
     private static string? ResolveEntryPointPath(string launcherPath, IReadOnlyList<string>? commandLineArgs)

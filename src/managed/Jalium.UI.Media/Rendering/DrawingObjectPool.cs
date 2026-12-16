@@ -172,10 +172,6 @@ internal static class DrawingObjectPool
         {
             return pen;
         }
-        // The simple-pen key describes an opaque brush. Keep translucent pens
-        // intact rather than merging them with a different paint value.
-        if (scb.Opacity != 1) return pen;
-
         var brushKey = new SolidBrushKey(PackArgb(scb.Color), BitConverter.DoubleToInt64Bits(scb.Opacity));
         double thickness = pen.Thickness;
         var startCap = pen.StartLineCap;

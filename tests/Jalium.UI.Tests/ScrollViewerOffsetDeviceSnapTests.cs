@@ -9,8 +9,9 @@ namespace Jalium.UI.Tests;
 // text runs and axis-aligned strokes in device space. A fractional scroll translation
 // therefore makes each primitive cross its integer pixel boundary on a different
 // frame — neighbouring text/paths visibly jitter against each other by 1px during a
-// smooth scroll. These tests pin the fix: committed offsets are quantized to whole
-// physical pixels, with the 0 / max end stops kept exact.
+// smooth scroll. These tests pin the fix: animated frame offsets are quantized to
+// whole physical pixels, direct ScrollTo requests retain their logical precision,
+// and the 0 / max end stops stay exact.
 public sealed class ScrollViewerOffsetDeviceSnapTests
 {
     [Theory]
@@ -32,9 +33,13 @@ public sealed class ScrollViewerOffsetDeviceSnapTests
     }
 
     [Fact]
-    public void ScrollToOffsets_CommitWholeDevicePixels_ThroughIScrollInfo()
+    public void ScrollToOffsets_PreservePreciseLogicalOffsets_ThroughIScrollInfo()
     {
-        var viewer = new ProbeScrollViewer();
+        var viewer = new ProbeScrollViewer
+        {
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        };
         var info = new TestScrollInfo
         {
             ExtentWidth = 1000,
@@ -47,16 +52,16 @@ public sealed class ScrollViewerOffsetDeviceSnapTests
         viewer.InvalidateScrollInfo();
 
         viewer.ScrollToVerticalOffset(123.37);
-        Assert.Equal(123.0, info.VerticalOffset);
-        Assert.Equal(123.0, viewer.VerticalOffset);
+        Assert.Equal(123.37, info.VerticalOffset);
+        Assert.Equal(123.37, viewer.VerticalOffset);
 
         viewer.ScrollToHorizontalOffset(41.62);
-        Assert.Equal(42.0, info.HorizontalOffset);
-        Assert.Equal(42.0, viewer.HorizontalOffset);
+        Assert.Equal(41.62, info.HorizontalOffset);
+        Assert.Equal(41.62, viewer.HorizontalOffset);
     }
 
     [Fact]
-    public void ScrollToVerticalOffset_FractionalBottomStop_IsReachedExactly()
+    public void ScrollToVerticalOffset_PreservesFractionalRequest_AndBottomStopIsExact()
     {
         var viewer = new ProbeScrollViewer();
         var info = new TestScrollInfo
@@ -70,7 +75,7 @@ public sealed class ScrollViewerOffsetDeviceSnapTests
         // The viewer's viewport is authoritatively computed in ArrangeOverride and
         // stays 0 headless, so the scrollable maximum here is the fractional 1000.4.
         viewer.ScrollToVerticalOffset(1000.15);
-        Assert.Equal(1000.0, info.VerticalOffset, 12);
+        Assert.Equal(1000.15, info.VerticalOffset, 12);
 
         viewer.ScrollToBottom();
         Assert.Equal(1000.4, info.LastVerticalOffsetRequest, 12);

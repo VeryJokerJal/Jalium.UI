@@ -106,23 +106,38 @@ HRESULT WaitForEventWithMessagePump(HANDLE event_handle) {
         return E_POINTER;
     }
 
+    HRESULT result;
+    bool quit_requested = false;
+    int quit_code = 0;
     while (true) {
         DWORD wait_result = MsgWaitForMultipleObjects(1, &event_handle, FALSE, INFINITE, QS_ALLINPUT);
         if (wait_result == WAIT_OBJECT_0) {
-            return S_OK;
+            result = S_OK;
+            break;
         }
 
         if (wait_result == WAIT_OBJECT_0 + 1) {
             MSG msg;
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) {
+                    quit_requested = true;
+                    quit_code = static_cast<int>(msg.wParam);
+                    continue;
+                }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
             continue;
         }
 
-        return HRESULT_FROM_WIN32(GetLastError());
+        result = HRESULT_FROM_WIN32(GetLastError());
+        break;
     }
+
+    // Let the initialization callback finish before the caller releases its state.
+    // The application's message loop still needs to receive its quit request.
+    if (quit_requested) PostQuitMessage(quit_code);
+    return result;
 }
 
 void CoTaskMemFreeIfNotNull(void* ptr) {

@@ -3,6 +3,7 @@ using System.Windows.Input;
 using Jalium.UI.Automation;
 using Jalium.UI.Automation.Peers;
 using Jalium.UI.Automation.Provider;
+using Jalium.UI.Input;
 using Jalium.UI.Media;
 
 namespace Jalium.UI.Controls.DevTools;
@@ -139,6 +140,8 @@ public class DevToolsDetailRow : Control
 [TemplateVisualState(Name = "DetailsEmpty", GroupName = "DataStates")]
 public class DevToolsDetailSection : ItemsControl
 {
+    private protected override bool UsesFallbackItemsHost => false;
+
     static DevToolsDetailSection() => DefaultStyleKeyProperty.OverrideMetadata(typeof(DevToolsDetailSection), new PropertyMetadata(typeof(DevToolsDetailSection)));
     private static DependencyProperty Property(string name, Type type, object? value) => DependencyProperty.Register(name, type, typeof(DevToolsDetailSection), new PropertyMetadata(value, OnStateChanged));
     public static readonly DependencyProperty TitleProperty = Property(nameof(Title), typeof(string), string.Empty);
@@ -191,6 +194,40 @@ public class DevToolsDetailSection : ItemsControl
 public class DevToolsXamlView : Control
 {
     static DevToolsXamlView() => DefaultStyleKeyProperty.OverrideMetadata(typeof(DevToolsXamlView), new PropertyMetadata(typeof(DevToolsXamlView)));
-    public static readonly DependencyProperty TextProperty = DependencyProperty.Register(nameof(Text), typeof(string), typeof(DevToolsXamlView), new PropertyMetadata(string.Empty));
+    public static readonly DependencyProperty TextProperty = DependencyProperty.Register(nameof(Text), typeof(string), typeof(DevToolsXamlView), new PropertyMetadata(string.Empty, OnTextChanged));
+    private static readonly DependencyPropertyKey CopyCommandPropertyKey = DependencyProperty.RegisterReadOnly(nameof(CopyCommand), typeof(ICommand), typeof(DevToolsXamlView), new PropertyMetadata(null));
+    public static readonly DependencyProperty CopyCommandProperty = CopyCommandPropertyKey.DependencyProperty;
+    private static readonly DependencyPropertyKey CopyStatusPropertyKey = DependencyProperty.RegisterReadOnly(nameof(CopyStatus), typeof(string), typeof(DevToolsXamlView), new PropertyMetadata(string.Empty));
+    public static readonly DependencyProperty CopyStatusProperty = CopyStatusPropertyKey.DependencyProperty;
+    private readonly RelayCommand _copyCommand;
+
+    public DevToolsXamlView()
+    {
+        _copyCommand = new RelayCommand(CopyText, () => Text.Length > 0);
+        SetValue(CopyCommandPropertyKey, _copyCommand);
+    }
+
     public string Text { get => (string?)GetValue(TextProperty) ?? string.Empty; set => SetValue(TextProperty, value); }
+    public ICommand CopyCommand => _copyCommand;
+    public string CopyStatus => (string)GetValue(CopyStatusProperty)!;
+
+    private void CopyText()
+    {
+        try
+        {
+            global::Jalium.UI.Clipboard.SetText(Text);
+            SetValue(CopyStatusPropertyKey, "Copied");
+        }
+        catch (Exception error)
+        {
+            SetValue(CopyStatusPropertyKey, error.Message);
+        }
+    }
+
+    private static void OnTextChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        var view = (DevToolsXamlView)d;
+        view.SetValue(CopyStatusPropertyKey, string.Empty);
+        view._copyCommand?.RaiseCanExecuteChanged();
+    }
 }

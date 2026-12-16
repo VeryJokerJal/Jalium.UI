@@ -37,6 +37,8 @@
     <Compile Include="../Jalium.UI.Tests/CssMediaObjectTests.cs" Link="Shared/CssMediaObjectTests.cs" />
     <Compile Include="../Jalium.UI.Tests/RenderBrushReuseTests.cs" Link="Shared/RenderBrushReuseTests.cs" />
     <Content Include="Assets/**/*.ttf;Assets/**/*.otf" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="../Jalium.UI.Tests/TestAssets/Fonts/Ahem.ttf"
+                      LogicalName="Jalium.UI.Tests.TestAssets.Fonts.Ahem.ttf" />
     <Content Include="../../src/native/thirdparty/unicode-vertical-18/VerticalOrientation.txt"
              Link="Assets/VerticalOrientation.txt" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="../Jalium.UI.Tests/DispatcherBatchFairnessTests.cs" Link="Shared/DispatcherBatchFairnessTests.cs" />

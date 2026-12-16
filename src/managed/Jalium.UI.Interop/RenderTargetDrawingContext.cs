@@ -331,70 +331,13 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
         public Drawing? SourceDrawing;
 
         /// <summary>
-        /// The inner <see cref="ImageSource"/>s the rasterization read pixels from, each with the
-        /// <see cref="ImageSource.ContentGeneration"/> that was baked into this raster.
+        /// Inner image generations observed before rasterization sampled each source.
         /// </summary>
-        /// <remarks>
-        /// <para>The entry is keyed on the OUTER vector source, but a <see cref="DrawingImage"/>
-        /// wrapping an <see cref="ImageDrawing"/> — or a shape filled with an
-        /// <see cref="ImageBrush"/> — bakes an inner bitmap's pixels into this raster. The first
-        /// rasterization of a URI-backed inner source necessarily runs before its deferred decode
-        /// has published anything, and produces a valid, entirely blank buffer. Without this list
-        /// the publish raises <c>RasterChanged</c> for the INNER source, the eviction looks that
-        /// inner source up under the outer key, misses, and the blank raster is served for the life
-        /// of the window (the context outlives every frame) unless the draw rect happens to change
-        /// size.</para>
-        /// <para>Generations as well as identities, for the same division of labour the GPU bitmap
-        /// cache uses: the compare is what guarantees CORRECTNESS on the next draw, and the event
-        /// is what makes the release PROMPT. The compare is the half that still holds when no
-        /// eviction is delivered at all — a host with no dispatcher pumping the decode notifier, a
-        /// context whose drain has not run yet — and the event is the half that covers a publish
-        /// landing DURING the rasterization, whose generation this list would otherwise record as
-        /// already included.</para>
-        /// </remarks>
-        public List<(ImageSource Source, long Generation)>? TouchedSources;
+        public SoftwareVectorRasterizer.ImageDependencies? TouchedSources;
 
-        /// <summary>
-        /// Whether every source this raster was built from still carries the pixels it was built
-        /// from.
-        /// </summary>
-        public bool MatchesTouchedSourceGenerations()
-        {
-            if (TouchedSources is null)
-            {
-                return true;
-            }
+        public bool MatchesTouchedSourceGenerations() => TouchedSources?.MatchesCurrentGenerations() != false;
 
-            for (var i = 0; i < TouchedSources.Count; i++)
-            {
-                var (source, generation) = TouchedSources[i];
-                if (source.ContentGeneration != generation)
-                {
-                    return false;
-                }
-            }
-
-            return true;
-        }
-
-        /// <summary>Whether this raster was built from <paramref name="source"/>'s pixels.</summary>
-        public bool DependsOn(ImageSource source)
-        {
-            if (TouchedSources is null)
-            {
-                return false;
-            }
-
-            for (var i = 0; i < TouchedSources.Count; i++)
-            {
-                if (ReferenceEquals(TouchedSources[i].Source, source))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
+        public bool DependsOn(ImageSource source) => TouchedSources?.Contains(source) == true;
     }
     private readonly Dictionary<ImageSource, VectorDrawingCacheEntry> _vectorDrawingCache = new();
     private readonly Dictionary<(PathGeometry Geometry, ImageBrush Brush, Pen? StrokePen), MaskedImageSource> _imageMaskSources = new();
@@ -676,20 +619,12 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
         if (cached is not null) DropVectorRaster(source, cached);
 
         var sourceGeneration = source.ContentGeneration;
-        var touchedSources = new HashSet<ImageSource>();
+        var touchedSources = new SoftwareVectorRasterizer.ImageDependencies();
         var pixels = SoftwareVectorRasterizer.Rasterize(
             drawing, targetWidth, targetHeight, viewport, touchedSources, svgViewportSize);
         if (pixels is null) return null;
 
         var rasterized = BitmapImage.FromPixels(pixels, targetWidth, targetHeight, targetWidth * 4);
-        List<(ImageSource Source, long Generation)>? dependencies = null;
-        if (touchedSources.Count > 0)
-        {
-            dependencies = new List<(ImageSource, long)>(touchedSources.Count);
-            foreach (var touched in touchedSources)
-                dependencies.Add((touched, touched.ContentGeneration));
-        }
-
         _vectorDrawingCache[source] = new VectorDrawingCacheEntry
         {
             RasterizedBitmap = rasterized,
@@ -698,7 +633,7 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
             SvgViewportSize = svgViewportSize,
             SourceDrawing = drawing,
             SourceGeneration = sourceGeneration,
-            TouchedSources = dependencies,
+            TouchedSources = touchedSources.Count == 0 ? null : touchedSources,
         };
         return GetNativeBitmap(rasterized, targetWidth, targetHeight);
     }
@@ -3440,9 +3375,17 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
 
             if (translateOffset)
             {
-                // 原生栈右乘，先通过现有线性部分换算位移，保持 (point + Offset) * current。
-                float nativeDx = (float)(ox * _currentNativeMatrix[0] + oy * _currentNativeMatrix[2]);
-                float nativeDy = (float)(ox * _currentNativeMatrix[1] + oy * _currentNativeMatrix[3]);
+                // Vulkan prepends the local transform, including the native DPI
+                // root, so it must receive the original local offset. Applying
+                // the current linear transform here would rotate/scale it twice
+                // and move a clipped stroke away from its separately drawn caps.
+                // The append-based path needs the device-oriented translation.
+                float nativeDx = _renderTarget.Backend == RenderBackend.Vulkan
+                    ? (float)ox
+                    : (float)(ox * _currentNativeMatrix[0] + oy * _currentNativeMatrix[2]);
+                float nativeDy = _renderTarget.Backend == RenderBackend.Vulkan
+                    ? (float)oy
+                    : (float)(ox * _currentNativeMatrix[1] + oy * _currentNativeMatrix[3]);
                 _renderTarget.PushTransformTranslation(nativeDx, nativeDy);
             }
             try
@@ -3904,7 +3847,7 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
             // asynchronously, and the very first rasterization of a URI-backed inner bitmap
             // necessarily happens before its decode has produced anything.
             var drawingGeneration = vectorOwner.ContentGeneration;
-            var touchedSources = new HashSet<ImageSource>();
+            var touchedSources = new SoftwareVectorRasterizer.ImageDependencies();
             var pixels = SoftwareVectorRasterizer.Rasterize(
                 drawing, targetW, targetH, vectorViewport, touchedSources, svgViewportSize);
             BitmapImage? rasterized = null;
@@ -3915,16 +3858,6 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
 
             if (rasterized != null)
             {
-                List<(ImageSource Source, long Generation)>? dependencies = null;
-                if (touchedSources.Count > 0)
-                {
-                    dependencies = new List<(ImageSource, long)>(touchedSources.Count);
-                    foreach (var touched in touchedSources)
-                    {
-                        dependencies.Add((touched, touched.ContentGeneration));
-                    }
-                }
-
                 // Cache the BitmapImage — D3D12 resource lifecycle is managed by
                 // the existing GetNativeBitmap / _bitmapCache pipeline.
                 _vectorDrawingCache[vectorOwner] = new VectorDrawingCacheEntry
@@ -3935,7 +3868,7 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
                     SvgViewportSize = svgViewportSize,
                     SourceDrawing = drawing,
                     SourceGeneration = drawingGeneration,
-                    TouchedSources = dependencies,
+                    TouchedSources = touchedSources.Count == 0 ? null : touchedSources,
                 };
 
                 // Draw via standard bitmap pipeline
@@ -4214,13 +4147,13 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
             var finalDy = dy + oy;
 
             // --- Nested-transform fix --------------------------------------------
-            // D3D12/Vulkan PushTransform append row-vector matrices:
+            // D3D12 PushTransform appends row-vector matrices:
             // native_new = native_old * incoming.
             // For nested visuals (outer pushed first, inner pushed second), the
             // expected row-vector apply order is P * inner * outer (inner applied
             // first, then outer). That requires LEFT-multiply on the stack:
             //   stack_new = incoming * stack_old
-            // Pass these backends a conjugated matrix that, after RIGHT-multiply,
+            // Pass that backend a conjugated matrix that, after RIGHT-multiply,
             // produces the same final state as LEFT-multiply:
             //   conjugate = current^-1 * incoming * current
             //   native_new = current * conjugate = incoming * current  ✓
@@ -4245,10 +4178,11 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
             }
 
             Jalium.UI.Media.Matrix toNative;
-            // Metal and Software use column-vector parent * child internally;
-            // that already equals child * parent in our row-vector convention.
+            // Vulkan prepends row-vector transforms; Metal and Software use
+            // column-vector parent * child. All three already apply the local
+            // child before its parent (and, on Vulkan, before the DPI root).
             // Conjugating again changes nested noncommuting transforms.
-            if (_renderTarget.Backend is RenderBackend.Metal or RenderBackend.Software)
+            if (_renderTarget.Backend is RenderBackend.Metal or RenderBackend.Software or RenderBackend.Vulkan)
             {
                 toNative = incoming;
             }

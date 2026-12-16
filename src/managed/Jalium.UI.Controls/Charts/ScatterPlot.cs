@@ -545,8 +545,8 @@ public class ScatterPlot : AxisChartBase
 
     #region Size Value Resolution
 
-    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2075:RequiresUnreferencedCode",
-        Justification = "This is the SizeBindingPath data-binding reflection fallback: 'item' is an arbitrary element of the user-supplied ItemsSource (its runtime Type comes from object.GetType() and cannot carry DynamicallyAccessedMembers), and 'bindingPath' is a binding-path string the consumer sets via the SizeBindingPath property. Consumers that opt in to SizeBindingPath against user-defined item types must keep those public properties preserved (e.g. via DynamicDependency or a linker descriptor) — a documented prerequisite for using SizeBindingPath under trimming/AOT, not a defect of this site.")]
+    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026:RequiresUnreferencedCode",
+        Justification = "SizeBindingPath uses PropertyAccessorRegistry so registered accessors remain reflection-free while unregistered runtime item types retain the binding reflection fallback.")]
     private double[]? ResolveSizeValues(ScatterSeries s)
     {
         // Check series-level SizeBindingPath first, then chart-level
@@ -588,10 +588,9 @@ public class ScatterPlot : AxisChartBase
             return hasAny ? sizes : null;
         }
 
-        // Reflect the binding path on each item
+        // Resolve the binding path on each item. The registry lookup is intentionally
+        // per item because an ItemsSource can contain more than one runtime type.
         var result = new List<double>();
-        System.Reflection.PropertyInfo? propInfo = null;
-        bool propResolved = false;
 
         foreach (var item in source)
         {
@@ -601,15 +600,8 @@ public class ScatterPlot : AxisChartBase
                 continue;
             }
 
-            if (!propResolved)
+            if (PropertyAccessorRegistry.TryReadProperty(item, bindingPath, out var val))
             {
-                propInfo = item.GetType().GetProperty(bindingPath);
-                propResolved = true;
-            }
-
-            if (propInfo != null)
-            {
-                var val = propInfo.GetValue(item);
                 if (val is double dv)
                     result.Add(dv);
                 else if (val is IConvertible cv)

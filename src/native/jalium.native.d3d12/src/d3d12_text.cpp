@@ -606,6 +606,45 @@ JaliumResult D3D12TextFormat::GetFontFeatureSupport(uint32_t tables, const uint3
     return font_features::Read(format_.Get(), tables, tags, count, supported);
 }
 
+JaliumResult D3D12TextFormat::GetFontInkBounds(const wchar_t* text, uint32_t length, JaliumTextRangeMetrics* bounds)
+{
+    if (!text || !bounds || !factory_ || !format_) return JALIUM_ERROR_INVALID_ARGUMENT;
+    *bounds = {};
+    bounds->length = length;
+    if (!length || fontSize_ <= 0) return JALIUM_OK;
+
+    // Measure a dedicated unwrapped layout, independent of paragraph alignment,
+    // trimming and the mutable shared layout cache.
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(factory_->CreateTextLayout(text, length, format_.Get(), 1, 1, &layout)))
+        return JALIUM_ERROR_RESOURCE_CREATION_FAILED;
+    DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_NONE, 0, 0};
+    if (FAILED(layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)) ||
+        FAILED(layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)) ||
+        FAILED(layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)) ||
+        FAILED(layout->SetTrimming(&trimming, nullptr)) ||
+        (typography_ && FAILED(layout->SetTypography(typography_.Get(), {0, length}))))
+        return JALIUM_ERROR_NOT_SUPPORTED;
+    DWRITE_TEXT_METRICS metrics{};
+    if (FAILED(layout->GetMetrics(&metrics)) || metrics.lineCount != 1)
+        return JALIUM_ERROR_NOT_SUPPORTED;
+    if (FAILED(layout->SetMaxWidth((std::max)(1.0f, metrics.widthIncludingTrailingWhitespace))) ||
+        FAILED(layout->SetMaxHeight((std::max)(1.0f, metrics.height))) || FAILED(layout->GetMetrics(&metrics)))
+        return JALIUM_ERROR_NOT_SUPPORTED;
+    DWRITE_LINE_METRICS line{};
+    UINT32 count = 0;
+    DWRITE_OVERHANG_METRICS overhang{};
+    if (FAILED(layout->GetLineMetrics(&line, 1, &count)) || count != 1 ||
+        FAILED(layout->GetOverhangMetrics(&overhang))) return JALIUM_ERROR_NOT_SUPPORTED;
+    const float left = -overhang.left, top = -overhang.top;
+    const float right = metrics.layoutWidth + overhang.right, bottom = metrics.layoutHeight + overhang.bottom;
+    if (right > left && bottom > top) {
+        bounds->x = left; bounds->y = top - line.baseline;
+        bounds->width = right - left; bounds->height = bottom - top;
+    }
+    return JALIUM_OK;
+}
+
 JaliumResult D3D12TextFormat::GetFontUnitMetrics(JaliumFontUnitMetrics* metrics)
 {
     return font_units::Read(factory_, format_.Get(), fontSize_, metrics);

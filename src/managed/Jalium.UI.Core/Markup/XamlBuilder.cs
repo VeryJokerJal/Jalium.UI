@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using Jalium.UI;
 
@@ -31,6 +32,11 @@ namespace Jalium.UI.Markup;
 /// </summary>
 public static class XamlBuilder
 {
+    private const string RuntimeMemberAccessContract =
+        "Runtime XAML resolves CLR properties, attached setters, markup extensions and binding members by name. " +
+        "Use generated JALXAML, or register runtime element and static-owner types with XamlTypeRegistry.RegisterType(Type) or RegisterType<T>() " +
+        "and preserve or register every binding-model member. Unregistered runtime types are not guaranteed to survive trimming.";
+
     /// <summary>
     /// Factory emitted for a deferred resource entry. The owner and context are supplied at
     /// first lookup so generated code never captures the mutable context used to build the
@@ -97,19 +103,44 @@ public static class XamlBuilder
     /// new object the caller must use going forward (e.g. <c>ResourceDictionary.Source</c>
     /// triggers external loading and returns the loaded dictionary).
     /// </summary>
-    public static Func<object, string, object?, XamlBuildContext, object>? SetPropertyImpl { get; set; }
+    public static Func<object, string, object?, XamlBuildContext, object>? SetPropertyImpl
+    {
+        [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
+        get;
+        set;
+    }
 
     /// <summary>Registered by Jalium.UI.Xaml: assigns an attached property by reflective owner-type lookup.</summary>
-    public static Action<object, string, string, string, XamlBuildContext, string>? SetAttachedPropertyImpl { get; set; }
+    public static Action<object, string, string, string, XamlBuildContext, string>? SetAttachedPropertyImpl
+    {
+        [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
+        get;
+        set;
+    }
 
     /// <summary>Registered by Jalium.UI.Xaml: adds a child via the parent's content-property / collection rules.</summary>
-    public static Action<object, object, XamlBuildContext, string?>? AddChildImpl { get; set; }
+    public static Action<object, object, XamlBuildContext, string?>? AddChildImpl
+    {
+        [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
+        get;
+        set;
+    }
 
     /// <summary>Registered by Jalium.UI.Xaml: applies a property-element child onto the parent.</summary>
-    public static Action<object, string, object?, XamlBuildContext, string?>? ApplyPropertyElementChildImpl { get; set; }
+    public static Action<object, string, object?, XamlBuildContext, string?>? ApplyPropertyElementChildImpl
+    {
+        [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
+        get;
+        set;
+    }
 
     /// <summary>Registered by Jalium.UI.Xaml: applies an x:* directive (Name / Key / Class).</summary>
-    public static Action<object, string, string, XamlBuildContext>? ApplyXDirectiveImpl { get; set; }
+    public static Action<object, string, string, XamlBuildContext>? ApplyXDirectiveImpl
+    {
+        [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
+        get;
+        set;
+    }
 
     /// <summary>Registered by Jalium.UI.Xaml: finalises a build (NameScope registration + hot-reload).</summary>
     public static Action<object, XamlBuildContext, IDictionary<string, object>?>? EndComponentImpl { get; set; }
@@ -124,7 +155,12 @@ public static class XamlBuilder
     /// — the runtime parses the text via <c>ColorConverter</c> and returns the parsed
     /// <c>Color</c>; the SG-emitted code reassigns its local to the returned value).
     /// </summary>
-    public static Func<object, string, XamlBuildContext, object>? SetContentTextImpl { get; set; }
+    public static Func<object, string, XamlBuildContext, object>? SetContentTextImpl
+    {
+        [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
+        get;
+        set;
+    }
 
     // ============================================================
     // Markup-extension fast paths. SG identifies <c>{StaticResource Key}</c> /
@@ -138,14 +174,24 @@ public static class XamlBuilder
     /// resource chain and assigns the result to the named property on <paramref name="target"/>.
     /// Behaves like the runtime <c>StaticResourceExtension.ProvideValue</c> path.
     /// </summary>
-    public static Action<object, string, string, XamlBuildContext>? SetStaticResourceImpl { get; set; }
+    public static Action<object, string, string, XamlBuildContext>? SetStaticResourceImpl
+    {
+        [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
+        get;
+        set;
+    }
 
     /// <summary>
     /// Registered by Jalium.UI.Xaml: resolves a DynamicResource key against the ambient
     /// resource chain and registers a subscription so the target property updates whenever
     /// the resource changes. Used for <c>{DynamicResource Key}</c> and <c>{ThemeResource Key}</c>.
     /// </summary>
-    public static Action<object, string, string, XamlBuildContext>? SetDynamicResourceImpl { get; set; }
+    public static Action<object, string, string, XamlBuildContext>? SetDynamicResourceImpl
+    {
+        [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
+        get;
+        set;
+    }
 
     /// <summary>
     /// Set the named property on <paramref name="target"/> to the value of the static
@@ -153,6 +199,7 @@ public static class XamlBuilder
     /// for <c>{StaticResource Foo}</c> attribute values; bypasses the runtime markup-string
     /// parser.
     /// </summary>
+    [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
     public static void SetStaticResource(object target, string propertyName, string key, XamlBuildContext ctx)
         => Required(SetStaticResourceImpl, nameof(SetStaticResourceImpl))(target, propertyName, key, ctx);
 
@@ -162,6 +209,7 @@ public static class XamlBuilder
     /// <c>{ThemeResource Foo}</c> — the underlying subscription tracks resource-dictionary
     /// changes, which is exactly what theme switching needs.
     /// </summary>
+    [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
     public static void SetDynamicResource(object target, string propertyName, string key, XamlBuildContext ctx)
         => Required(SetDynamicResourceImpl, nameof(SetDynamicResourceImpl))(target, propertyName, key, ctx);
 
@@ -171,7 +219,12 @@ public static class XamlBuilder
     /// on the templated parent. SG identifies <c>{TemplateBinding Foo}</c> attribute values
     /// at compile time and emits direct calls into this helper.
     /// </summary>
-    public static Action<object, string, string, XamlBuildContext>? SetTemplateBindingImpl { get; set; }
+    public static Action<object, string, string, XamlBuildContext>? SetTemplateBindingImpl
+    {
+        [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
+        get;
+        set;
+    }
 
     /// <summary>
     /// Bind <paramref name="propertyName"/> on <paramref name="target"/> to
@@ -179,6 +232,7 @@ public static class XamlBuilder
     /// markup-extension parser path for the most common form a control template uses
     /// (<c>Background="{TemplateBinding Background}"</c> etc.).
     /// </summary>
+    [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
     public static void SetTemplateBinding(object target, string propertyName, string sourcePropertyName, XamlBuildContext ctx)
         => Required(SetTemplateBindingImpl, nameof(SetTemplateBindingImpl))(target, propertyName, sourcePropertyName, ctx);
 
@@ -251,10 +305,12 @@ public static class XamlBuilder
     /// <c>ResourceDictionary.Source</c> the runtime swaps the instance out for an
     /// externally-loaded dictionary and the caller must use the returned value.
     /// </summary>
+    [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
     public static object SetProperty(object instance, string propertyName, object? value, XamlBuildContext ctx)
         => Required(SetPropertyImpl, nameof(SetPropertyImpl))(instance, propertyName, value, ctx);
 
     /// <summary>Set an attached property by name (reflective).</summary>
+    [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
     public static void SetAttachedProperty(
         object instance,
         string ownerTypeName,
@@ -266,6 +322,7 @@ public static class XamlBuilder
             instance, ownerTypeName, propertyName, value, ctx, elementNamespaceUri);
 
     /// <summary>Add a child onto the parent according to its content-property / collection rules.</summary>
+    [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
     public static void AddChild(object parent, object child, XamlBuildContext ctx, string? resourceKey = null)
         => Required(AddChildImpl, nameof(AddChildImpl))(parent, child, ctx, resourceKey);
 
@@ -285,7 +342,22 @@ public static class XamlBuilder
         owner.AddDeferredResource(key, factory);
     }
 
+    /// <summary>
+    /// Registers a literal solid-color brush that is constructed on first value read,
+    /// retaining the dictionary's build dispatcher and caching the shared brush instance.
+    /// </summary>
+    public static void AddDeferredLiteralSolidColorBrush(
+        ResourceDictionary owner,
+        object key,
+        uint argb)
+    {
+        ArgumentNullException.ThrowIfNull(owner);
+        ArgumentNullException.ThrowIfNull(key);
+        owner.AddDeferredLiteralSolidColorBrush(key, argb);
+    }
+
     /// <summary>Apply a child of a property-element form (<c>&lt;Foo.Bar&gt;...&lt;/Foo.Bar&gt;</c>).</summary>
+    [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
     public static void ApplyPropertyElementChild(
         object parent,
         string propertyName,
@@ -295,6 +367,7 @@ public static class XamlBuilder
         => Required(ApplyPropertyElementChildImpl, nameof(ApplyPropertyElementChildImpl))(parent, propertyName, child, ctx, resourceKey);
 
     /// <summary>Apply an x:* directive (Name / Key / Class).</summary>
+    [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
     public static void ApplyXDirective(object instance, string directive, string value, XamlBuildContext ctx)
         => Required(ApplyXDirectiveImpl, nameof(ApplyXDirectiveImpl))(instance, directive, value, ctx);
 
@@ -314,6 +387,7 @@ public static class XamlBuilder
     /// returns that. The SG-emitted code <b>must</b> reassign its local from the return value
     /// — the converter may produce a brand-new instance (typical for value-type elements).
     /// </summary>
+    [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
     public static object SetContentText(object instance, string text, XamlBuildContext ctx)
         => Required(SetContentTextImpl, nameof(SetContentTextImpl))(instance, text, ctx);
 
@@ -326,25 +400,55 @@ public static class XamlBuilder
     // ============================================================
 
     /// <summary>Registered by Jalium.UI.Xaml: lower SG-detected Razor value-expression onto a DP / CLR property.</summary>
-    public static Action<object, string, string, string[], XamlBuildContext>? SetRazorBindingImpl { get; set; }
+    public static Action<object, string, string, string[], XamlBuildContext>? SetRazorBindingImpl
+    {
+        [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
+        get;
+        set;
+    }
 
     /// <summary>Registered by Jalium.UI.Xaml: lower SG-detected Razor expression onto the element's content property (Text / Content).</summary>
-    public static Action<object, string, string[], XamlBuildContext>? SetContentRazorBindingImpl { get; set; }
+    public static Action<object, string, string[], XamlBuildContext>? SetContentRazorBindingImpl
+    {
+        [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
+        get;
+        set;
+    }
 
     /// <summary>Registered by Jalium.UI.Xaml: bind a lifted <c>@if</c> child's Visibility to the (combined) condition.</summary>
-    public static Action<object, string, string[], XamlBuildContext>? SetRazorIfVisibilityImpl { get; set; }
+    public static Action<object, string, string[], XamlBuildContext>? SetRazorIfVisibilityImpl
+    {
+        [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
+        get;
+        set;
+    }
 
     /// <summary>Registered by Jalium.UI.Xaml: register a compiled <c>@section</c> body factory under a name.</summary>
     public static Action<string, Func<object?>>? RegisterRazorSectionImpl { get; set; }
 
     /// <summary>Registered by Jalium.UI.Xaml: apply an SG-pre-split <c>{Binding ...}</c> to a property.</summary>
-    public static Action<object, string, string?, string[], string[], XamlBuildContext>? SetCompiledBindingImpl { get; set; }
+    public static Action<object, string, string?, string[], string[], XamlBuildContext>? SetCompiledBindingImpl
+    {
+        [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
+        get;
+        set;
+    }
 
     /// <summary>Registered by Jalium.UI.Xaml: apply an SG-pre-split <c>{Binding ...}</c> to an attached dependency property.</summary>
-    public static Action<object, string, string, string?, string[], string[], XamlBuildContext, string>? SetCompiledAttachedBindingImpl { get; set; }
+    public static Action<object, string, string, string?, string[], string[], XamlBuildContext, string>? SetCompiledAttachedBindingImpl
+    {
+        [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
+        get;
+        set;
+    }
 
     /// <summary>Registered by Jalium.UI.Xaml to apply a compiled binding to a known dependency property.</summary>
-    public static Action<object, DependencyProperty, string?, string[], string[], XamlBuildContext>? SetCompiledDependencyPropertyBindingImpl { get; set; }
+    public static Action<object, DependencyProperty, string?, string[], string[], XamlBuildContext>? SetCompiledDependencyPropertyBindingImpl
+    {
+        [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
+        get;
+        set;
+    }
 
     /// <summary>
     /// Bind <paramref name="propertyName"/> on <paramref name="target"/> to a Razor value-expression
@@ -352,6 +456,7 @@ public static class XamlBuilder
     /// The SG pre-computes <paramref name="dependencies"/> at codegen time so the runtime
     /// doesn't pay the reflection walk in <c>RazorExpressionAnalyzer</c> on each call.
     /// </summary>
+    [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
     public static void SetRazorBinding(object target, string propertyName, string expression, string[] dependencies, XamlBuildContext ctx)
         => Required(SetRazorBindingImpl, nameof(SetRazorBindingImpl))(target, propertyName, expression, dependencies, ctx);
 
@@ -361,6 +466,7 @@ public static class XamlBuilder
     /// runtime resolves the actual property via the element's <see cref="System.Windows.Markup.ContentPropertyAttribute"/>
     /// (mirroring the <see cref="SetContentText"/> path).
     /// </summary>
+    [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
     public static void SetContentRazorBinding(object target, string expression, string[] dependencies, XamlBuildContext ctx)
         => Required(SetContentRazorBindingImpl, nameof(SetContentRazorBindingImpl))(target, expression, dependencies, ctx);
 
@@ -375,6 +481,7 @@ public static class XamlBuilder
     /// re-parse. <paramref name="dependencies"/> are pre-computed by the SG so the runtime
     /// analyzer skips its reflection walk.
     /// </summary>
+    [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
     public static void SetRazorIfVisibility(object child, string condition, string[] dependencies, XamlBuildContext ctx)
         => Required(SetRazorIfVisibilityImpl, nameof(SetRazorIfVisibilityImpl))(child, condition, dependencies, ctx);
 
@@ -398,6 +505,7 @@ public static class XamlBuilder
     /// <c>{Binding}</c> string parse moved off the construction hot path (AOT-safe,
     /// no per-element markup re-parse).
     /// </summary>
+    [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
     public static void SetCompiledBinding(object target, string propertyName, string? positionalPath, string[] names, string[] values, XamlBuildContext ctx)
         => Required(SetCompiledBindingImpl, nameof(SetCompiledBindingImpl))(target, propertyName, positionalPath, names, values, ctx);
 
@@ -407,6 +515,7 @@ public static class XamlBuilder
     /// registered the dependency property; <paramref name="target"/> remains
     /// the element whose effective value is bound.
     /// </summary>
+    [RequiresUnreferencedCode(RuntimeMemberAccessContract)]
     public static void SetCompiledAttachedBinding(
         object target,
         string ownerTypeName,
@@ -429,6 +538,7 @@ public static class XamlBuilder
                 elementNamespaceUri);
 
     /// <summary>Apply a compiled binding when the generated code can reference the dependency property directly.</summary>
+    [RequiresUnreferencedCode("Nested binding Source/Converter markup and data-model paths require preserved runtime members. Register their types with XamlTypeRegistry.RegisterType<T>() or supply generated binding metadata.")]
     public static void SetCompiledDependencyPropertyBinding(
         object target, DependencyProperty property, string? positionalPath, string[] names, string[] values, XamlBuildContext ctx)
         => Required(SetCompiledDependencyPropertyBindingImpl, nameof(SetCompiledDependencyPropertyBindingImpl))(

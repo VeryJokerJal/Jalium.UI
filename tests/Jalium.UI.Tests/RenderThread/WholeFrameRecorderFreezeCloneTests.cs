@@ -42,6 +42,49 @@ public sealed class WholeFrameRecorderFreezeCloneTests : System.IDisposable
         Assert.DoesNotContain("99", push);     // mutation did not leak
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RectangleClip_CapturesBoundsByValue(bool wholeFrame)
+    {
+        var bounds = new Rect(4, 6, 20, 18);
+        var clip = new RectangleGeometry(bounds);
+        var sink = new RecordingRenderSink();
+        var recorder = new DrawingRecorder();
+        if (wholeFrame)
+            recorder.BindWholeFrame();
+        else
+            recorder.Bind(sink);
+
+        recorder.PushClip(clip);
+        recorder.DrawRectangle(Brushes.White, null, new Rect(0, 0, 40, 30));
+        recorder.Pop();
+        recorder.PushClip(new RectangleGeometry(Rect.Empty));
+        recorder.Pop();
+        var drawing = recorder.Commit();
+        try
+        {
+            clip.Rect = new Rect(30, 30, 40, 40);
+            Assert.Equal(DrawCommandKind.PushRectangleClip, drawing.Commands[0].Kind);
+            Assert.Equal(bounds, drawing.Commands[0].RectangleClipBounds);
+            Assert.Equal(DrawCommandKind.PushRectangleClip, drawing.Commands[3].Kind);
+            Assert.Equal(Rect.Empty, drawing.Commands[3].RectangleClipBounds);
+            Assert.Null(drawing.Commands[0].A);
+            if (!wholeFrame)
+                Assert.Equal(bounds, drawing.Bounds);
+
+            DrawingReplayer.Replay(drawing, sink);
+            var expected = new RecordingRenderSink();
+            expected.PushClip(new RectangleGeometry(bounds));
+            expected.PushClip(new RectangleGeometry(Rect.Empty));
+            Assert.Equal(expected.Events, sink.Events.Where(entry => entry.StartsWith("PushClip")));
+        }
+        finally
+        {
+            drawing.Release();
+        }
+    }
+
     [Fact]
     public void GradientBrush_IsSnapshotted_ImmuneToLaterStopMutation()
     {

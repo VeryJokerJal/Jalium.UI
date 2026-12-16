@@ -885,26 +885,25 @@ public sealed partial class BitmapImage : BitmapSource, IDisposable, IReclaimabl
         // 第二次拷贝等于每张全分辨率图多付一次 LOH 分配加一次全尺寸 memcpy
         // （1910x823 BGRA = 6 MiB/张），页面切换同帧解码多张时直接决定是否触发阻塞 GC。
         // 除标记外仍校验数组形状（零偏移、长度恰好），第三方解码器不声明所有权则保守拷贝。
-        byte[] pixels;
+        var pixels = TakeOrCopyPixelBuffer(decoded);
+        PublishLegacyPixels(pixels, decoded.Width, decoded.Height, decoded.Stride, decoded.Format);
+
+        ClearLoadFailure();
+        OnImageLoaded?.Invoke(this, EventArgs.Empty);
+    }
+
+    private static byte[] TakeOrCopyPixelBuffer(DecodedImage decoded)
+    {
         if (decoded.BufferIsExclusive &&
             System.Runtime.InteropServices.MemoryMarshal.TryGetArray(decoded.Pixels, out var segment) &&
             segment.Array is { } exclusive &&
             segment.Offset == 0 &&
             segment.Count == exclusive.Length)
         {
-            pixels = exclusive;
-        }
-        else
-        {
-            var span = decoded.Pixels.Span;
-            pixels = new byte[span.Length];
-            span.CopyTo(pixels);
+            return exclusive;
         }
 
-        PublishLegacyPixels(pixels, decoded.Width, decoded.Height, decoded.Stride, decoded.Format);
-
-        ClearLoadFailure();
-        OnImageLoaded?.Invoke(this, EventArgs.Empty);
+        return decoded.Pixels.ToArray();
     }
 
     private static INativeImageDecoder GetDecoderOrThrow()
