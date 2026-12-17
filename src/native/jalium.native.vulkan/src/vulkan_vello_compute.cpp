@@ -1,5 +1,6 @@
 #include <chrono>
 #include "vulkan_vello_compute.h"
+#include "vulkan_host_memory.h"
 #include "vulkan_vello_shaders.h"   // kVello<Stage>Spv / ...SpvSize
 
 #include <vector>
@@ -232,7 +233,8 @@ bool VelloComputePipeline::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags us
 
     out.capacity = size;
     if (memProps & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
-        if (mapMemory_(device_, out.memory, 0, VK_WHOLE_SIZE, 0, &out.mapped) != VK_SUCCESS) {
+        if (vulkan_memory::MapHostBuffer(mapMemory_, unmapMemory_,
+                device_, out.memory, ai.allocationSize, &out.mapped) != VK_SUCCESS) {
             out.mapped = nullptr;
             DestroyBuffer(out);
             return false;

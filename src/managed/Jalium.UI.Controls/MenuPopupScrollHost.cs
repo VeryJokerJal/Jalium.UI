@@ -49,6 +49,12 @@ internal sealed class MenuPopupScrollHost : Control
         };
     }
 
+    // Even leaf menu items can have a hidden popup in their template. Build its
+    // scroll viewer and buttons on first measure, PrepareForOpen or panel access.
+    // Keep explicit templates and changes to a live popup synchronous.
+    protected override bool ShouldDeferTemplateApplication() =>
+        !IsLoaded && !HasLocalValue(TemplateProperty);
+
     public MenuPopupItemCollection Items { get; }
 
     internal Panel? ItemsHostPanel

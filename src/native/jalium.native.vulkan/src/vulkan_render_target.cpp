@@ -1,5 +1,9 @@
 #include "jalium_alpha_mask.h"
 #include "vulkan_render_target.h"
+#include "vulkan_host_memory.h"
+#ifdef __ANDROID__
+#include "vulkan_android_frame.h"
+#endif
 #include "vulkan_text_run_cache.h"
 #if defined(_WIN32)
 #include <share.h>
@@ -898,6 +902,9 @@ public:
     PFN_vkCreateFence createFence = nullptr;
     PFN_vkDestroyFence destroyFence = nullptr;
     PFN_vkWaitForFences waitForFences = nullptr;
+#ifdef __ANDROID__
+    PFN_vkGetFenceStatus getFenceStatus = nullptr;
+#endif
     PFN_vkResetFences resetFences = nullptr;
     PFN_vkDeviceWaitIdle deviceWaitIdle = nullptr;
 
@@ -1719,6 +1726,9 @@ public:
     // RecreateSwapchain so a stale submit timestamp from a destroyed swap
     // chain never feeds into the new one.
     uint64_t lastSubmitMonotonicNs = 0;
+#ifdef __ANDROID__
+    vulkan_android::FencePacing fencePacing;
+#endif
     uint64_t lastFramePresentToReadyNs = 0;
 
     // ── Present-call block time ─────────────────────────────────────────
@@ -1807,6 +1817,15 @@ public:
     };
     TextAtlasStagingSlot textAtlasStagingSlots[MAX_FRAMES_IN_FLIGHT];
 #endif
+    struct BlurSurface {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkFramebuffer framebuffer = VK_NULL_HANDLE;
+        VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+        uint32_t width = 0;
+        uint32_t height = 0;
+    };
     struct PerFrameState {
         VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
         VkFence inFlight = VK_NULL_HANDLE;
@@ -1824,13 +1843,8 @@ public:
         VkDescriptorSet frameDescriptorSet = VK_NULL_HANDLE;
         VkDescriptorSet frameDescriptorSetNearest = VK_NULL_HANDLE;
         VkDescriptorSet frameDescriptorSetBilinear = VK_NULL_HANDLE;
-        VkImage blurTempImage = VK_NULL_HANDLE;
-        VkDeviceMemory blurTempMemory = VK_NULL_HANDLE;
-        VkImageView blurTempView = VK_NULL_HANDLE;
-        VkFramebuffer blurTempFramebuffer = VK_NULL_HANDLE;
-        VkDescriptorSet blurTempDescriptorSet = VK_NULL_HANDLE;
-        uint32_t blurTempWidth = 0;
-        uint32_t blurTempHeight = 0;
+        BlurSurface horizontalBlur;
+        BlurSurface glassBlur;
         // Per-slot text/transition descriptor sets, aliased through
         // BeginFrame/CommitCurrentFrame exactly like frameDescriptorSet.
         // Both sets are rewritten by vkUpdateDescriptorSets during command
@@ -1851,6 +1865,9 @@ public:
         // fence reset, which leaves the fence unsignaled with nobody to
         // signal it — can never enter a pointless bounded fence wait.
         bool fencePending = false;
+#ifdef __ANDROID__
+        uint64_t firstBusyNs = 0;
+#endif
         // Engine batches buffer (vertex+index, host-visible coherent):
         // RenderEngineBatches uploads VkImpellerDrawBatch contents here each
         // frame. Per-frame so we don't trample data the GPU is still reading
@@ -1914,6 +1931,7 @@ public:
     void DestroyGraphicsConstants();
     VkResult CreateGraphicsShaderModule(const VkShaderModuleCreateInfo* info, VkShaderModule* output);
     bool EnsureEllipticalLayouts();
+    bool EnsureEllipticalBuffer(EllipticalClipFrame& frame, VkDeviceSize bytes);
     VkResult CreateEllipticalPipelineLayout(const VkPipelineLayoutCreateInfo& info, VkPipelineLayout* output);
     bool PrepareEllipticalFrame(const std::vector<GpuReplayCommand>& commands, const std::vector<VkImpellerDrawBatch>* batches);
     void BindEllipticalSet(VkCommandBuffer cmd, VkPipelineLayout layout, bool enabled = true);
@@ -1982,9 +2000,8 @@ public:
     void CommitCurrentFrame();
     void EndFrame();
     void DestroyPerFrameResources();
-    // Destructive memory-pressure primitive. The periodic idle-reclaim API
-    // deliberately does not call this because it drains the whole device and
-    // invalidates hot per-frame allocations.
+    // Requires a successful device-wide wait and exclusive access. Never
+    // call from the periodic idle reclaimer, which cannot prove either.
     bool ShrinkPerFrameBuffers();
 
     // Resize-only teardown. These objects reference swapchain-owned images or
@@ -2032,7 +2049,24 @@ public:
                                   int32_t srcX, int32_t srcY,
                                   int32_t srcW, int32_t srcH);
     bool EnsureTransitionImagesCapacity(uint32_t width, uint32_t height);
-    bool EnsureGraphicsResources();
+    // Mobile startup and surface recovery should not compile effect shaders
+    // for a frame containing only text and shapes. Keep layouts available
+    // for descriptor management and create the pipelines on first use.
+    struct OptionalPipelines {
+#ifdef __ANDROID__
+        static constexpr bool eager = false;
+#else
+        static constexpr bool eager = true;
+#endif
+        bool clearRect = eager;
+        bool inkComposite = eager;
+        bool glow = eager;
+        bool blur = eager;
+        bool backdrop = eager;
+        bool liquidGlass = eager;
+        bool transition = eager;
+    };
+    bool EnsureGraphicsResources(const OptionalPipelines& needs);
     bool DrawFrame(const uint8_t* pixels, uint32_t width, uint32_t height);
     bool DrawReplayFrame(const std::vector<VulkanRenderTarget::GpuReplayCommand>& commands,
                          const float clearColor[4],
@@ -2123,7 +2157,7 @@ public:
     void DestroyEffectOffscreenResources();
     /// Lazy-create the current frame slot's COLOR_ATTACHMENT|SAMPLED scratch
     /// used by the horizontal half of the separable Gaussian blur.
-    bool EnsureBlurTempResources(VkExtent2D extent);
+    bool EnsureBlurTempResources(BlurSurface& surface, VkExtent2D extent);
     /// Destroy the shared blur render pass and every frame slot's scratch image.
     void DestroyBlurTempResources();
     uint32_t FindMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags requiredProperties) const;
@@ -2289,6 +2323,9 @@ public:
     std::unordered_map<const void*, BitmapResidentImage> bitmapResidentImages_;
     std::vector<BitmapResidentImage> bitmapResidentGraveyard_;
     uint64_t bitmapResidentLruClock_ = 0;
+#if defined(__ANDROID__)
+    uint32_t bitmapSweepFrame_ = 0;
+#endif
     // Cap resident entries so a long-lived process with churning bitmaps can't grow
     // unbounded; the least-recently-used entry is retired (fence-gated) past the cap
     // or past the byte budget (Android keeps a tighter budget -- device memory is
@@ -2641,6 +2678,116 @@ void VulkanRenderTarget::Impl::DecodeGpuTimingForCompletedFrame(uint32_t frameIn
     lastGpuTimingSnapshot = snap;
     tf.hasResolvedData = false;
 }
+
+#ifdef __ANDROID__
+// A SurfaceView can disappear briefly even when its Window, Vulkan device
+// and pipelines are still usable. Never keep the old Android surface alive
+// across surfaceDestroyed, including on the warm path.
+JaliumResult VulkanRenderTarget::SetAndroidSurface(
+    const JaliumSurfaceDescriptor* next, int32_t width, int32_t height)
+{
+    if (!lifecycleGate_.TryEnterExclusive()) return JALIUM_ERROR_BUSY;
+    auto exit = MakeScopeExit([this]() noexcept { (void)lifecycleGate_.LeaveExclusive(); });
+    if (!impl_ || !impl_->initialized || !impl_->deviceGeneration) return JALIUM_ERROR_INVALID_STATE;
+    auto& vk = *impl_;
+    std::lock_guard<std::recursive_mutex> driverLock(vk.deviceGeneration->driverCallMutex);
+    if (!vk.DeviceUsable() || vk.swapchainUnusable) return JALIUM_ERROR_DEVICE_LOST;
+
+    if (!next) {
+        if (vk.surface == VK_NULL_HANDLE || vk.swapchain == VK_NULL_HANDLE)
+            return JALIUM_ERROR_INVALID_STATE;
+        // A live retained handle could later refer to an image we drop here.
+        // Fall back to full teardown for unfinished captures and for Vello's
+        // separate compute allocation graph.
+        if (!retainedLayers_.empty() || !retainedCaptureStack_.empty() ||
+            !effectCaptureStack_.empty() || activeTransitionSlot_ >= 0 || vk.velloCompute_)
+            return JALIUM_ERROR_INVALID_STATE;
+        if (vk.WaitDeviceIdleSynchronized("DetachAndroidSurface.deviceWaitIdle") != VK_SUCCESS)
+            return JALIUM_ERROR_DEVICE_LOST;
+        // Keep only reusable device state. Invalidate the descriptors for
+        // both slots before freeing any image they may still reference.
+        if (!vk.ShrinkPerFrameBuffers()) return JALIUM_ERROR_RESOURCE_CREATION_FAILED;
+        vk.DestroyEllipticalFrames();
+        vk.DestroyBlurTempResources();
+        vk.DestroyEffectOffscreenResources();
+        vk.DestroyStencilCoverAttachments();
+        vk.DestroyTransitionImages();
+        vk.DestroyAllRetainedLayerImages();
+        vk.FlushRetiredImageGraveyard();
+
+        // The outgoing drawing context has dropped its bitmaps and font
+        // formats. Their address/instance keyed entries cannot be hit by the
+        // replacement context. Drop both CPU pins and GPU images while idle,
+        // including retired images that would otherwise wait for more frames.
+        vk.selfHostedTextRuns_.Clear();
+        vk.DestroyAllBitmapResidentImages();
+        vk.DestroySwapchainImageResources();
+        vk.DestroySceneImage();
+        vk.InvalidateReadback(/*destroyBufferToo:*/ true);
+        vk.images.clear();
+        vk.destroySwapchain(vk.device, vk.swapchain, nullptr);
+        vk.swapchain = VK_NULL_HANDLE;
+        vk.destroySurface(vk.instance, vk.surface, nullptr);
+        vk.surface = VK_NULL_HANDLE;
+        surface_ = {};
+        // clear() alone retains an entire RGBA canvas (~15 MiB at 1440p)
+        // as well as any snapshots taken during effects and transitions.
+        ResetGpuReplay();
+        std::vector<GpuReplayCommand>().swap(gpuReplayCommands_);
+        std::vector<GpuReplayCommand>().swap(transitionSavedReplayCommands_);
+        std::vector<uint8_t>().swap(pixelBuffer_);
+        std::vector<uint8_t>().swap(lastCapturedPixels_);
+        std::vector<uint8_t>().swap(transitionSavedPixels_);
+        for (auto& slot : transitionSlots_) slot = {};
+        cpuRasterNeededLastFrame_ = false;
+        vk.swapchainRecreatePending = true;
+        vk.lastSubmitMonotonicNs = 0;
+        return JALIUM_OK;
+    }
+
+    if (vk.surface != VK_NULL_HANDLE || vk.swapchain != VK_NULL_HANDLE)
+        return JALIUM_ERROR_INVALID_STATE;
+    if (next->platform != JALIUM_PLATFORM_ANDROID || next->kind != JALIUM_SURFACE_KIND_NATIVE_WINDOW ||
+        !next->handle0 || width <= 0 || height <= 0) return JALIUM_ERROR_INVALID_ARGUMENT;
+
+    VkAndroidSurfaceCreateInfoKHR info {};
+    info.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+    info.window = reinterpret_cast<ANativeWindow*>(next->handle0);
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    if (vk.createAndroidSurface(vk.instance, &info, nullptr, &surface) != VK_SUCCESS ||
+        surface == VK_NULL_HANDLE) return JALIUM_ERROR_RESOURCE_CREATION_FAILED;
+    VkBool32 supported = VK_FALSE;
+    if (vk.getPhysicalDeviceSurfaceSupport(vk.physicalDevice, vk.presentQueueFamilyIndex,
+            surface, &supported) != VK_SUCCESS || !supported) {
+        vk.destroySurface(vk.instance, surface, nullptr);
+        return JALIUM_ERROR_NOT_SUPPORTED;
+    }
+    // From here the target owns the new surface. A failed rebuild retires
+    // the entire target via the caller's normal destruction path.
+    vk.surface = surface;
+    surface_ = *next;
+    if (!vk.RecreateSwapchain(width, height, vsyncEnabled_))
+        return JALIUM_ERROR_RESOURCE_CREATION_FAILED;
+    width_ = width;
+    height_ = height;
+    ResizeCpuCanvas();
+    fullInvalidation_ = true;
+    dirtyRects_.clear();
+    return JALIUM_OK;
+}
+
+extern "C" __attribute__((visibility("default"))) JaliumResult jalium_vulkan_set_android_surface(
+    JaliumRenderTarget* target, const JaliumSurfaceDescriptor* surface, int32_t width, int32_t height)
+{
+    auto* vk = dynamic_cast<VulkanRenderTarget*>(reinterpret_cast<RenderTarget*>(target));
+    if (!vk) return JALIUM_ERROR_INVALID_ARGUMENT;
+    try {
+        return vk->SetAndroidSurface(surface, width, height);
+    } catch (...) {
+        return JALIUM_ERROR_RESOURCE_CREATION_FAILED;
+    }
+}
+#endif
 
 JaliumResult VulkanRenderTarget::Resize(int32_t width, int32_t height)
 {
@@ -3086,6 +3233,40 @@ JaliumResult VulkanRenderTarget::BeginDraw()
         !impl_->swapchainUnusable) {
         return JALIUM_ERROR_INVALID_STATE;
     }
+
+#ifdef __ANDROID__
+    // A busy slot can occupy the Android UI thread in vkWaitForFences for
+    // many refresh intervals. Check it before recording the scene, while the
+    // lifecycle gate can still roll back the frame without acquiring an image
+    // or consuming any damage. The window will retry on its next frame tick.
+    if (impl_ && impl_->initialized && !impl_->swapchainUnusable && impl_->getFenceStatus) {
+        auto& slot = impl_->perFrameStates_[impl_->currentFrame_];
+        if (slot.fencePending && slot.inFlight != VK_NULL_HANDLE) {
+            const auto start = MonotonicNowNs();
+            if (impl_->fencePacing.ShouldDefer(impl_->lastSubmitMonotonicNs, start))
+                return JALIUM_ERROR_INVALID_STATE;
+            const auto status = impl_->NoteVk(impl_->getFenceStatus(impl_->device, slot.inFlight),
+                                              "BeginDraw.getFenceStatus");
+            const auto now = MonotonicNowNs();
+            const auto queryNs = MonotonicDiffNs(start, now);
+            impl_->accumulatingWaitNs += queryNs;
+            impl_->fencePacing.ObserveQuery(status, queryNs);
+            if (status == VK_NOT_READY) {
+                if (slot.firstBusyNs == 0) slot.firstBusyNs = now;
+                if (MonotonicDiffNs(slot.firstBusyNs, now) < kVulkanFrameFenceTimeoutNanoseconds) {
+                    return JALIUM_ERROR_INVALID_STATE;
+                }
+                // A stuck fence must still reach the bounded wait and device
+                // recovery in DrawFrame / DrawReplayFrame.
+            } else if (status == VK_SUCCESS) {
+                slot.fencePending = impl_->fencePending = false;
+            } else if (!impl_->DeviceUsable()) {
+                return JALIUM_ERROR_DEVICE_LOST;
+            }
+        }
+        slot.firstBusyNs = 0;
+    }
+#endif
 
     // Same-extent swapchain repair. An OUT_OF_DATE from acquire/present
     // retires the swapchain permanently, and the recreate latch used to be
@@ -3997,6 +4178,12 @@ bool VulkanRenderTarget::Impl::Initialize(const JaliumSurfaceDescriptor& surface
                 VK_LOG("[Vulkan] vkCreateDebugUtilsMessengerEXT failed; validation messenger not installed\n");
             }
         }
+#ifdef __ANDROID__
+        if (debugMessenger != VK_NULL_HANDLE) {
+            // The shell test checks the same stream as the validation callback.
+            std::fputs("[Vulkan][validation] Android messenger installed\n", stderr);
+        }
+#endif
     }
 
     destroyInstance = LoadInstanceProc<PFN_vkDestroyInstance>(getInstanceProcAddr, instance, "vkDestroyInstance");
@@ -4602,6 +4789,9 @@ bool VulkanRenderTarget::Impl::Initialize(const JaliumSurfaceDescriptor& surface
     createFence = LoadDeviceProc<PFN_vkCreateFence>(getDeviceProcAddr, device, "vkCreateFence");
     destroyFence = LoadDeviceProc<PFN_vkDestroyFence>(getDeviceProcAddr, device, "vkDestroyFence");
     waitForFences = LoadDeviceProc<PFN_vkWaitForFences>(getDeviceProcAddr, device, "vkWaitForFences");
+#ifdef __ANDROID__
+    getFenceStatus = LoadDeviceProc<PFN_vkGetFenceStatus>(getDeviceProcAddr, device, "vkGetFenceStatus");
+#endif
     resetFences = LoadDeviceProc<PFN_vkResetFences>(getDeviceProcAddr, device, "vkResetFences");
     deviceWaitIdle = LoadDeviceProc<PFN_vkDeviceWaitIdle>(getDeviceProcAddr, device, "vkDeviceWaitIdle");
 
@@ -4752,6 +4942,18 @@ bool VulkanRenderTarget::Impl::Initialize(const JaliumSurfaceDescriptor& surface
             }
         }
     }
+
+#ifdef __ANDROID__
+    // Every replay needs a clip header, including frames with no clips.
+    // Allocate the first slot here, before committing to a swapchain. If
+    // host mapping is broken, target creation can still fall back to
+    // Software without writing through a bogus pointer on the first draw.
+    if (!PrepareGraphicsConstantFrame() ||
+        !EnsureEllipticalBuffer(ellipticalFrames_[currentFrame_], 16)) {
+        VK_LOG("[Vulkan] Initialize failed: Android host buffer unavailable\n");
+        return false;
+    }
+#endif
 
     initialized = RecreateSwapchain(width, height, vsync);
     if (!initialized) {
@@ -4925,15 +5127,9 @@ bool VulkanRenderTarget::Impl::RecreateSwapchain(int32_t width, int32_t height, 
     // --- Swapchain extent + preTransform (Android device rotation) ------------------
     // For a variable-extent WSI, size the swapchain to the authoritative managed
     // content dimensions (width/height == the CPU canvas / viewport / layout).
-    // A fixed currentExtent remains authoritative. On Android it can lag a frame
-    // behind during a rotation transition — verified on-device: on the RETURN rotation
-    // the caps still reported the previous orientation (currentExtent=1080x1920,
-    // currentTransform=ROTATE_90) while the RESIZE already carried 1920x1080, so
-    // trusting currentExtent stretched 1920x1080 content into a 1080x1920 image.
-    // Variable extents are clamped to the surface's advertised valid range.
-    // Fixed extents are used verbatim to avoid platform-dependent WSI behavior; the
-    // behavior is identical to before (e.g. Windows / desktop, where width/height also
-    // equal the surface size).
+    // On Android the compositor can report the previous orientation while
+    // SurfaceChanged has already delivered the new buffer dimensions. Other
+    // platforms retain their fixed-extent rules.
     //
     // We always render upright (logical-orientation) content, so we ask the compositor
     // to apply any physical rotation by declaring preTransform = IDENTITY. Windows /
@@ -4945,10 +5141,12 @@ bool VulkanRenderTarget::Impl::RecreateSwapchain(int32_t width, int32_t height, 
 
     VkExtent2D newExtent {};
     if (capabilities.currentExtent.width != std::numeric_limits<uint32_t>::max()) {
-        // A fixed currentExtent is authoritative. Android capability updates may
-        // trail SurfaceChanged during rotation, but a mismatched imageExtent has
-        // platform-dependent behavior on stricter mobile WSI implementations.
         newExtent = capabilities.currentExtent;
+#if defined(__ANDROID__)
+        if (vulkan_android::SupportsSurfaceSize(capabilities, width, height)) {
+            newExtent = { static_cast<uint32_t>(width), static_cast<uint32_t>(height) };
+        }
+#endif
         if (width > 0 && height > 0 &&
             (newExtent.width != static_cast<uint32_t>(width) ||
              newExtent.height != static_cast<uint32_t>(height))) {
@@ -5335,6 +5533,9 @@ bool VulkanRenderTarget::Impl::RecreateSwapchain(int32_t width, int32_t height, 
     // swap chain is meaningless for the new one and would otherwise show as
     // a giant lastFramePresentToReadyNs spike on the first frame after resize.
     lastSubmitMonotonicNs = 0;
+#ifdef __ANDROID__
+    fencePacing = {};
+#endif
     lastFramePresentToReadyNs = 0;
     lastPresentBlockNs = 0;
 
@@ -5923,13 +6124,14 @@ bool VulkanRenderTarget::Impl::EnsureTransitionImagesCapacity(uint32_t width, ui
     return true;
 }
 
-bool VulkanRenderTarget::Impl::EnsureGraphicsResources()
+bool VulkanRenderTarget::Impl::EnsureGraphicsResources(const OptionalPipelines& needs)
 {
     if (swapchain == VK_NULL_HANDLE || images.empty()) {
         VK_LOG("[Vulkan] EnsureGraphicsResources: swapchain=%p images=%zu", (void*)swapchain, images.size());
         return false;
     }
 
+    bool baseResourcesReady = false;
     if (frameRenderPass != VK_NULL_HANDLE && framePipeline != VK_NULL_HANDLE && frameDescriptorSet != VK_NULL_HANDLE &&
         imageViews.size() == images.size() && framebuffers.size() == images.size()) {
         const bool hasAllImageViews = std::all_of(imageViews.begin(), imageViews.end(), [](VkImageView imageView) {
@@ -5943,7 +6145,15 @@ bool VulkanRenderTarget::Impl::EnsureGraphicsResources()
         hasRequiredLcdPipeline =
             !dualSrcBlendSupported || bitmapLcdPipeline != VK_NULL_HANDLE;
 #endif
-        if (hasAllImageViews && hasAllFramebuffers && hasRequiredLcdPipeline) {
+        baseResourcesReady = hasAllImageViews && hasAllFramebuffers && hasRequiredLcdPipeline;
+        if (baseResourcesReady &&
+            (!needs.clearRect || clearRectPipeline != VK_NULL_HANDLE) &&
+            (!needs.inkComposite || inkCompositePipeline != VK_NULL_HANDLE) &&
+            (!needs.blur || blurPipeline != VK_NULL_HANDLE) &&
+            (!needs.backdrop || backdropPipeline != VK_NULL_HANDLE) &&
+            (!needs.glow || glowPipeline != VK_NULL_HANDLE) &&
+            (!needs.liquidGlass || liquidGlassPipeline != VK_NULL_HANDLE) &&
+            (!needs.transition || transitionPipeline != VK_NULL_HANDLE)) {
             return true;
         }
     }
@@ -6040,17 +6250,17 @@ bool VulkanRenderTarget::Impl::EnsureGraphicsResources()
     }
 
     if (frameDescriptorPool == VK_NULL_HANDLE) {
-        // Three sets per frame slot: linear upload, nearest upload, and the
-        // lazily created separable-blur scratch descriptor.
+        // Three upload samplers and up to two separable blur surfaces.
+        constexpr uint32_t setsPerFrame = 5;
         VkDescriptorPoolSize poolSizes[2] {};
         poolSizes[0].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-        poolSizes[0].descriptorCount = MAX_FRAMES_IN_FLIGHT * 4;
+        poolSizes[0].descriptorCount = MAX_FRAMES_IN_FLIGHT * setsPerFrame;
         poolSizes[1].type = VK_DESCRIPTOR_TYPE_SAMPLER;
-        poolSizes[1].descriptorCount = MAX_FRAMES_IN_FLIGHT * 4;
+        poolSizes[1].descriptorCount = MAX_FRAMES_IN_FLIGHT * setsPerFrame;
 
         VkDescriptorPoolCreateInfo poolInfo {};
         poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        poolInfo.maxSets = MAX_FRAMES_IN_FLIGHT * 4;
+        poolInfo.maxSets = MAX_FRAMES_IN_FLIGHT * setsPerFrame;
         poolInfo.poolSizeCount = 2;
         poolInfo.pPoolSizes = poolSizes;
         if (createDescriptorPool(device, &poolInfo, nullptr, &frameDescriptorPool) != VK_SUCCESS || frameDescriptorPool == VK_NULL_HANDLE) {
@@ -6421,7 +6631,7 @@ bool VulkanRenderTarget::Impl::EnsureGraphicsResources()
         }
     }
 
-    if (clearRectPipeline == VK_NULL_HANDLE) {
+    if (needs.clearRect && clearRectPipeline == VK_NULL_HANDLE) {
         VkShaderModule vertexShader = VK_NULL_HANDLE;
         VkShaderModule fragmentShader = VK_NULL_HANDLE;
 
@@ -6653,7 +6863,7 @@ bool VulkanRenderTarget::Impl::EnsureGraphicsResources()
     // stroke rasterizers, WIC/stb images, the foreign-ink readback upload) are
     // unaffected. bitmapPipelineLayout is guaranteed non-null here (its creation
     // above returns false on failure).
-    if (inkCompositePipeline == VK_NULL_HANDLE) {
+    if (needs.inkComposite && inkCompositePipeline == VK_NULL_HANDLE) {
         VkShaderModule vertexShader = VK_NULL_HANDLE;
         VkShaderModule fragmentShader = VK_NULL_HANDLE;
 
@@ -7242,7 +7452,7 @@ bool VulkanRenderTarget::Impl::EnsureGraphicsResources()
         }
     }
 
-    if (blurPipeline == VK_NULL_HANDLE) {
+    if (needs.blur && blurPipeline == VK_NULL_HANDLE) {
         VkShaderModule vertexShader = VK_NULL_HANDLE;
         VkShaderModule fragmentShader = VK_NULL_HANDLE;
 
@@ -7366,7 +7576,7 @@ bool VulkanRenderTarget::Impl::EnsureGraphicsResources()
         }
     }
 
-    if (backdropPipeline == VK_NULL_HANDLE) {
+    if (needs.backdrop && backdropPipeline == VK_NULL_HANDLE) {
         VkShaderModule vertexShader = VK_NULL_HANDLE;
         VkShaderModule fragmentShader = VK_NULL_HANDLE;
 
@@ -7481,7 +7691,7 @@ bool VulkanRenderTarget::Impl::EnsureGraphicsResources()
         }
     }
 
-    if (glowPipeline == VK_NULL_HANDLE) {
+    if (needs.glow && glowPipeline == VK_NULL_HANDLE) {
         VkShaderModule vertexShader = VK_NULL_HANDLE;
         VkShaderModule fragmentShader = VK_NULL_HANDLE;
 
@@ -7598,7 +7808,7 @@ bool VulkanRenderTarget::Impl::EnsureGraphicsResources()
         }
     }
 
-    if (liquidGlassPipeline == VK_NULL_HANDLE) {
+    if (needs.liquidGlass && liquidGlassPipeline == VK_NULL_HANDLE) {
         VkShaderModule vertexShader = VK_NULL_HANDLE;
         VkShaderModule fragmentShader = VK_NULL_HANDLE;
 
@@ -7612,8 +7822,16 @@ bool VulkanRenderTarget::Impl::EnsureGraphicsResources()
 
         VkShaderModuleCreateInfo fragmentShaderInfo {};
         fragmentShaderInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+#ifdef JALIUM_ANDROID_GLASS
+        static constexpr uint32_t glassFragment[] =
+#include "liquid_glass_android.inc"
+        ;
+        fragmentShaderInfo.codeSize = sizeof(glassFragment);
+        fragmentShaderInfo.pCode = glassFragment;
+#else
         fragmentShaderInfo.codeSize = kLiquidGlassQuadFragmentShaderSpvSize;
         fragmentShaderInfo.pCode = kLiquidGlassQuadFragmentShaderSpv;
+#endif
         if (CreateGraphicsShaderModule(&fragmentShaderInfo, &fragmentShader) != VK_SUCCESS || fragmentShader == VK_NULL_HANDLE) {
             destroyShaderModule(device, vertexShader, nullptr);
             return false;
@@ -8044,7 +8262,7 @@ bool VulkanRenderTarget::Impl::EnsureGraphicsResources()
         }
     }
 
-    if (transitionPipeline == VK_NULL_HANDLE) {
+    if (needs.transition && transitionPipeline == VK_NULL_HANDLE) {
         VkShaderModule vertexShader = VK_NULL_HANDLE;
         VkShaderModule fragmentShader = VK_NULL_HANDLE;
 
@@ -8145,6 +8363,10 @@ bool VulkanRenderTarget::Impl::EnsureGraphicsResources()
         }
     }
 
+    // Compiling a newly requested pipeline does not invalidate the
+    // existing descriptor sets or the other in-flight frame's attachments.
+    if (baseResourcesReady) return true;
+
     imageViews.resize(images.size(), VK_NULL_HANDLE);
     framebuffers.resize(images.size(), VK_NULL_HANDLE);
     for (size_t index = 0; index < images.size(); ++index) {
@@ -8202,6 +8424,20 @@ uint32_t VulkanRenderTarget::Impl::FindMemoryType(uint32_t typeFilter, VkMemoryP
     return VK_QUEUE_FAMILY_IGNORED;
 }
 
+// Only for VK_DESCRIPTOR_TYPE_SAMPLER, never for a combined image sampler.
+// An Android layer can leave imageView wrapped because this descriptor ignores
+// it. gfxstream still marshals the field and can fault on that wrapped handle.
+// Desktop NVIDIA drivers historically dereference a null view here instead.
+static VkDescriptorImageInfo SeparateSamplerInfo(VkSampler sampler, VkImageView view) noexcept
+{
+#ifdef __ANDROID__
+    (void)view;
+    return { sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+#else
+    return { sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+#endif
+}
+
 bool VulkanRenderTarget::Impl::UpdateFrameDescriptorSet()
 {
     if (frameDescriptorSet == VK_NULL_HANDLE || uploadImageView == VK_NULL_HANDLE || frameSampler == VK_NULL_HANDLE) {
@@ -8215,13 +8451,7 @@ bool VulkanRenderTarget::Impl::UpdateFrameDescriptorSet()
     sampledImageInfo.imageView = uploadImageView;
     sampledImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-    VkDescriptorImageInfo samplerInfo {};
-    samplerInfo.sampler = frameSampler;
-    // Spec says imageView is ignored for VK_DESCRIPTOR_TYPE_SAMPLER, but the
-    // NVIDIA driver dereferences it anyway (null + offset 0x3104 → AV).
-    // Supply the upload view so the driver sees a valid handle.
-    samplerInfo.imageView = uploadImageView;
-    samplerInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const auto samplerInfo = SeparateSamplerInfo(frameSampler, uploadImageView);
 
     VkWriteDescriptorSet writes[2] {};
     writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -8242,12 +8472,7 @@ bool VulkanRenderTarget::Impl::UpdateFrameDescriptorSet()
     for (const auto& [set, sampler] : {std::pair{frameDescriptorSetNearest, framePointSampler},
                                      std::pair{frameDescriptorSetBilinear, frameBilinearSampler}}) {
         if (set == VK_NULL_HANDLE || sampler == VK_NULL_HANDLE) continue;
-        VkDescriptorImageInfo pointSamplerInfo {};
-        pointSamplerInfo.sampler = sampler;
-        // Same NVIDIA-driver workaround as above: hand the sampler write a
-        // valid image view even though the spec says it is ignored.
-        pointSamplerInfo.imageView = uploadImageView;
-        pointSamplerInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        const auto pointSamplerInfo = SeparateSamplerInfo(sampler, uploadImageView);
 
         VkWriteDescriptorSet nearestWrites[2] {};
         nearestWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -8441,10 +8666,7 @@ bool VulkanRenderTarget::Impl::RefreshTransitionImageBindings(VkDescriptorSet se
     imageInfos[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     imageInfos[1].imageView = transitionImageViews[1];
     imageInfos[1].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    imageInfos[2].sampler = frameSampler;
-    // NVIDIA driver workaround: dereferences imageView even for SAMPLER type.
-    imageInfos[2].imageView = transitionImageViews[0];
-    imageInfos[2].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    imageInfos[2] = SeparateSamplerInfo(frameSampler, transitionImageViews[0]);
 
     VkWriteDescriptorSet writes[3] {};
     for (uint32_t index = 0; index < 3; ++index) {
@@ -8521,6 +8743,37 @@ VkResult VulkanRenderTarget::Impl::CreateEllipticalPipelineLayout(const VkPipeli
     return createPipelineLayout(device, &extended, nullptr, output);
 }
 
+bool VulkanRenderTarget::Impl::EnsureEllipticalBuffer(EllipticalClipFrame& frame, VkDeviceSize bytes)
+{
+    if (frame.buffer && frame.capacity >= bytes) return true;
+    VkBuffer buffer = VK_NULL_HANDLE; VkDeviceMemory memory = VK_NULL_HANDLE; void* mapped = nullptr;
+    auto Cleanup = [&] {
+        if (mapped) unmapMemory(device, memory);
+        if (buffer) destroyBuffer(device, buffer, nullptr);
+        if (memory) freeMemory(device, memory, nullptr);
+    };
+    VkBufferCreateInfo info {}; info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    info.size = std::max<VkDeviceSize>(4096, (bytes + 4095) & ~VkDeviceSize(4095));
+    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT; info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (NoteVk(createBuffer(device, &info, nullptr, &buffer), "ellipticalClip.createBuffer") != VK_SUCCESS) return false;
+    VkMemoryRequirements requirements {}; getBufferMemoryRequirements(device, buffer, &requirements);
+    auto type = FindMemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (type == VK_QUEUE_FAMILY_IGNORED) { Cleanup(); return false; }
+    VkMemoryAllocateInfo allocation {}; allocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocation.allocationSize = requirements.size; allocation.memoryTypeIndex = type;
+    if (NoteVk(allocateMemory(device, &allocation, nullptr, &memory), "ellipticalClip.allocateMemory") != VK_SUCCESS ||
+        NoteVk(bindBufferMemory(device, buffer, memory, 0), "ellipticalClip.bindBuffer") != VK_SUCCESS ||
+        NoteVk(vulkan_memory::MapHostBuffer(mapMemory, unmapMemory, device, memory,
+                   allocation.allocationSize, &mapped), "ellipticalClip.mapMemory") != VK_SUCCESS) {
+        Cleanup(); return false;
+    }
+    if (frame.mapped) unmapMemory(device, frame.memory);
+    if (frame.buffer) destroyBuffer(device, frame.buffer, nullptr);
+    if (frame.memory) freeMemory(device, frame.memory, nullptr);
+    frame.buffer = buffer; frame.memory = memory; frame.mapped = mapped; frame.capacity = info.size;
+    return true;
+}
+
 bool VulkanRenderTarget::Impl::PrepareEllipticalFrame(const std::vector<GpuReplayCommand>& commands,
     const std::vector<VkImpellerDrawBatch>* batches)
 {
@@ -8559,32 +8812,7 @@ bool VulkanRenderTarget::Impl::PrepareEllipticalFrame(const std::vector<GpuRepla
         info.maxSets = frame.poolCapacity; info.poolSizeCount = 1; info.pPoolSizes = &size;
         if (NoteVk(createDescriptorPool(device, &info, nullptr, &frame.pool), "ellipticalClip.createPool") != VK_SUCCESS) return false;
     }
-    if (!frame.buffer || frame.capacity < bytes) {
-        VkBuffer buffer = VK_NULL_HANDLE; VkDeviceMemory memory = VK_NULL_HANDLE; void* mapped = nullptr;
-        auto Cleanup = [&] {
-            if (mapped) unmapMemory(device, memory);
-            if (buffer) destroyBuffer(device, buffer, nullptr);
-            if (memory) freeMemory(device, memory, nullptr);
-        };
-        VkBufferCreateInfo info {}; info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        info.size = std::max<VkDeviceSize>(4096, (bytes + 4095) & ~VkDeviceSize(4095));
-        info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT; info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        if (NoteVk(createBuffer(device, &info, nullptr, &buffer), "ellipticalClip.createBuffer") != VK_SUCCESS) return false;
-        VkMemoryRequirements requirements {}; getBufferMemoryRequirements(device, buffer, &requirements);
-        auto type = FindMemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if (type == VK_QUEUE_FAMILY_IGNORED) { Cleanup(); return false; }
-        VkMemoryAllocateInfo allocation {}; allocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        allocation.allocationSize = requirements.size; allocation.memoryTypeIndex = type;
-        if (NoteVk(allocateMemory(device, &allocation, nullptr, &memory), "ellipticalClip.allocateMemory") != VK_SUCCESS ||
-            NoteVk(bindBufferMemory(device, buffer, memory, 0), "ellipticalClip.bindBuffer") != VK_SUCCESS ||
-            NoteVk(mapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped), "ellipticalClip.mapMemory") != VK_SUCCESS) {
-            Cleanup(); return false;
-        }
-        if (frame.mapped) unmapMemory(device, frame.memory);
-        if (frame.buffer) destroyBuffer(device, frame.buffer, nullptr);
-        if (frame.memory) freeMemory(device, frame.memory, nullptr);
-        frame.buffer = buffer; frame.memory = memory; frame.mapped = mapped; frame.capacity = info.size;
-    }
+    if (!EnsureEllipticalBuffer(frame, bytes)) return false;
     for (size_t index = 0; index < clips.size(); ++index) {
         const auto& clip = clips[index];
         auto* destination = static_cast<uint8_t*>(frame.mapped) + offsets[index];
@@ -8738,7 +8966,8 @@ bool VulkanRenderTarget::Impl::CreateGraphicsConstantChunk(GraphicsConstantChunk
             "graphicsConstants.allocateMemory") != VK_SUCCESS ||
         NoteVk(bindBufferMemory(device, chunk.buffer, chunk.memory, 0),
             "graphicsConstants.bindBuffer") != VK_SUCCESS ||
-        NoteVk(mapMemory(device, chunk.memory, 0, VK_WHOLE_SIZE, 0, &chunk.mapped),
+        NoteVk(vulkan_memory::MapHostBuffer(mapMemory, unmapMemory, device, chunk.memory,
+                   allocation.allocationSize, &chunk.mapped),
             "graphicsConstants.mapMemory") != VK_SUCCESS) return false;
     VkDescriptorPoolSize poolSize { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 };
     VkDescriptorPoolCreateInfo poolInfo {};
@@ -8889,8 +9118,8 @@ bool VulkanRenderTarget::Impl::EnsureStagingCapacity(VkDeviceSize requiredSize)
         return false;
     }
 
-    if (mapMemory(device, candidateMemory, 0, VK_WHOLE_SIZE, 0,
-                  &candidateMapped) != VK_SUCCESS || !candidateMapped) {
+    if (vulkan_memory::MapHostBuffer(mapMemory, unmapMemory, device, candidateMemory,
+            allocateInfo.allocationSize, &candidateMapped) != VK_SUCCESS || !candidateMapped) {
         candidateMapped = nullptr;
         destroyCandidate();
         return false;
@@ -9239,8 +9468,8 @@ bool VulkanRenderTarget::Impl::EnsureTextAtlasStaging(VkDeviceSize size)
         DestroyTextAtlasStagingSlot(candidate);
         return false;
     }
-    if (mapMemory(device, candidate.memory, 0, VK_WHOLE_SIZE, 0,
-                  &candidate.mapped) != VK_SUCCESS || !candidate.mapped) {
+    if (vulkan_memory::MapHostBuffer(mapMemory, unmapMemory, device, candidate.memory,
+            allocateInfo.allocationSize, &candidate.mapped) != VK_SUCCESS || !candidate.mapped) {
         candidate.mapped = nullptr;
         DestroyTextAtlasStagingSlot(candidate);
         return false;
@@ -9533,7 +9762,7 @@ void VulkanRenderTarget::Impl::DestroyGraphicsResources()
         destroyDescriptorPool(device, frameDescriptorPool, nullptr);
         frameDescriptorPool = VK_NULL_HANDLE;
     }
-    // blurTempDescriptorSet is allocated from frameDescriptorPool. Free every
+    // The blur descriptors are allocated from frameDescriptorPool. Free every
     // stale descriptor first; only then may its image view be destroyed.
     DestroyBlurTempResources();
 #ifdef _WIN32
@@ -9841,45 +10070,11 @@ void VulkanRenderTarget::Impl::DestroyPerFrameResources()
     currentFrame_ = 0;
 }
 
-// Releases the per-frame staging buffers, upload images, and engine batch
-// buffers — but keeps the per-frame fences, semaphores, command buffers,
-// descriptor sets, and renderFinishedPerImage semaphores intact so the next
-// BeginFrame can resume rendering without re-initializing the per-frame
-// command-buffer protocol. EnsureStagingCapacity / EnsureUploadImage /
-// EnsureEngineBatchBuffer all check their alias-field capacity first; once
-// we zero those, the next draw lazily re-allocates with the smallest power-
-// of-two it actually needs, which on a now-quiet UI is typically a fraction
-// of the peak.
-//
-// This is intentionally not used by the periodic ReclaimIdleResources path:
-// that callback is driven by active rendering ticks and cannot prove device
-// idleness. Keep this primitive isolated for a future explicit memory-pressure
-// path that can accept a synchronous device drain.
+// The caller has already waited for device idleness. Keep the frame ring's
+// command buffers and synchronization objects. The next draw will lazily
+// allocate staging, images and descriptor sets for the new surface.
 bool VulkanRenderTarget::Impl::ShrinkPerFrameBuffers()
 {
-    if (!device || !deviceWaitIdle) {
-        return false;
-    }
-    // Lost RT → never poke the device from the managed idle reclaimer (it
-    // keeps ticking ~2s while recovery is throttled). Nothing here has a
-    // consumer anymore — BeginDraw's gate rejects all further frames and
-    // Destroy() reclaims everything.
-    if (!DeviceUsable()) {
-        return false;
-    }
-
-    // Drain all in-flight GPU work so it is safe to destroy the per-frame
-    // VkBuffer / VkImage / VkDeviceMemory objects below. The only
-    // alternative is a deferred-destroy queue keyed on per-frame fences;
-    // since this path runs at most once every IdleTimeoutMs (default 2 s)
-    // on an idle UI, deferring would only add complexity without saving
-    // any wall-clock time — the wait completes immediately when there is
-    // nothing in flight.
-    if (WaitDeviceIdleSynchronized(
-            "ShrinkPerFrameBuffers.deviceWaitIdle") != VK_SUCCESS) {
-        return false;
-    }
-
     // Make sure the alias slot is written back into perFrameStates_ first,
     // otherwise the iteration below would free stale slot pointers and leak
     // the live alias allocations.
@@ -9899,7 +10094,8 @@ bool VulkanRenderTarget::Impl::ShrinkPerFrameBuffers()
             s.frameDescriptorSet = VK_NULL_HANDLE;
             s.frameDescriptorSetNearest = VK_NULL_HANDLE;
             s.frameDescriptorSetBilinear = VK_NULL_HANDLE;
-            s.blurTempDescriptorSet = VK_NULL_HANDLE;
+            s.horizontalBlur.descriptorSet = VK_NULL_HANDLE;
+            s.glassBlur.descriptorSet = VK_NULL_HANDLE;
         }
         frameDescriptorSet = VK_NULL_HANDLE;
         frameDescriptorSetNearest = VK_NULL_HANDLE;
@@ -9920,14 +10116,18 @@ bool VulkanRenderTarget::Impl::ShrinkPerFrameBuffers()
         textDescriptorSetSmooth = VK_NULL_HANDLE;
     }
 #endif
-    for (auto pool : customShaderDescPools) {
-        if (pool != VK_NULL_HANDLE &&
-            (!resetDescriptorPool ||
-             NoteVk(resetDescriptorPool(device, pool, 0),
-                    "ShrinkPerFrameBuffers.resetCustomShaderDescriptorPool") !=
-                 VK_SUCCESS)) {
+    auto resetPool = [this](VkDescriptorPool pool, const char* where) {
+        return !pool || (resetDescriptorPool &&
+            NoteVk(resetDescriptorPool(device, pool, 0), where) == VK_SUCCESS);
+    };
+    if (!resetPool(transitionDescriptorPool, "ShrinkPerFrameBuffers.transition")) return false;
+    transitionDescriptorSet = VK_NULL_HANDLE;
+    for (auto& slot : perFrameStates_) slot.transitionDescriptorSet = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
+        if (!resetPool(customShaderDescPools[i], "ShrinkPerFrameBuffers.customShader") ||
+            !resetPool(inkBlitDescriptorPools[i], "ShrinkPerFrameBuffers.ink") ||
+            !resetPool(velloCompositeDescPools[i], "ShrinkPerFrameBuffers.composite"))
             return false;
-        }
     }
 
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; ++i) {
@@ -9992,12 +10192,11 @@ bool VulkanRenderTarget::Impl::ShrinkPerFrameBuffers()
         }
         s.deferredDestroyBuffers.clear();
 
-        // Intentionally NOT touched: commandBuffer, inFlight (fence),
-        // imageAvailable (semaphore), frameDescriptorSet, submitted,
-        // initialized — those describe the per-frame protocol state the
-        // command-buffer ring depends on. Destroying them would force a
-        // full PerFrameState rebuild on the next draw, which is the job of
-        // DestroyPerFrameResources at swapchain teardown, not idle reclaim.
+        for (auto* surface : s.deferredExternalVideoSurfaces) {
+            if (surface) surface->ReleaseForFrame();
+        }
+        s.deferredExternalVideoSurfaces.clear();
+        s.deferredInkImageGenerations.clear();
     }
 
     // Re-aliase the current slot's now-zeroed values into the alias fields
@@ -10108,7 +10307,8 @@ bool VulkanRenderTarget::Impl::RecordImageReadbackCopy(VkImage sourceImage, VkIm
             return false;
         }
         if (bindBufferMemory(device, readbackBuffer_, readbackMemory_, 0) != VK_SUCCESS ||
-            mapMemory(device, readbackMemory_, 0, VK_WHOLE_SIZE, 0, &readbackMapped_) != VK_SUCCESS ||
+            vulkan_memory::MapHostBuffer(mapMemory, unmapMemory, device, readbackMemory_,
+                allocateInfo.allocationSize, &readbackMapped_) != VK_SUCCESS ||
             !readbackMapped_) {
             destroyBuffer(device, readbackBuffer_, nullptr);
             freeMemory(device, readbackMemory_, nullptr);
@@ -10306,7 +10506,7 @@ bool VulkanRenderTarget::Impl::DrawFrame(const uint8_t* pixels, uint32_t width, 
         EndFrame();
         return false;
     }
-    if (!EnsureGraphicsResources()) {
+    if (!EnsureGraphicsResources({})) {
         VK_LOG("[Vulkan] DrawFrame: EnsureGraphicsResources failed\n");
         EndFrame();
         return false;
@@ -10919,7 +11119,8 @@ bool VulkanRenderTarget::Impl::EnsureEngineBatchBuffer(uint32_t frameIdx, VkDevi
         return false;
     }
     if (bindBufferMemory(device, newBuffer, newMemory, 0) != VK_SUCCESS
-        || mapMemory(device, newMemory, 0, allocSize, 0, &newMapped) != VK_SUCCESS) {
+        || vulkan_memory::MapHostBuffer(mapMemory, unmapMemory, device, newMemory,
+               allocSize, &newMapped) != VK_SUCCESS) {
         freeMemory(device, newMemory, nullptr);
         destroyBuffer(device, newBuffer, nullptr);
         return false;
@@ -11189,10 +11390,7 @@ bool VulkanRenderTarget::Impl::EnsureEffectOffscreenResources(VkExtent2D extent)
         VkDescriptorImageInfo viewInfo {};
         viewInfo.imageView = effectOffscreenView;
         viewInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        VkDescriptorImageInfo sampInfo {};
-        sampInfo.sampler = effectOffscreenSampler;
-        sampInfo.imageView = effectOffscreenView;   // NVIDIA derefs imageView even for SAMPLER (see frame set)
-        sampInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        const auto sampInfo = SeparateSamplerInfo(effectOffscreenSampler, effectOffscreenView);
         VkWriteDescriptorSet w[2] {};
         w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w[0].dstSet = effectOffscreenDescriptorSet; w[0].dstBinding = 0; w[0].descriptorCount = 1;
@@ -11247,7 +11445,7 @@ void VulkanRenderTarget::Impl::DestroyEffectOffscreenResources()
     effectOffscreenW = 0; effectOffscreenH = 0;
 }
 
-bool VulkanRenderTarget::Impl::EnsureBlurTempResources(VkExtent2D requestedExtent)
+bool VulkanRenderTarget::Impl::EnsureBlurTempResources(BlurSurface& surface, VkExtent2D requestedExtent)
 {
     if (device == VK_NULL_HANDLE || requestedExtent.width == 0 || requestedExtent.height == 0 ||
         frameDescriptorSetLayout == VK_NULL_HANDLE || frameDescriptorPool == VK_NULL_HANDLE ||
@@ -11290,10 +11488,9 @@ bool VulkanRenderTarget::Impl::EnsureBlurTempResources(VkExtent2D requestedExten
         }
     }
 
-    auto& slot = perFrameStates_[currentFrame_];
-    if (slot.blurTempImage != VK_NULL_HANDLE &&
-        slot.blurTempWidth >= requestedExtent.width && slot.blurTempHeight >= requestedExtent.height &&
-        slot.blurTempFramebuffer != VK_NULL_HANDLE && slot.blurTempDescriptorSet != VK_NULL_HANDLE) {
+    if (surface.image != VK_NULL_HANDLE &&
+        surface.width >= requestedExtent.width && surface.height >= requestedExtent.height &&
+        surface.framebuffer != VK_NULL_HANDLE && surface.descriptorSet != VK_NULL_HANDLE) {
         return true;
     }
 
@@ -11301,8 +11498,8 @@ bool VulkanRenderTarget::Impl::EnsureBlurTempResources(VkExtent2D requestedExten
     // often alternate capture sizes; exact-size reallocation would turn that
     // into descriptor/image churn every frame. UVs always use the actual stored
     // dimensions, so unused capacity is harmless.
-    const uint32_t targetWidth = std::max(requestedExtent.width, slot.blurTempWidth);
-    const uint32_t targetHeight = std::max(requestedExtent.height, slot.blurTempHeight);
+    const uint32_t targetWidth = std::max(requestedExtent.width, surface.width);
+    const uint32_t targetHeight = std::max(requestedExtent.height, surface.height);
 
     // Build the replacement completely before touching the live slot. In
     // particular, vkUpdateDescriptorSets on NVIDIA may dereference the
@@ -11396,7 +11593,7 @@ bool VulkanRenderTarget::Impl::EnsureBlurTempResources(VkExtent2D requestedExten
         return false;
     }
 
-    VkDescriptorSet replacementDescriptorSet = slot.blurTempDescriptorSet;
+    VkDescriptorSet replacementDescriptorSet = surface.descriptorSet;
     if (replacementDescriptorSet == VK_NULL_HANDLE) {
         VkDescriptorSetAllocateInfo descriptorAllocateInfo {};
         descriptorAllocateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -11413,10 +11610,12 @@ bool VulkanRenderTarget::Impl::EnsureBlurTempResources(VkExtent2D requestedExten
     VkDescriptorImageInfo sampledImageInfo {};
     sampledImageInfo.imageView = newView;
     sampledImageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    VkDescriptorImageInfo samplerInfo {};
-    samplerInfo.sampler = frameSampler;
-    samplerInfo.imageView = newView;
-    samplerInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+#ifdef __ANDROID__
+    // Refraction of the filtered image needs bilinear taps, never anisotropy.
+    const auto samplerInfo = SeparateSamplerInfo(frameBilinearSampler ? frameBilinearSampler : frameSampler, newView);
+#else
+    const auto samplerInfo = SeparateSamplerInfo(frameSampler, newView);
+#endif
     VkWriteDescriptorSet writes[2] {};
     writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     writes[0].dstSet = replacementDescriptorSet;
@@ -11432,52 +11631,50 @@ bool VulkanRenderTarget::Impl::EnsureBlurTempResources(VkExtent2D requestedExten
     writes[1].pImageInfo = &samplerInfo;
     updateDescriptorSets(device, 2, writes, 0, nullptr);
 
-    if (slot.blurTempFramebuffer != VK_NULL_HANDLE && destroyFramebuffer) {
-        destroyFramebuffer(device, slot.blurTempFramebuffer, nullptr);
+    if (surface.framebuffer != VK_NULL_HANDLE && destroyFramebuffer) {
+        destroyFramebuffer(device, surface.framebuffer, nullptr);
     }
-    if (slot.blurTempView != VK_NULL_HANDLE && destroyImageView) {
-        destroyImageView(device, slot.blurTempView, nullptr);
+    if (surface.view != VK_NULL_HANDLE && destroyImageView) {
+        destroyImageView(device, surface.view, nullptr);
     }
-    if (slot.blurTempImage != VK_NULL_HANDLE && destroyImage) {
-        destroyImage(device, slot.blurTempImage, nullptr);
+    if (surface.image != VK_NULL_HANDLE && destroyImage) {
+        destroyImage(device, surface.image, nullptr);
     }
-    if (slot.blurTempMemory != VK_NULL_HANDLE && freeMemory) {
-        freeMemory(device, slot.blurTempMemory, nullptr);
+    if (surface.memory != VK_NULL_HANDLE && freeMemory) {
+        freeMemory(device, surface.memory, nullptr);
     }
-    slot.blurTempImage = newImage;
-    slot.blurTempMemory = newMemory;
-    slot.blurTempView = newView;
-    slot.blurTempFramebuffer = newFramebuffer;
-    slot.blurTempDescriptorSet = replacementDescriptorSet;
-    slot.blurTempWidth = targetWidth;
-    slot.blurTempHeight = targetHeight;
+    surface.image = newImage;
+    surface.memory = newMemory;
+    surface.view = newView;
+    surface.framebuffer = newFramebuffer;
+    surface.descriptorSet = replacementDescriptorSet;
+    surface.width = targetWidth;
+    surface.height = targetHeight;
     return true;
 }
 
 void VulkanRenderTarget::Impl::DestroyBlurTempResources()
 {
-    for (auto& slot : perFrameStates_) {
+    auto release = [&](BlurSurface& surface) {
         if (device != VK_NULL_HANDLE) {
-            if (slot.blurTempFramebuffer != VK_NULL_HANDLE && destroyFramebuffer) {
-                destroyFramebuffer(device, slot.blurTempFramebuffer, nullptr);
+            if (surface.framebuffer != VK_NULL_HANDLE && destroyFramebuffer) {
+                destroyFramebuffer(device, surface.framebuffer, nullptr);
             }
-            if (slot.blurTempView != VK_NULL_HANDLE && destroyImageView) {
-                destroyImageView(device, slot.blurTempView, nullptr);
+            if (surface.view != VK_NULL_HANDLE && destroyImageView) {
+                destroyImageView(device, surface.view, nullptr);
             }
-            if (slot.blurTempImage != VK_NULL_HANDLE && destroyImage) {
-                destroyImage(device, slot.blurTempImage, nullptr);
+            if (surface.image != VK_NULL_HANDLE && destroyImage) {
+                destroyImage(device, surface.image, nullptr);
             }
-            if (slot.blurTempMemory != VK_NULL_HANDLE && freeMemory) {
-                freeMemory(device, slot.blurTempMemory, nullptr);
+            if (surface.memory != VK_NULL_HANDLE && freeMemory) {
+                freeMemory(device, surface.memory, nullptr);
             }
         }
-        slot.blurTempFramebuffer = VK_NULL_HANDLE;
-        slot.blurTempView = VK_NULL_HANDLE;
-        slot.blurTempImage = VK_NULL_HANDLE;
-        slot.blurTempMemory = VK_NULL_HANDLE;
-        slot.blurTempDescriptorSet = VK_NULL_HANDLE;
-        slot.blurTempWidth = 0;
-        slot.blurTempHeight = 0;
+        surface = {};
+    };
+    for (auto& slot : perFrameStates_) {
+        release(slot.horizontalBlur);
+        release(slot.glassBlur);
     }
     if (device != VK_NULL_HANDLE && blurTempRenderPassClear != VK_NULL_HANDLE && destroyRenderPass) {
         destroyRenderPass(device, blurTempRenderPassClear, nullptr);
@@ -11603,10 +11800,7 @@ VulkanRenderTarget::Impl::EnsureRetainedLayerImage(const void* key, uint32_t w, 
     VkDescriptorImageInfo viewInfo {};
     viewInfo.imageView = img.view;
     viewInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    VkDescriptorImageInfo sampInfo {};
-    sampInfo.sampler = frameSampler;
-    sampInfo.imageView = img.view;   // NVIDIA derefs imageView even for the SAMPLER binding
-    sampInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const auto sampInfo = SeparateSamplerInfo(frameSampler, img.view);
     VkWriteDescriptorSet wd[2] {};
     wd[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     wd[0].dstSet = img.descSet; wd[0].dstBinding = 0; wd[0].descriptorCount = 1;
@@ -11799,12 +11993,12 @@ VulkanRenderTarget::Impl::EnsureBitmapResidentImage(const void* key, uint32_t w,
     img.descSetLinear  = sets[0];
     img.descSetNearest = sets[1];
     img.descSetBilinear = sets[2];
-    // Write both sets: same view, differing sampler.
+    // Write all three sets with the same sampled image and different samplers.
     VkDescriptorImageInfo viewInfoL {}; viewInfoL.imageView = img.view; viewInfoL.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    VkDescriptorImageInfo sampInfoL {}; sampInfoL.sampler = frameSampler;      sampInfoL.imageView = img.view; sampInfoL.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const auto sampInfoL = SeparateSamplerInfo(frameSampler, img.view);
     VkDescriptorImageInfo viewInfoN {}; viewInfoN.imageView = img.view; viewInfoN.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    VkDescriptorImageInfo sampInfoN {}; sampInfoN.sampler = framePointSampler; sampInfoN.imageView = img.view; sampInfoN.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    VkDescriptorImageInfo sampInfoB=sampInfoL; sampInfoB.sampler=frameBilinearSampler;
+    const auto sampInfoN = SeparateSamplerInfo(framePointSampler, img.view);
+    const auto sampInfoB = SeparateSamplerInfo(frameBilinearSampler, img.view);
     VkWriteDescriptorSet wd[6] {};
     wd[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wd[0].dstSet = img.descSetLinear;  wd[0].dstBinding = 0; wd[0].descriptorCount = 1; wd[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; wd[0].pImageInfo = &viewInfoL;
     wd[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wd[1].dstSet = img.descSetLinear;  wd[1].dstBinding = 1; wd[1].descriptorCount = 1; wd[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;       wd[1].pImageInfo = &sampInfoL;
@@ -11834,6 +12028,21 @@ void VulkanRenderTarget::Impl::RetireBitmapResidentImage(const void* key)
 
 void VulkanRenderTarget::Impl::EvictBitmapResidentImagesIfNeeded()
 {
+#if defined(__ANDROID__)
+    selfHostedTextRuns_.FinishFrame(16u * 1024u * 1024u);
+    // Text runs and caller-owned bitmaps share their pixels with the GPU
+    // cache. If the cache alone still pins the buffer, no draw can hit its
+    // identity again. Periodically retire these through the existing fence
+    // queue, before the normal limits evict images still owned by a view.
+    if ((++bitmapSweepFrame_ & 15u) == 0) {
+        for (auto it = bitmapResidentImages_.begin(); it != bitmapResidentImages_.end();) {
+            auto current = it++;
+            if (current->second.pin.use_count() == 1) {
+                RetireBitmapResidentImage(current->first);
+            }
+        }
+    }
+#endif
     // Retire least-recently-used entries (fence-gated) until under both the
     // entry cap and the byte budget. Called at frame end when isDrawing_ is
     // winding down; retirement is host-side only.
@@ -12904,6 +13113,17 @@ bool VulkanRenderTarget::Impl::RenderEngineBatches(
                 cmdDraw(cmd, rec.fillCount, 1, 0, 0);
                 // Pass 2: cover — stencil!=0 ⇒ write premult color + self-clear.
                 cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, psoStencilCover);
+#ifdef __ANDROID__
+                // On Android the cover can disappear if it relies on the
+                // preceding stencil fill's push constants. Set its transform
+                // and clip again after binding the color pipeline. The dynamic
+                // uniform path shares the descriptor across both draws.
+                if (!uniformGraphicsConstants) {
+                    cmdPushConstants(cmd, engineBatchPipelineLayout,
+                                     VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                     0, sizeof(ebpc), &ebpc);
+                }
+#endif
                 cmdBindVertexBuffers(cmd, 0, 1, &frame.engineBatchBuffer, &rec.coverOffset);
                 cmdDraw(cmd, 6, 1, 0, 0);
             }
@@ -13561,7 +13781,7 @@ VkPipeline VulkanRenderTarget::Impl::EnsureCustomShaderPipeline(uint64_t hash, c
     // frame, before DrawReplayFrame has created its render pass. A null pass
     // is not legal here: this device does not enable dynamic rendering.
     if (frameRenderPass == VK_NULL_HANDLE) {
-        if (!EnsureGraphicsResources()) return VK_NULL_HANDLE;
+        if (!EnsureGraphicsResources({})) return VK_NULL_HANDLE;
         // Recording precedes DrawReplayFrame::BeginFrame. Preserve the newly
         // allocated per-slot descriptors before BeginFrame reloads the aliases.
         CommitCurrentFrame();
@@ -13785,7 +14005,7 @@ bool VulkanRenderTarget::Impl::EnsureSceneImage()
         return false;
     }
     VkDescriptorImageInfo viewInfo {}; viewInfo.imageView = sceneView_; viewInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    VkDescriptorImageInfo sampInfo {}; sampInfo.sampler = frameSampler; sampInfo.imageView = sceneView_; sampInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const auto sampInfo = SeparateSamplerInfo(frameSampler, sceneView_);
     VkWriteDescriptorSet wd[2] {};
     wd[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wd[0].dstSet = sceneDescSet_; wd[0].dstBinding = 0; wd[0].descriptorCount = 1; wd[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; wd[0].pImageInfo = &viewInfo;
     wd[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wd[1].dstSet = sceneDescSet_; wd[1].dstBinding = 1; wd[1].descriptorCount = 1; wd[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;       wd[1].pImageInfo = &sampInfo;
@@ -13951,17 +14171,6 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
         velloFrameSlotPrepared =
             velloCompute_->PrepareFrameSlot(currentFrame_);
     }
-    if (!EnsureGraphicsResources()) {
-        VK_LOG("[Vulkan] DrawReplayFrame: EnsureGraphicsResources failed");
-        EndFrame();
-        return false;
-    }
-    if (solidRectPipeline == VK_NULL_HANDLE) {
-        VK_LOG("[Vulkan] DrawReplayFrame: solidRectPipeline is null");
-        EndFrame();
-        return false;
-    }
-
     auto& bitmapOffsets = scratch_bitmapOffsets_; bitmapOffsets.assign(commands.size(), 0);
     auto& backdropOffsets = scratch_backdropOffsets_; backdropOffsets.assign(commands.size(), 0);
     auto& liquidGlassOffsets = scratch_liquidGlassOffsets_; liquidGlassOffsets.assign(commands.size(), 0);
@@ -14000,9 +14209,11 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
     uint32_t maxCustomShaderWidth = 0;
     uint32_t maxCustomShaderHeight = 0;
     bool hasCustomShaderCommands = false;
+    OptionalPipelines needs;
     bool hasBitmapCommands = false;
     bool hasBackdropCommands = false;
     bool hasLiquidGlassCommands = false;
+    bool needsGlassBlur = false;
     bool hasBlurCommands = false;
     bool hasPolygonCommands = false;
     bool hasTransitionCommands = false;
@@ -14025,6 +14236,11 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
 
     for (size_t index = 0; index < commands.size(); ++index) {
         const auto& command = commands[index];
+        if constexpr (!OptionalPipelines::eager) {
+            needs.clearRect |= command.kind == GpuReplayCommandKind::ClearRect;
+            needs.inkComposite |= command.kind == GpuReplayCommandKind::InkLayer;
+            needs.glow |= command.kind == GpuReplayCommandKind::Glow;
+        }
         if (command.kind == GpuReplayCommandKind::Bitmap) {
             // C7 retained-layer composite (retainedLayerKey set): sourced from the persistent
             // per-layer GPU image, NO CPU pixels — contributes 0 staging bytes and is handled by
@@ -14107,17 +14323,22 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
 
         if (command.kind == GpuReplayCommandKind::LiquidGlass) {
             const size_t expectedSize = static_cast<size_t>(command.liquidGlass.pixelWidth) * static_cast<size_t>(command.liquidGlass.pixelHeight) * 4u;
-            if (command.liquidGlass.pixelWidth == 0 || command.liquidGlass.pixelHeight == 0 || command.liquidGlass.pixels.size() != expectedSize) {
+            if (command.liquidGlass.pixelWidth == 0 || command.liquidGlass.pixelHeight == 0 ||
+                (!command.liquidGlass.captureLiveScene && command.liquidGlass.pixels.size() != expectedSize)) {
                 EndFrame();
                 return false;
             }
 
-            const VkDeviceSize bytes = static_cast<VkDeviceSize>(expectedSize);
-            liquidGlassOffsets[index] = totalLiquidGlassBytes;
-            totalLiquidGlassBytes += bytes;
+            if (!command.liquidGlass.captureLiveScene) {
+                liquidGlassOffsets[index] = totalLiquidGlassBytes;
+                totalLiquidGlassBytes += static_cast<VkDeviceSize>(expectedSize);
+            }
             maxLiquidGlassWidth = std::max(maxLiquidGlassWidth, command.liquidGlass.pixelWidth);
             maxLiquidGlassHeight = std::max(maxLiquidGlassHeight, command.liquidGlass.pixelHeight);
             hasLiquidGlassCommands = true;
+#ifdef __ANDROID__
+            needsGlassBlur |= command.liquidGlass.blurRadius > 0.5f;
+#endif
             continue;
         }
 
@@ -14243,6 +14464,24 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
             }
         }
 #endif
+    }
+
+    if constexpr (!OptionalPipelines::eager) {
+        // Backdrops and Android glass also use the separable blur pipeline.
+        needs.blur = hasBlurCommands || hasBackdropCommands || needsGlassBlur;
+        needs.backdrop = hasBackdropCommands;
+        needs.liquidGlass = hasLiquidGlassCommands;
+        needs.transition = hasTransitionCommands;
+    }
+    if (!EnsureGraphicsResources(needs)) {
+        VK_LOG("[Vulkan] DrawReplayFrame: EnsureGraphicsResources failed");
+        EndFrame();
+        return false;
+    }
+    if (solidRectPipeline == VK_NULL_HANDLE) {
+        VK_LOG("[Vulkan] DrawReplayFrame: solidRectPipeline is null");
+        EndFrame();
+        return false;
     }
 
     // Resolve the shared upload-image extent before bitmap staging preflight.
@@ -14402,15 +14641,22 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
     // A failed scratch allocation is not fatal: the fragment shaders retain a
     // bounded 5x5 fallback. Normal live effects use this per-frame image for
     // the horizontal pass, reducing an O(radius^2) kernel to O(radius).
+    auto& blurSlot = perFrameStates_[currentFrame_];
     const VkExtent2D requestedBlurTempExtent {
-        std::max(maxBackdropWidth, maxBlurWidth),
-        std::max(maxBackdropHeight, maxBlurHeight)
+        std::max(std::max(maxBackdropWidth, maxBlurWidth), needsGlassBlur ? maxLiquidGlassWidth : 0u),
+        std::max(std::max(maxBackdropHeight, maxBlurHeight), needsGlassBlur ? maxLiquidGlassHeight : 0u)
     };
     const bool blurTempReady =
-        (hasBackdropCommands || hasBlurCommands) &&
+        (hasBackdropCommands || hasBlurCommands || needsGlassBlur) &&
         requestedBlurTempExtent.width > 0 && requestedBlurTempExtent.height > 0 &&
         blurPipeline != VK_NULL_HANDLE &&
-        EnsureBlurTempResources(requestedBlurTempExtent);
+        EnsureBlurTempResources(blurSlot.horizontalBlur, requestedBlurTempExtent);
+#ifdef __ANDROID__
+    // Allocate only for a glass frame. Its second pass must finish before the
+    // refraction shader can sample the same blurred pixels at different UVs.
+    const bool glassBlurReady = needsGlassBlur && blurTempReady &&
+        EnsureBlurTempResources(blurSlot.glassBlur, { maxLiquidGlassWidth, maxLiquidGlassHeight });
+#endif
 
 #ifdef _WIN32
     // Glyph SSBO is now guaranteed resident (EnsureStagingCapacity ran in one of
@@ -14512,7 +14758,7 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
         } else if (command.kind == GpuReplayCommandKind::Backdrop && !command.backdrop.captureLiveScene) {
             const size_t pixelBytes = static_cast<size_t>(command.backdrop.pixelWidth) * static_cast<size_t>(command.backdrop.pixelHeight) * 4u;
             std::memcpy(stagingBytes + backdropStagingBase + backdropOffsets[index], command.backdrop.pixels.data(), pixelBytes);
-        } else if (command.kind == GpuReplayCommandKind::LiquidGlass) {
+        } else if (command.kind == GpuReplayCommandKind::LiquidGlass && !command.liquidGlass.captureLiveScene) {
             const size_t pixelBytes = static_cast<size_t>(command.liquidGlass.pixelWidth) * static_cast<size_t>(command.liquidGlass.pixelHeight) * 4u;
             std::memcpy(stagingBytes + liquidGlassStagingBase + liquidGlassOffsets[index], command.liquidGlass.pixels.data(), pixelBytes);
         } else if (command.kind == GpuReplayCommandKind::Blur) {
@@ -15116,65 +15362,62 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
         }
     };
 
-    // Blur the valid top-left upload region horizontally into this frame
-    // slot's scratch image. The second (vertical) pass is issued by the effect
-    // command itself, so a radius-R blur costs about 4R samples instead of the
-    // former (2R+1)^2 samples per output pixel.
-    auto runHorizontalBlurPass = [&](uint32_t sourceWidth, uint32_t sourceHeight, float radius) {
-        auto& slot = perFrameStates_[currentFrame_];
-        if (!blurTempReady || radius <= 0.0f || sourceWidth == 0 || sourceHeight == 0 ||
-            sourceWidth > slot.blurTempWidth || sourceHeight > slot.blurTempHeight ||
-            frameDescriptorSet == VK_NULL_HANDLE || slot.blurTempDescriptorSet == VK_NULL_HANDLE ||
-            slot.blurTempFramebuffer == VK_NULL_HANDLE || blurTempRenderPassClear == VK_NULL_HANDLE) {
+    // Render one axis into a per-slot scratch surface. Its fence completed
+    // before resource allocation. Keep screen-space texel centres even when
+    // drawing only part of the surface.
+    auto runBlurPass = [&](VkExtent2D source, VkExtent2D storage, VkDescriptorSet input,
+                           const BlurSurface& output, float radius, bool vertical) {
+        if (!blurTempReady || radius <= 0.0f || !source.width || !source.height ||
+            source.width > storage.width || source.height > storage.height ||
+            source.width > output.width || source.height > output.height ||
+            input == VK_NULL_HANDLE || output.descriptorSet == VK_NULL_HANDLE ||
+            output.framebuffer == VK_NULL_HANDLE || blurTempRenderPassClear == VK_NULL_HANDLE) {
             return false;
         }
 
         VkRenderPassBeginInfo blurPassInfo {};
         blurPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         blurPassInfo.renderPass = blurTempRenderPassClear;
-        blurPassInfo.framebuffer = slot.blurTempFramebuffer;
-        // Clear only the region this pass overwrites. The scratch grows but
-        // does not shrink, and clearing its historical maximum for every small
-        // effect would reintroduce avoidable fill bandwidth.
-        blurPassInfo.renderArea.extent = { sourceWidth, sourceHeight };
+        blurPassInfo.framebuffer = output.framebuffer;
+        const VkRect2D area { {}, source };
+        blurPassInfo.renderArea = area;
         blurPassInfo.clearValueCount = 1;
         blurPassInfo.pClearValues = &renderPassClearValue;
         cmdBeginRenderPass(commandBuffer, &blurPassInfo, VK_SUBPASS_CONTENTS_INLINE);
         VkViewport blurViewport = viewport;
-        blurViewport.y = static_cast<float>(slot.blurTempHeight);
-        blurViewport.width = static_cast<float>(slot.blurTempWidth);
-        blurViewport.height = -static_cast<float>(slot.blurTempHeight);
+        blurViewport.y = static_cast<float>(output.height);
+        blurViewport.width = static_cast<float>(output.width);
+        blurViewport.height = -static_cast<float>(output.height);
         cmdSetViewport(commandBuffer, 0, 1, &blurViewport);
+        cmdSetScissor(commandBuffer, 0, 1, &area);
 
-        VkRect2D blurScissor {};
-        blurScissor.extent.width = sourceWidth;
-        blurScissor.extent.height = sourceHeight;
-        cmdSetScissor(commandBuffer, 0, 1, &blurScissor);
-
-        BlurPushConstants horizontal {};
-        horizontal.rect[2] = static_cast<float>(sourceWidth);
-        horizontal.rect[3] = static_cast<float>(sourceHeight);
-        horizontal.blurInfo1[0] = uploadWidth == 0 ? 1.0f
-            : static_cast<float>(sourceWidth) / static_cast<float>(uploadWidth);
-        horizontal.blurInfo1[1] = uploadHeight == 0 ? 1.0f
-            : static_cast<float>(sourceHeight) / static_cast<float>(uploadHeight);
-        horizontal.blurInfo1[2] = 1.0f / static_cast<float>(sourceWidth);
-        horizontal.blurInfo1[3] = 1.0f / static_cast<float>(sourceHeight);
-        horizontal.blurInfo2[0] = radius;
-        horizontal.blurInfo2[1] = 1.0f;
-        horizontal.blurInfo2[3] = 1.0f; // horizontal separable pass
-        horizontal.screenSize[0] = static_cast<float>(slot.blurTempWidth);
-        horizontal.screenSize[1] = static_cast<float>(slot.blurTempHeight);
+        BlurPushConstants pass {};
+        pass.rect[2] = static_cast<float>(source.width);
+        pass.rect[3] = static_cast<float>(source.height);
+        pass.blurInfo1[0] = pass.rect[2] / static_cast<float>(storage.width);
+        pass.blurInfo1[1] = pass.rect[3] / static_cast<float>(storage.height);
+        pass.blurInfo1[2] = 1.0f / pass.rect[2];
+        pass.blurInfo1[3] = 1.0f / pass.rect[3];
+        pass.blurInfo2[0] = radius;
+        pass.blurInfo2[1] = 1.0f;
+        pass.blurInfo2[3] = vertical ? 2.0f : 1.0f;
+        pass.screenSize[0] = static_cast<float>(output.width);
+        pass.screenSize[1] = static_cast<float>(output.height);
 
         cmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, blurPipeline);
         cmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-            blurPipelineLayout, 0, 1, &frameDescriptorSet, 0, nullptr);
+            blurPipelineLayout, 0, 1, &input, 0, nullptr);
         PushGraphicsConstants(commandBuffer, blurPipelineLayout,
             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-            0, sizeof(horizontal), &horizontal, false);
+            0, sizeof(pass), &pass, false);
         cmdDraw(commandBuffer, 6, 1, 0, 0);
         cmdEndRenderPass(commandBuffer);
         return true;
+    };
+    auto runHorizontalBlurPass = [&](uint32_t sourceWidth, uint32_t sourceHeight, float radius) {
+        const VkExtent2D source { sourceWidth, sourceHeight };
+        return runBlurPass(source, { uploadWidth, uploadHeight }, frameDescriptorSet,
+                           blurSlot.horizontalBlur, radius, false);
     };
 
     // Composite the offscreen effect RT 1:1 into the main frame (full-screen
@@ -15892,6 +16135,22 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
         }
         if (command.kind == GpuReplayCommandKind::SolidRect) {
             beginLoadRenderPass();
+#ifdef __ANDROID__
+            const auto& rect = command.solidRect;
+            if (rect.a == 1.0f && !offscreenActive && !command.ellipticalClips &&
+                !command.hasRoundedClip && !command.hasInnerRoundedClip &&
+                !command.hasCustomQuad && !command.hasLocalRoundedCoverage && command.shadowMode == 0.0f) {
+                VkClearRect clear {};
+                if (vulkan_android::TryClearRect(rect.x, rect.y, rect.w, rect.h,
+                                                 intersectRect(commandScissor, scissor), clear)) {
+                    VkClearAttachment attachment {};
+                    attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                    attachment.clearValue.color = {{rect.r, rect.g, rect.b, 1.0f}};
+                    cmdClearAttachments(commandBuffer, 1, &attachment, 1, &clear);
+                    continue;
+                }
+            }
+#endif
             cmdSetScissor(commandBuffer, 0, 1, &commandScissor);
             SolidRectPushConstants pushConstants {};
             pushConstants.rect[0] = command.solidRect.x;
@@ -16003,6 +16262,10 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
             pushConstants.rect[1] = command.solidRect.y;
             pushConstants.rect[2] = command.solidRect.w;
             pushConstants.rect[3] = command.solidRect.h;
+            // The shared solid-rect vertex shader converts pixels to NDC.
+            // Leaving the size at zero clips every non-origin cutout.
+            pushConstants.screenSize[0] = static_cast<float>(extent.width);
+            pushConstants.screenSize[1] = static_cast<float>(extent.height);
             if (command.hasCustomQuad) {
                 pushConstants.quadPoint01[0] = command.quadPoint0X;
                 pushConstants.quadPoint01[1] = command.quadPoint0Y;
@@ -16191,9 +16454,8 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
             pushConstants.rect[1] = command.blur.y;
             pushConstants.rect[2] = command.blur.w;
             pushConstants.rect[3] = command.blur.h;
-            const auto& blurTempSlot = perFrameStates_[currentFrame_];
-            const uint32_t sampledWidth = useSeparableBlur ? blurTempSlot.blurTempWidth : uploadWidth;
-            const uint32_t sampledHeight = useSeparableBlur ? blurTempSlot.blurTempHeight : uploadHeight;
+            const uint32_t sampledWidth = useSeparableBlur ? blurSlot.horizontalBlur.width : uploadWidth;
+            const uint32_t sampledHeight = useSeparableBlur ? blurSlot.horizontalBlur.height : uploadHeight;
             pushConstants.blurInfo1[0] = sampledWidth == 0 ? 1.0f : static_cast<float>(command.blur.pixelWidth) / static_cast<float>(sampledWidth);
             pushConstants.blurInfo1[1] = sampledHeight == 0 ? 1.0f : static_cast<float>(command.blur.pixelHeight) / static_cast<float>(sampledHeight);
             pushConstants.blurInfo1[2] = command.blur.pixelWidth == 0 ? 0.0f : 1.0f / static_cast<float>(command.blur.pixelWidth);
@@ -16235,7 +16497,7 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
             }
             cmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, blurPipeline);
             const VkDescriptorSet blurSourceDescriptor = useSeparableBlur
-                ? perFrameStates_[currentFrame_].blurTempDescriptorSet
+                ? blurSlot.horizontalBlur.descriptorSet
                 : frameDescriptorSet;
             cmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, blurPipelineLayout, 0, 1, &blurSourceDescriptor, 0, nullptr);
             PushGraphicsConstants(commandBuffer, blurPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pushConstants), &pushConstants);
@@ -16302,9 +16564,8 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
                 command.backdrop.pixelWidth,
                 command.backdrop.pixelHeight,
                 command.backdrop.blurRadius);
-            const auto& backdropTempSlot = perFrameStates_[currentFrame_];
-            const uint32_t sampledWidth = useSeparableBackdrop ? backdropTempSlot.blurTempWidth : uploadWidth;
-            const uint32_t sampledHeight = useSeparableBackdrop ? backdropTempSlot.blurTempHeight : uploadHeight;
+            const uint32_t sampledWidth = useSeparableBackdrop ? blurSlot.horizontalBlur.width : uploadWidth;
+            const uint32_t sampledHeight = useSeparableBackdrop ? blurSlot.horizontalBlur.height : uploadHeight;
             const float validUvScaleX = sampledWidth == 0 ? 1.0f
                 : static_cast<float>(command.backdrop.pixelWidth) / static_cast<float>(sampledWidth);
             const float validUvScaleY = sampledHeight == 0 ? 1.0f
@@ -16382,7 +16643,7 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
             pushConstants.materialInfo1[3] = command.backdrop.frostJitter;
             cmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, backdropPipeline);
             const VkDescriptorSet backdropSourceDescriptor = useSeparableBackdrop
-                ? perFrameStates_[currentFrame_].blurTempDescriptorSet
+                ? blurSlot.horizontalBlur.descriptorSet
                 : frameDescriptorSet;
             cmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, backdropPipelineLayout, 0, 1, &backdropSourceDescriptor, 0, nullptr);
             PushGraphicsConstants(commandBuffer, backdropPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pushConstants), &pushConstants);
@@ -16393,8 +16654,12 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
         if (command.kind == GpuReplayCommandKind::LiquidGlass) {
             // Live rendered scene as the refraction/blur source; CPU-pixel
             // fallback when TRANSFER_SRC capture is unavailable.
+            const auto& glass = command.liquidGlass;
             const bool glassLiveSource = CaptureLiveSceneToUpload(imageIndex, subresourceRange, extent,
-                                          command.liquidGlass.pixelWidth, command.liquidGlass.pixelHeight);
+                glass.pixelWidth, glass.pixelHeight, glass.sourceX, glass.sourceY,
+                glass.sourceW, glass.sourceH);
+            // Never read another command's staging range if WSI changed after recording.
+            if (!glassLiveSource && command.liquidGlass.captureLiveScene) continue;
             if (!glassLiveSource) {
             VkImageMemoryBarrier uploadToTransfer {};
             uploadToTransfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -16434,6 +16699,32 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
             uploadImageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             }
 
+            VkDescriptorSet glassSource = frameDescriptorSet;
+            const VkExtent2D sourceSize { glass.pixelWidth, glass.pixelHeight };
+            VkExtent2D glassStorage = sourceSize;
+#ifdef JALIUM_ANDROID_GLASS
+            glassStorage = { uploadWidth, uploadHeight };
+            glassSource = frameDescriptorSetBilinear;
+#endif
+            float inlineRadius = glass.blurRadius;
+#ifdef __ANDROID__
+            // At radius 12 the inline path can sample 7 colours * 4 adjacent
+            // texels * 25 * 25 taps per edge pixel. Filter once, then keep the
+            // original dispersion, refraction, shape, tint and shadow shader.
+            const float radius = glass.blurRadius;
+            if (glassBlurReady && radius > 0) {
+                const auto& temp = blurSlot.horizontalBlur;
+                const auto& result = blurSlot.glassBlur;
+                if (runBlurPass(sourceSize, { uploadWidth, uploadHeight }, frameDescriptorSetBilinear,
+                                temp, radius, false) &&
+                    runBlurPass(sourceSize, { temp.width, temp.height }, temp.descriptorSet,
+                                result, radius, true)) {
+                    glassSource = result.descriptorSet;
+                    glassStorage = { result.width, result.height };
+                    inlineRadius = 0;
+                }
+            }
+#endif
             beginLoadRenderPass();
             cmdSetScissor(commandBuffer, 0, 1, &commandScissor);
             LiquidGlassPushConstants pushConstants {};
@@ -16441,13 +16732,11 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
             pushConstants.rect[1] = command.liquidGlass.y;
             pushConstants.rect[2] = command.liquidGlass.w;
             pushConstants.rect[3] = command.liquidGlass.h;
-            // glassInfo1: cornerRadius, blurRadius, texelStepX, texelStepY.
-            // texelStep = 1/pixelWH so the FS baseUV = pixelCoord * texelStep
-            // matches D3D12's baseUV = pixelCoord * blurInvSize.
-            pushConstants.glassInfo1[0] = command.liquidGlass.cornerRadius;
-            pushConstants.glassInfo1[1] = command.liquidGlass.blurRadius;
-            pushConstants.glassInfo1[2] = command.liquidGlass.pixelWidth == 0 ? 0.0f : 1.0f / static_cast<float>(command.liquidGlass.pixelWidth);
-            pushConstants.glassInfo1[3] = command.liquidGlass.pixelHeight == 0 ? 0.0f : 1.0f / static_cast<float>(command.liquidGlass.pixelHeight);
+            // The refraction shader uses pixelCoord * texelStep.
+            pushConstants.glassInfo1[0] = glass.cornerRadius;
+            pushConstants.glassInfo1[1] = inlineRadius;
+            pushConstants.glassInfo1[2] = 1.0f / static_cast<float>(glassStorage.width);
+            pushConstants.glassInfo1[3] = 1.0f / static_cast<float>(glassStorage.height);
             // glassInfo2: refractionAmount, chromaticAberration, refractionHeight,
             // shapeType. refractionHeight = min(amount*0.667, 40) (D3D12 formula).
             pushConstants.glassInfo2[0] = command.liquidGlass.refractionAmount;
@@ -16501,8 +16790,26 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
                 pushConstants.quadPoint23[3] = command.quadPoint3Y;
                 pushConstants.geometryFlags[0] = 1.0f;
             }
+#ifdef JALIUM_ANDROID_GLASS
+            else {
+                // The axis-aligned VS ignores the custom quad fields. Supply
+                // the capture origin and valid texel-centre UVs to the FS.
+                pushConstants.quadPoint01[0] = static_cast<float>(glass.sourceX);
+                pushConstants.quadPoint01[1] = static_cast<float>(glass.sourceY);
+                const float du = pushConstants.glassInfo1[2];
+                const float dv = pushConstants.glassInfo1[3];
+                pushConstants.quadPoint23[0] = 0.5f * du;
+                pushConstants.quadPoint23[1] = 0.5f * dv;
+                pushConstants.quadPoint23[2] = (glass.pixelWidth - 0.5f) * du;
+                pushConstants.quadPoint23[3] = (glass.pixelHeight - 0.5f) * dv;
+                if (glass.sourceW > 0 && glass.sourceH > 0) {
+                    pushConstants.glassInfo1[2] *= static_cast<float>(glass.pixelWidth) / glass.sourceW;
+                    pushConstants.glassInfo1[3] *= static_cast<float>(glass.pixelHeight) / glass.sourceH;
+                }
+            }
+#endif
             cmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, liquidGlassPipeline);
-            cmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, liquidGlassPipelineLayout, 0, 1, &frameDescriptorSet, 0, nullptr);
+            cmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, liquidGlassPipelineLayout, 0, 1, &glassSource, 0, nullptr);
             PushGraphicsConstants(commandBuffer, liquidGlassPipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pushConstants), &pushConstants);
             cmdDraw(commandBuffer, 6, 1, 0, 0);
             continue;
@@ -17095,8 +17402,8 @@ bool VulkanRenderTarget::Impl::DrawReplayFrame(const std::vector<VulkanRenderTar
                 if (allocateMemory(device, &ai, nullptr, &newMemory) != VK_SUCCESS ||
                     newMemory == VK_NULL_HANDLE ||
                     bindBufferMemory(device, newBuffer, newMemory, 0) != VK_SUCCESS ||
-                    mapMemory(device, newMemory, 0, VK_WHOLE_SIZE, 0,
-                              &newMapped) != VK_SUCCESS ||
+                    vulkan_memory::MapHostBuffer(mapMemory, unmapMemory, device, newMemory,
+                        ai.allocationSize, &newMapped) != VK_SUCCESS ||
                     newMapped == nullptr) {
                     destroyCandidate();
                     continue;
@@ -19656,17 +19963,14 @@ void VulkanRenderTarget::MaybeEmitEngineSpan(const GpuReplayCommand* upcoming)
         return;
     }
 
-    // CPU-tessellation engine outputs interleave via RenderEngineBatches.
-    const std::vector<VkImpellerDrawBatch>* batches = nullptr;
+    // Seal the span before recording an intervening quad/bitmap. Compatible
+    // paths can still merge within the next span, never into an earlier one.
+    size_t total = 0;
     if (IsImpellerActive() && impellerEngine_) {
-        batches = &impellerEngine_->GetBatches();
+        total = impellerEngine_->SealBatchesForReplay();
     } else if (IsVelloActive() && velloEngine_) {
-        batches = &velloEngine_->GetBatches();
+        total = velloEngine_->SealBatchesForReplay();
     }
-    if (!batches) {
-        return;
-    }
-    const size_t total = batches->size();
     if (total <= consumedEngineBatchCount_) {
         return;
     }
@@ -20989,12 +21293,19 @@ bool VulkanRenderTarget::TryRecordGpuLiveBlurCommand(float x, float y, float w, 
 
 bool VulkanRenderTarget::TryRecordGpuLiquidGlassCommand(const std::vector<uint8_t>& pixels, uint32_t pixelWidth, uint32_t pixelHeight, float x, float y, float w, float h, float cornerRadius, float blurRadius, float refractionAmount, float chromaticAberration, float tintR, float tintG, float tintB, float tintOpacity, float lightX, float lightY, float highlightBoost, int shapeType, float shapeExponent, int neighborCount, float fusionRadius, const float* neighborData)
 {
-    if (!gpuReplaySupported_ || !gpuReplayHasClear_ || pixels.empty() || pixelWidth == 0 || pixelHeight == 0 || w == 0.0f || h == 0.0f) {
+    if (!gpuReplaySupported_ || !gpuReplayHasClear_ || pixelWidth == 0 || pixelHeight == 0 || w == 0.0f || h == 0.0f) {
         return false;
     }
 
+#ifdef __ANDROID__
+    // The live blit replaces the entire upload image region at replay time.
+    // Carry a CPU snapshot only on devices without this capability.
+    const bool captureLiveScene = impl_ && impl_->sceneCaptureBlitSupported;
+#else
+    constexpr bool captureLiveScene = false;
+#endif
     const size_t expectedSize = static_cast<size_t>(pixelWidth) * static_cast<size_t>(pixelHeight) * 4u;
-    if (pixels.size() != expectedSize) {
+    if (!captureLiveScene && pixels.size() != expectedSize) {
         return false;
     }
 
@@ -21021,13 +21332,17 @@ bool VulkanRenderTarget::TryRecordGpuLiquidGlassCommand(const std::vector<uint8_
     replayCommand.kind = GpuReplayCommandKind::LiquidGlass;
     replayCommand.liquidGlass.pixelWidth = pixelWidth;
     replayCommand.liquidGlass.pixelHeight = pixelHeight;
-    replayCommand.liquidGlass.pixels = pixels;
+    replayCommand.liquidGlass.captureLiveScene = captureLiveScene;
     replayCommand.liquidGlass.x = std::min(std::min(p0x, p1x), std::min(p2x, p3x));
     replayCommand.liquidGlass.y = std::min(std::min(p0y, p1y), std::min(p2y, p3y));
     replayCommand.liquidGlass.w = std::max(std::max(p0x, p1x), std::max(p2x, p3x)) - replayCommand.liquidGlass.x;
     replayCommand.liquidGlass.h = std::max(std::max(p0y, p1y), std::max(p2y, p3y)) - replayCommand.liquidGlass.y;
     replayCommand.liquidGlass.cornerRadius = cornerRadius;
+#ifdef __ANDROID__
+    replayCommand.liquidGlass.blurRadius = vulkan_android::GlassBlurRadius(blurRadius);
+#else
     replayCommand.liquidGlass.blurRadius = blurRadius;
+#endif
     replayCommand.liquidGlass.refractionAmount = refractionAmount;
     replayCommand.liquidGlass.chromaticAberration = chromaticAberration;
     replayCommand.liquidGlass.tintR = tintR;
@@ -21068,6 +21383,34 @@ bool VulkanRenderTarget::TryRecordGpuLiquidGlassCommand(const std::vector<uint8_
         replayCommand.quadPoint3Y = p3y;
     }
 
+#ifdef JALIUM_ANDROID_GLASS
+    if (captureLiveScene && !replayCommand.hasCustomQuad) {
+        auto& glass = replayCommand.liquidGlass;
+        const VkRect2D clip {
+            { replayCommand.scissorLeft, replayCommand.scissorTop },
+            { static_cast<uint32_t>(replayCommand.scissorRight - replayCommand.scissorLeft),
+              static_cast<uint32_t>(replayCommand.scissorBottom - replayCommand.scissorTop) }
+        };
+        const auto region = vulkan_android::GlassCaptureRect({ pixelWidth, pixelHeight }, clip,
+            glass.x, glass.y, glass.w, glass.h, refractionAmount, chromaticAberration,
+            glass.blurRadius);
+        if (!region.extent.width || !region.extent.height) return true;
+        glass.sourceX = region.offset.x;
+        glass.sourceY = region.offset.y;
+        glass.sourceW = static_cast<int32_t>(region.extent.width);
+        glass.sourceH = static_cast<int32_t>(region.extent.height);
+        // Average neighbouring texels in the existing blit for broad blurs.
+        // The refraction shader, SDF and foreground still run at full scale.
+        glass.pixelWidth = region.extent.width;
+        glass.pixelHeight = region.extent.height;
+        if (vulkan_android::UseHalfSizeGlass(glass.blurRadius)) {
+            glass.pixelWidth = (glass.pixelWidth + 1) / 2;
+            glass.pixelHeight = (glass.pixelHeight + 1) / 2;
+            glass.blurRadius = vulkan_android::HalfSizeGlassRadius(glass.blurRadius);
+        }
+    }
+#endif
+    if (!captureLiveScene) replayCommand.liquidGlass.pixels = pixels;
     RecordReplayCommand(std::move(replayCommand));
     return true;
 }

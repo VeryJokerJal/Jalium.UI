@@ -387,6 +387,12 @@ set_target_properties(${PROJECT_NAME} PROPERTIES
 )
 
 option(JALIUM_PLATFORM_BUILD_TESTS "Build jalium.native.platform tests" OFF)
+if(JALIUM_PLATFORM_BUILD_TESTS AND ANDROID)
+    add_executable(jalium.native.platform.android.tests tests/platform_android_loop_tests.cpp)
+    target_include_directories(jalium.native.platform.android.tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../jalium.native.core/include)
+    target_link_libraries(jalium.native.platform.android.tests PRIVATE ${PROJECT_NAME} mediandk)
+endif()
 if(JALIUM_PLATFORM_BUILD_TESTS AND UNIX AND NOT APPLE AND NOT ANDROID)
     enable_testing()
     target_compile_definitions(${PROJECT_NAME} PRIVATE JALIUM_PLATFORM_TEST_HOOKS=1)
@@ -473,6 +479,14 @@ endif()
 
 if(JALIUM_PLATFORM_BUILD_TESTS AND APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     enable_testing()
+    add_executable(jalium.native.platform.frame-timer.tests tests/platform_apple_frame_timer_tests.mm)
+    target_include_directories(jalium.native.platform.frame-timer.tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/../jalium.native.core/include)
+    target_compile_options(jalium.native.platform.frame-timer.tests PRIVATE -fobjc-arc)
+    target_link_libraries(jalium.native.platform.frame-timer.tests PRIVATE
+        ${PROJECT_NAME} "-framework AppKit" "-framework QuartzCore")
+    add_test(NAME jalium.native.platform.macos.frame-timer COMMAND jalium.native.platform.frame-timer.tests)
+    set_tests_properties(jalium.native.platform.macos.frame-timer PROPERTIES TIMEOUT 30)
     # Manual external-process AX acceptance needs a live HostSmoke PID and
     # existing Accessibility permission; build it without registering a CTest.
     add_executable(jalium.native.platform.notification-observer

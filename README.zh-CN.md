@@ -488,9 +488,12 @@ bash eng/apple/run-gallery.sh Debug
 
 ### Android
 
-当前标准辅助脚本使用 **Windows NDK 宿主工具**，需在 Git Bash 等 Bash 环境执行：
+使用 .NET SDK 10.0.300 时，发布构建使用 workload 集合 `10.0.302.1`（.NET for Android `36.1.69`），其中包含 [Activity 引用泄漏修复](https://github.com/dotnet/android/pull/11112)。用 `36.1.53` 构建的应用需要换用已修复的 workload 重新打包。
+
+在 macOS、Linux 或 Windows 的 Bash 环境（如 Git Bash）中运行以下命令。脚本会选择当前主机的 NDK 工具，将原生库放入 `src/native/out/android-package/`，供 Android 项目引用。
 
 ```bash
+dotnet workload install android --version 10.0.302.1
 bash src/native/build-android.sh all
 ```
 

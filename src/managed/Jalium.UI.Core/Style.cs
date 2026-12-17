@@ -9,6 +9,47 @@ using Jalium.UI.Threading;
 
 namespace Jalium.UI;
 
+// Style bindings need separate properties on the same target. Values on
+// different targets are already independent. Register only as many properties
+// as are simultaneously needed on one target, even for freshly built templates.
+internal sealed class BindingShadowProperties(Type owner, string prefix)
+{
+    private readonly List<DependencyProperty> _properties = new();
+    private readonly ConditionalWeakTable<DependencyObject, HashSet<DependencyProperty>> _active = new();
+
+    internal DependencyProperty Acquire(DependencyObject target)
+    {
+        lock (_properties)
+        {
+            var active = _active.GetOrCreateValue(target);
+            foreach (var property in _properties)
+            {
+                if (active.Add(property))
+                    return property;
+            }
+
+            var next = DependencyProperty.RegisterAttached(
+                $"{prefix}{_properties.Count + 1}", typeof(object), owner, new PropertyMetadata(null));
+            _properties.Add(next);
+            active.Add(next);
+            return next;
+        }
+    }
+
+    internal void Release(DependencyObject target, DependencyProperty property)
+    {
+        // Clearing a binding can reenter the style engine. Keep the property
+        // reserved until all notifications for its previous value are done.
+        target.ClearBinding(property);
+        target.ClearValue(property);
+        lock (_properties)
+        {
+            if (_active.TryGetValue(target, out var active))
+                active.Remove(property);
+        }
+    }
+}
+
 /// <summary>
 /// Contains property setters that can be shared between instances of a type.
 /// </summary>
@@ -698,12 +739,7 @@ public class Setter : SetterBase, ISupportInitialize
         }
     }
 
-    /// <summary>
-    /// 本 setter 私有的 shadow attached DP（懒注册）。绑定挂在它上面求值，真正的目标属性只收到
-    /// 镜像进 StyleSetter 层的结果值。一个 Setter 实例一个 shadow DP，跨元素靠 attached 值天然隔离。
-    /// </summary>
-    private DependencyProperty? _bindingShadowProperty;
-    private static int s_styleSetterBindingPropertyCounter;
+    private static readonly BindingShadowProperties s_styleBindings = new(typeof(Setter), "_StyleSetterBindingValue");
 
     private sealed class BindingSetterState
     {
@@ -718,22 +754,6 @@ public class Setter : SetterBase, ISupportInitialize
         Dictionary<(DependencyProperty Property, DependencyObject.LayerValueSource Source), Setter>>
         s_activeBindingSetters = new();
 
-    private DependencyProperty GetBindingShadowProperty(
-        ConditionalWeakTable<DependencyObject, BindingSetterState> bindingStates)
-    {
-        if (_bindingShadowProperty != null)
-            return _bindingShadowProperty;
-
-        lock (bindingStates)
-        {
-            return _bindingShadowProperty ??= DependencyProperty.RegisterAttached(
-                $"_StyleSetterBindingValue{Interlocked.Increment(ref s_styleSetterBindingPropertyCounter)}",
-                typeof(object),
-                typeof(Setter),
-                new PropertyMetadata(null));
-        }
-    }
-
     private void ApplyBindingValue(
         DependencyObject target,
         DependencyProperty actualProperty,
@@ -747,7 +767,7 @@ public class Setter : SetterBase, ISupportInitialize
             return;
         }
 
-        var shadowProperty = GetBindingShadowProperty(bindingStates);
+        var shadowProperty = s_styleBindings.Acquire(target);
 
         BindingSetterState? state = null;
         Action<DependencyProperty, object?, object?> handler = (changedProperty, _, _) =>
@@ -810,8 +830,7 @@ public class Setter : SetterBase, ISupportInitialize
             activeSetters.Remove((state.TargetProperty, state.Source));
         }
         target.PropertyChangedInternal -= state.Handler;
-        target.ClearBinding(state.ShadowProperty);
-        target.ClearValue(state.ShadowProperty);
+        s_styleBindings.Release(target, state.ShadowProperty);
     }
 
     /// <summary>
@@ -1177,9 +1196,7 @@ public abstract class TriggerBase : DependencyObject
     private readonly ConditionalWeakTable<FrameworkElement, Dictionary<Setter, TriggerBindingState>>
         _bindingSetterStates = new();
 
-    private readonly object _bindingShadowPropertyGate = new();
-    private readonly Dictionary<Setter, DependencyProperty> _bindingShadowProperties = new();
-    private static int s_triggerBindingPropertyCounter;
+    private static readonly BindingShadowProperties s_triggerBindings = new(typeof(TriggerBase), "_TriggerBindingValue");
 
     /// <summary>
     /// Gets or sets the parent style that contains this trigger.
@@ -1481,7 +1498,7 @@ public abstract class TriggerBase : DependencyObject
             return existing;
         }
 
-        var shadowProperty = GetBindingShadowProperty(setter);
+        var shadowProperty = s_triggerBindings.Acquire(target);
 
         TriggerBindingState? state = null;
         Action<DependencyProperty, object?, object?> handler = (changedProperty, _, _) =>
@@ -1504,23 +1521,6 @@ public abstract class TriggerBase : DependencyObject
         target.PropertyChangedInternal += handler;
         target.SetBinding(shadowProperty, binding);
         return state;
-    }
-
-    private DependencyProperty GetBindingShadowProperty(Setter setter)
-    {
-        lock (_bindingShadowPropertyGate)
-        {
-            if (_bindingShadowProperties.TryGetValue(setter, out var property))
-                return property;
-
-            property = DependencyProperty.RegisterAttached(
-                $"_TriggerBindingValue{Interlocked.Increment(ref s_triggerBindingPropertyCounter)}",
-                typeof(object),
-                typeof(TriggerBase),
-                new PropertyMetadata(null));
-            _bindingShadowProperties.Add(setter, property);
-            return property;
-        }
     }
 
     private void ApplyBindingSetterValueIfWinning(
@@ -1577,8 +1577,7 @@ public abstract class TriggerBase : DependencyObject
         }
 
         state.Target.PropertyChangedInternal -= state.Handler;
-        state.Target.ClearBinding(state.ShadowProperty);
-        state.Target.ClearValue(state.ShadowProperty);
+        s_triggerBindings.Release(state.Target, state.ShadowProperty);
 
         if (states.Count == 0)
         {
@@ -1594,8 +1593,7 @@ public abstract class TriggerBase : DependencyObject
         foreach (var state in states.Values)
         {
             state.Target.PropertyChangedInternal -= state.Handler;
-            state.Target.ClearBinding(state.ShadowProperty);
-            state.Target.ClearValue(state.ShadowProperty);
+            s_triggerBindings.Release(state.Target, state.ShadowProperty);
         }
 
         states.Clear();
@@ -2979,41 +2977,14 @@ public sealed class DataTrigger : TriggerBase
     {
         public bool IsActive;
         public Action<DependencyProperty, object?, object?>? Handler;
-        public BindingExpressionBase? BindingExpression;
+        public required DependencyProperty ShadowProperty { get; init; }
     }
 
     private readonly ConditionalWeakTable<FrameworkElement, ElementState> _elementStates = new();
     private BindingBase? _binding;
     private object? _value;
 
-    // Shadow property for receiving binding updates. ONE UNIQUE attached property per DataTrigger
-    // INSTANCE (lazily registered). A single property shared across all instances made two
-    // DataTriggers on the SAME element clobber each other's binding — the later Attach's
-    // SetBinding overwrote the earlier trigger's binding, so the earlier one never saw its value
-    // and never fired (e.g. a hover DataTrigger + a selected DataTrigger on one border: hover died).
-    // Distinct instances now use distinct properties; per-element attached values keep multiple
-    // elements sharing one style independent. Mirrors MultiDataTrigger's per-condition shadow props.
-    private static int _propertyCounter;
-    private readonly object _shadowPropertyGate = new();
-    private DependencyProperty? _shadowProperty;
-
-    private DependencyProperty ShadowProperty
-    {
-        get
-        {
-            if (_shadowProperty != null)
-                return _shadowProperty;
-
-            lock (_shadowPropertyGate)
-            {
-                return _shadowProperty ??= DependencyProperty.RegisterAttached(
-                    $"_DataTriggerValue{Interlocked.Increment(ref _propertyCounter)}",
-                    typeof(object),
-                    typeof(DataTrigger),
-                    new PropertyMetadata(null));
-            }
-        }
-    }
+    private static readonly BindingShadowProperties s_conditions = new(typeof(DataTrigger), "_DataTriggerValue");
 
     /// <summary>
     /// Gets or sets the binding that produces the value to compare with Value.
@@ -3072,10 +3043,9 @@ public sealed class DataTrigger : TriggerBase
         Detach(element);
 
         // Create per-element state
-        var state = new ElementState();
+        var shadowProp = s_conditions.Acquire(element);
+        var state = new ElementState { ShadowProperty = shadowProp };
         _elementStates.Add(element, state);
-
-        var shadowProp = ShadowProperty;
 
         // Create a closure that captures this specific element
         state.Handler = (dp, oldValue, newValue) =>
@@ -3092,7 +3062,7 @@ public sealed class DataTrigger : TriggerBase
         // Set up binding to the shadow property
         if (Binding != null)
         {
-            state.BindingExpression = BindingOperations.SetBinding(element, shadowProp, Binding);
+            BindingOperations.SetBinding(element, shadowProp, Binding);
         }
 
         // Check initial state
@@ -3111,11 +3081,7 @@ public sealed class DataTrigger : TriggerBase
                 element.PropertyChangedInternal -= state.Handler;
             }
 
-            // Clear binding
-            if (state.BindingExpression != null)
-            {
-                BindingOperations.ClearBinding(element, ShadowProperty);
-            }
+            s_conditions.Release(element, state.ShadowProperty);
 
             if (state.IsActive)
             {
@@ -3338,11 +3304,7 @@ public sealed class MultiDataTrigger : TriggerBase, Jalium.UI.Markup.IAddChild
     }
 
     private readonly ConditionalWeakTable<FrameworkElement, ElementState> _elementStates = new();
-    private readonly object _shadowPropertyGate = new();
-    private DependencyProperty[]? _shadowProperties;
-
-    // Counter for generating unique shadow property names
-    private static int _propertyCounter;
+    private static readonly BindingShadowProperties s_conditions = new(typeof(MultiDataTrigger), "_MultiDataTriggerValue");
 
     /// <summary>
     /// Gets the collection of binding conditions that must all be true for the trigger to activate.
@@ -3379,8 +3341,6 @@ public sealed class MultiDataTrigger : TriggerBase, Jalium.UI.Markup.IAddChild
         {
             Conditions.Seal(dataConditions: true);
         }
-
-        _ = GetShadowProperties();
     }
 
     /// <inheritdoc />
@@ -3393,11 +3353,10 @@ public sealed class MultiDataTrigger : TriggerBase, Jalium.UI.Markup.IAddChild
         var state = new ElementState();
         _elementStates.Add(element, state);
 
-        // Shadow properties describe the trigger declaration, not an attached
-        // element. Reuse one property per condition across every element sharing
-        // this sealed trigger; registering them per attachment permanently grew
-        // the global dependency-property registry during virtualization.
-        state.ShadowProperties = GetShadowProperties();
+        // Reserve all conditions before a binding can invoke another trigger.
+        state.ShadowProperties = new DependencyProperty[Conditions.Count];
+        for (int i = 0; i < state.ShadowProperties.Length; i++)
+            state.ShadowProperties[i] = s_conditions.Acquire(element);
 
         // Create a closure that captures this specific element
         state.Handler = (dp, oldValue, newValue) =>
@@ -3418,8 +3377,7 @@ public sealed class MultiDataTrigger : TriggerBase, Jalium.UI.Markup.IAddChild
             var condition = Conditions[i];
             if (condition.Binding != null)
             {
-                var bindingExpr = BindingOperations.SetBinding(element, state.ShadowProperties[i], condition.Binding);
-                _ = bindingExpr;
+                BindingOperations.SetBinding(element, state.ShadowProperties[i], condition.Binding);
             }
         }
 
@@ -3441,7 +3399,7 @@ public sealed class MultiDataTrigger : TriggerBase, Jalium.UI.Markup.IAddChild
             // Clear all bindings
             foreach (var shadowProp in state.ShadowProperties)
             {
-                BindingOperations.ClearBinding(element, shadowProp);
+                s_conditions.Release(element, shadowProp);
             }
 
             if (state.IsActive)
@@ -3454,32 +3412,6 @@ public sealed class MultiDataTrigger : TriggerBase, Jalium.UI.Markup.IAddChild
 
         // Clear any stored pre-trigger values
         ClearPreTriggerValues(element);
-    }
-
-    private DependencyProperty[] GetShadowProperties()
-    {
-        if (_shadowProperties != null)
-            return _shadowProperties;
-
-        lock (_shadowPropertyGate)
-        {
-            if (_shadowProperties != null)
-                return _shadowProperties;
-
-            var properties = new DependencyProperty[Conditions.Count];
-            for (var index = 0; index < properties.Length; index++)
-            {
-                var propertyId = Interlocked.Increment(ref _propertyCounter);
-                properties[index] = DependencyProperty.RegisterAttached(
-                    $"_MultiDataTriggerValue{propertyId}",
-                    typeof(object),
-                    typeof(MultiDataTrigger),
-                    new PropertyMetadata(null));
-            }
-
-            _shadowProperties = properties;
-            return properties;
-        }
     }
 
     /// <inheritdoc />

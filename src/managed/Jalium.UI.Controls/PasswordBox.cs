@@ -50,10 +50,7 @@ public sealed class PasswordBox : Control, IImeSupport, ICssCaretAnimationHost
     private bool _caretVisible = true;
     private double _caretOpacity = 1.0;
     private DateTime _lastCaretBlink;
-    private const int CaretBlinkInterval = 530;
-    private const int CaretFadeDuration = 150;
     private DispatcherTimer? _caretTimer;
-    private const int CaretAnimationTickMs = 33;
     // Caret rect (local coords) published by DrawCaret so the blink timer can
     // invalidate only this region instead of the whole control.
     private Rect _lastRenderedCaretRect = Rect.Empty;
@@ -1426,61 +1423,17 @@ public sealed class PasswordBox : Control, IImeSupport, ICssCaretAnimationHost
 
     private double UpdateCaretAnimation()
     {
-        if (CssCaretAnimationProperties.IsManual(this))
+        if (CssCaretAnimationProperties.SuppressBlinking(this))
         {
             _caretOpacity = 1.0;
             _caretVisible = true;
             return 1.0;
         }
 
-        var now = DateTime.Now;
-        var elapsed = (now - _lastCaretBlink).TotalMilliseconds;
-
-        var fullCycleTime = (CaretBlinkInterval + CaretFadeDuration) * 2.0;
-        var timeInCycle = elapsed % fullCycleTime;
-
-        double targetOpacity;
-
-        double visibleEnd = CaretBlinkInterval;
-        double fadeOutEnd = CaretBlinkInterval + CaretFadeDuration;
-        double hiddenEnd = CaretBlinkInterval * 2 + CaretFadeDuration;
-
-        if (timeInCycle < visibleEnd)
-        {
-            targetOpacity = 1.0;
-        }
-        else if (timeInCycle < fadeOutEnd)
-        {
-            double progress = (timeInCycle - visibleEnd) / CaretFadeDuration;
-            targetOpacity = 1.0 - EaseInOutQuad(progress);
-        }
-        else if (timeInCycle < hiddenEnd)
-        {
-            targetOpacity = 0.0;
-        }
-        else
-        {
-            double progress = (timeInCycle - hiddenEnd) / CaretFadeDuration;
-            targetOpacity = EaseInOutQuad(progress);
-        }
-
-        _caretOpacity = targetOpacity;
+        _caretOpacity = CaretBlinkTiming.Sample((DateTime.Now - _lastCaretBlink).TotalMilliseconds).Opacity;
         _caretVisible = _caretOpacity > 0.01;
 
         return _caretOpacity;
-    }
-
-    private static double EaseInOutQuad(double t)
-    {
-        t = Math.Clamp(t, 0.0, 1.0);
-        if (t < 0.5)
-        {
-            return 2.0 * t * t;
-        }
-        else
-        {
-            return 1.0 - Math.Pow(-2.0 * t + 2.0, 2) / 2.0;
-        }
     }
 
     private void EnsureCaretVisible()
@@ -1777,7 +1730,7 @@ public sealed class PasswordBox : Control, IImeSupport, ICssCaretAnimationHost
 
     private void StartCaretTimer()
     {
-        if (IsReadOnly || CssCaretAnimationProperties.IsManual(this))
+        if (IsReadOnly || CssCaretAnimationProperties.SuppressBlinking(this))
             return;
 
         if (_caretTimer == null)
@@ -1797,26 +1750,29 @@ public sealed class PasswordBox : Control, IImeSupport, ICssCaretAnimationHost
 
     private void OnCaretTimerTick(object? sender, EventArgs e)
     {
-        if (!IsKeyboardFocused || IsReadOnly || CssCaretAnimationProperties.IsManual(this))
+        if (!IsKeyboardFocused || IsReadOnly || CssCaretAnimationProperties.SuppressBlinking(this))
         {
             StopCaretTimer();
             return;
         }
 
-        if (!_lastRenderedCaretRect.IsEmpty)
+        if (CaretBlinkTiming.ShouldRepaint(this))
         {
-            InvalidatePasswordView(_lastRenderedCaretRect);
-        }
-        else
-        {
-            InvalidatePasswordView();
+            if (!_lastRenderedCaretRect.IsEmpty)
+            {
+                InvalidatePasswordView(_lastRenderedCaretRect);
+            }
+            else
+            {
+                InvalidatePasswordView();
+            }
         }
         ScheduleNextCaretTick(DateTime.Now);
     }
 
     void ICssCaretAnimationHost.OnCssCaretAnimationChanged()
     {
-        if (CssCaretAnimationProperties.IsManual(this))
+        if (CssCaretAnimationProperties.SuppressBlinking(this))
         {
             StopCaretTimer();
             _caretVisible = true;
@@ -1842,37 +1798,7 @@ public sealed class PasswordBox : Control, IImeSupport, ICssCaretAnimationHost
             return;
         }
 
-        var elapsed = (now - _lastCaretBlink).TotalMilliseconds;
-        var fullCycleTime = (CaretBlinkInterval + CaretFadeDuration) * 2.0;
-        var timeInCycle = elapsed % fullCycleTime;
-
-        double visibleEnd = CaretBlinkInterval;
-        double fadeOutEnd = CaretBlinkInterval + CaretFadeDuration;
-        double hiddenEnd = fadeOutEnd + CaretBlinkInterval;
-
-        double intervalMs;
-        if (timeInCycle < visibleEnd)
-        {
-            // Fully visible hold phase.
-            intervalMs = visibleEnd - timeInCycle;
-        }
-        else if (timeInCycle < fadeOutEnd)
-        {
-            // Fade-out phase.
-            intervalMs = Math.Min(CaretAnimationTickMs, fadeOutEnd - timeInCycle);
-        }
-        else if (timeInCycle < hiddenEnd)
-        {
-            // Fully hidden hold phase.
-            intervalMs = hiddenEnd - timeInCycle;
-        }
-        else
-        {
-            // Fade-in phase.
-            intervalMs = Math.Min(CaretAnimationTickMs, fullCycleTime - timeInCycle);
-        }
-
-        _caretTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(1, Math.Ceiling(intervalMs)));
+        _caretTimer.Interval = CaretBlinkTiming.TimerInterval((now - _lastCaretBlink).TotalMilliseconds);
     }
 
     #endregion

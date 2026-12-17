@@ -1006,6 +1006,7 @@ public class WindowRenderSchedulingTests
         panel.Children.Add(row);
         var size = new Size(320, 240);
         var window = new Window { Width = size.Width, Height = size.Height, Content = panel };
+        PrepareWindowForLayout(window);
         window.Measure(size);
         window.Arrange(new Rect(size));
         panel.Measure(new Size(160, 80));
@@ -1231,6 +1232,7 @@ public class WindowRenderSchedulingTests
             };
             var size = new Size(300, 200);
             var window = new Window { Width = size.Width, Height = size.Height, Content = viewer };
+            PrepareWindowForLayout(window);
             window.Measure(size);
             window.Arrange(new Rect(size));
             var bar = GetPrivateField<ScrollBar>(viewer, "_verticalScrollBar");

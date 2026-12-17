@@ -1,4 +1,6 @@
 using System.Collections.Specialized;
+using System.Diagnostics;
+using Jalium.UI.Animation;
 using Jalium.UI.Controls.Primitives;
 using Jalium.UI.Controls.Themes;
 using Jalium.UI.Input;
@@ -691,14 +693,14 @@ public class ContextMenu : MenuBase
         target.Opacity = 0;
         target.RenderOffset = new Point(0, PopupSlideOffsetY);
         _popup?.RequestHostRender();
-        var startTick = Environment.TickCount64;
-        _popupAnimTimer = new DispatcherTimer
+        var startTick = AnimationManager.CurrentFrameTimestampOrNow;
+        _popupAnimTimer = new DispatcherTimer(DispatcherPriority.Render, Dispatcher)
         {
-            Interval = TimeSpan.FromMilliseconds(Math.Max(1, CompositionTarget.FrameIntervalMs))
+            Interval = TimeSpan.Zero
         };
         _popupAnimTimer.Tick += (_, _) =>
         {
-            var elapsed = Environment.TickCount64 - startTick;
+            var elapsed = Stopwatch.GetElapsedTime(startTick, AnimationManager.CurrentFrameTimestampOrNow).TotalMilliseconds;
             var progress = Math.Clamp(elapsed / PopupOpenDurationMs, 0.0, 1.0);
             var eased = s_popupOpenEase.Ease(progress);
             target.Opacity = eased;
@@ -729,14 +731,14 @@ public class ContextMenu : MenuBase
         var target = _popupBorder;
         var startOpacity = target.Opacity;
         var startOffsetY = target.RenderOffset.Y;
-        var startTick = Environment.TickCount64;
-        _popupAnimTimer = new DispatcherTimer
+        var startTick = AnimationManager.CurrentFrameTimestampOrNow;
+        _popupAnimTimer = new DispatcherTimer(DispatcherPriority.Render, Dispatcher)
         {
-            Interval = TimeSpan.FromMilliseconds(Math.Max(1, CompositionTarget.FrameIntervalMs))
+            Interval = TimeSpan.Zero
         };
         _popupAnimTimer.Tick += (_, _) =>
         {
-            var elapsed = Environment.TickCount64 - startTick;
+            var elapsed = Stopwatch.GetElapsedTime(startTick, AnimationManager.CurrentFrameTimestampOrNow).TotalMilliseconds;
             var progress = Math.Clamp(elapsed / PopupCloseDurationMs, 0.0, 1.0);
             var eased = s_popupCloseEase.Ease(progress);
             target.Opacity = startOpacity * (1.0 - eased);

@@ -9,7 +9,7 @@ namespace Jalium.UI.Markup;
 /// <summary>
 /// Hot-reload in-process agent. The IDE injects the environment variable
 /// <c>JALIUM_HOTRELOAD_PIPE=&lt;pipe name&gt;</c> when launching the user's app; the agent starts
-/// lazily on the first JALXAML component registration (<see cref="HotReloadRuntime.RegisterComponent"/>
+/// lazily on the first JALXAML component registration (<see cref="HotReloadRuntime.RegisterComponent(object)"/>
 /// → <see cref="EnsureStarted"/>), so existing apps get hot reload with zero code changes.
 /// Without the variable this type does nothing.
 /// </summary>
@@ -45,6 +45,7 @@ public static class HotReloadAgent
     /// </remarks>
     public static void EnsureStarted()
     {
+        FrameDiagnosticsAgent.EnsureStarted();
         if (Volatile.Read(ref _started) != 0)
         {
             return;

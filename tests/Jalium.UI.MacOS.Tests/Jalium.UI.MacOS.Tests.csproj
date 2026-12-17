@@ -52,6 +52,8 @@
     <Compile Include="../Jalium.UI.Tests/RibbonCanonicalHierarchyTests.cs" Link="Shared/RibbonCanonicalHierarchyTests.cs" />
     <Compile Include="../Jalium.UI.Tests/DeferredResourceDictionaryTests.cs" Link="Shared/DeferredResourceDictionaryTests.cs" />
     <Compile Include="../Jalium.UI.Tests/ResourceDictionaryParityTests.cs" Link="Shared/ResourceDictionaryParityTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/ApplicationCleanupTests.cs" Link="Shared/ApplicationCleanupTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/MergedLookupCacheInvariantTests.cs" Link="Shared/MergedLookupCacheInvariantTests.cs" />
     <Compile Include="../Jalium.UI.Tests/XamlResourceDictionarySourceCompatibilityTests.cs" Link="Shared/XamlResourceDictionarySourceCompatibilityTests.cs" />
     <Compile Include="../Jalium.UI.Tests/TestCodeBehindDictionary.cs" Link="Shared/TestCodeBehindDictionary.cs" />
     <EmbeddedResource Include="../Jalium.UI.Tests/TestAssets/Colors.jalxaml;../Jalium.UI.Tests/TestAssets/Typography.jalxaml;../Jalium.UI.Tests/TestAssets/CodeBehindDictionary.jalxaml" LogicalName="Jalium.UI.Tests.TestAssets.%(Filename)%(Extension)" />
@@ -80,6 +82,8 @@
     <Compile Include="../Jalium.UI.Tests/DependencyPropertyMetadataConcurrencyTests.cs" Link="Shared/DependencyPropertyMetadataConcurrencyTests.cs" />
     <Compile Include="../Jalium.UI.Tests/DependencyPropertyMetadataParityTests.cs" Link="Shared/DependencyPropertyMetadataParityTests.cs" />
     <Compile Include="../Jalium.UI.Tests/BindingTests.cs" Link="Shared/BindingTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/BindingIndexedPathTests.cs" Link="Shared/BindingIndexedPathTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/BindingSubscriptionTests.cs" Link="Shared/BindingSubscriptionTests.cs" />
     <Compile Include="../Jalium.UI.Tests/TemplateBindingPrecedenceTests.cs" Link="Shared/TemplateBindingPrecedenceTests.cs" />
     <Compile Include="../Jalium.UI.Tests/TemplateBindingNullGuardTests.cs" Link="Shared/TemplateBindingNullGuardTests.cs" />
     <Compile Include="../Jalium.UI.Tests/TemplateBindingStringConversionTests.cs" Link="Shared/TemplateBindingStringConversionTests.cs" />
@@ -102,6 +106,8 @@
     <Compile Include="../Jalium.UI.Tests/ThemeRuntimeSwitchTests.cs" Link="Shared/ThemeRuntimeSwitchTests.cs" />
     <EmbeddedResource Include="../Jalium.UI.Tests/TestAssets/SplashScreen.bmp" LogicalName="Jalium.UI.Tests.TestAssets.SplashScreen.bmp" />
     <Compile Include="../Jalium.UI.Tests/MultiBindingResourceSafetyTests.cs" Link="Shared/MultiBindingResourceSafetyTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/MultiDataTriggerTests.cs" Link="Shared/MultiDataTriggerTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/DataTriggerCoercionTests.cs" Link="Shared/DataTriggerCoercionTests.cs" />
     <Compile Include="../Jalium.UI.Tests/PropertyPathSurfaceParityTests.cs" Link="Shared/PropertyPathSurfaceParityTests.cs" />
     <Compile Include="../Jalium.UI.Tests/StyleTriggerPrecedenceTests.cs" Link="Shared/StyleTriggerPrecedenceTests.cs" />
     <Compile Include="../Jalium.UI.Tests/StyleMarkupParityTests.cs" Link="Shared/StyleMarkupParityTests.cs" />
@@ -111,6 +117,8 @@
     <Compile Include="../Jalium.UI.Tests/ItemsControlTemplateLifecycleRegressionTests.cs" Link="Shared/ItemsControlTemplateLifecycleRegressionTests.cs" />
     <Compile Include="../Jalium.UI.Tests/ItemsControlParityTests.cs" Link="Shared/ItemsControlParityTests.cs" />
     <Compile Include="../Jalium.UI.Tests/ItemContainerGeneratorRemainingParityTests.cs" Link="Shared/ItemContainerGeneratorRemainingParityTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/ImageDecoderTestScope.cs" Link="Shared/ImageDecoderTestScope.cs" />
+    <Compile Include="../Jalium.UI.Tests/ImagePipelineTestSupport.cs" Link="Shared/ImagePipelineTestSupport.cs" />
     <Compile Include="../Jalium.UI.Tests/BitmapPreloadRestoreTests.cs" Link="Shared/BitmapPreloadRestoreTests.cs" />
   </ItemGroup>
   <Target Name="ValidateMacOSTestNativePayload" BeforeTargets="PrepareForBuild"
@@ -157,6 +165,22 @@
     <Compile Include="../Jalium.UI.Tests/MetalBackdropReplayTests.cs" Link="MetalBackdropReplayTests.cs" />
     <Compile Include="../../src/packaging/Jalium.UI.MacOS/FileDialogFilterSelection.cs" Link="FileDialogFilterSelection.cs" />
     <Compile Include="../../src/packaging/Jalium.UI.MacOS/MacOSSessionEndReason.cs" Link="MacOSSessionEndReason.cs" />
+    <Compile Include="../Jalium.UI.Tests/DrawingPrimitiveConstructionTests.cs" Link="Shared/DrawingPrimitiveConstructionTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/CssCaretAnimationTests.cs" Link="Shared/CssCaretAnimationTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/TextBlockInitializationTests.cs" Link="Shared/TextBlockInitializationTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/ProgressBarIndeterminateTests.cs" Link="Shared/ProgressBarIndeterminateTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/AndroidHostDefaultsTests.cs" Link="Shared/AndroidHostDefaultsTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/AndroidBackNavigationTests.cs" Link="Shared/AndroidBackNavigationTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/BitmapDownscaleCacheTests.cs" Link="Shared/BitmapDownscaleCacheTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/PopupTaskbarFlickerTests.cs" Link="Shared/PopupTaskbarFlickerTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/CommandSubscriptionLifetimeTests.cs" Link="Shared/CommandSubscriptionLifetimeTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/WeakEventManagerParityTests.cs" Link="Shared/WeakEventManagerParityTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/RazorSectionLifetimeTests.cs" Link="Shared/RazorSectionLifetimeTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/RazorPropertyPathTests.cs" Link="Shared/RazorPropertyPathTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/ImageSourceSubscriptionLifetimeTests.cs" Link="Shared/ImageSourceSubscriptionLifetimeTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/LiquidGlassInteractionTests.cs" Link="Shared/LiquidGlassInteractionTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/AnimationTests.cs" Link="Shared/AnimationTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/FreezableChangedNotificationTests.cs" Link="Shared/FreezableChangedNotificationTests.cs" />
     <Compile Include="../Jalium.UI.Tests/TextBlockNoWrapInheritanceTests.cs" Link="TextBlockNoWrapInheritanceTests.cs" />
     <Compile Include="../Jalium.UI.Tests/TextBlockParityTests.cs" Link="TextBlockParityTests.cs" />
     <Compile Include="../Jalium.UI.Tests/FlowDocumentViewersParityTests.cs" Link="FlowDocumentViewersParityTests.cs" />
@@ -346,6 +370,8 @@
     <Compile Include="../Jalium.UI.Tests/CrossPlatformPointerStateTests.cs" Link="Shared/CrossPlatformPointerStateTests.cs" />
     <Compile Include="../Jalium.UI.Tests/InkCanvasTouchTests.cs" Link="Shared/InkCanvasTouchTests.cs" />
     <Compile Include="../Jalium.UI.Tests/InkCanvasRealTimeStylusPreviewTests.cs" Link="Shared/InkCanvasRealTimeStylusPreviewTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/InputDetachedTargetsTests.cs" Link="Shared/InputDetachedTargetsTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/ToolTipHoverTests.cs" Link="Shared/ToolTipHoverTests.cs" />
     <Compile Include="../Jalium.UI.Tests/InputStylusPlugInsSecondPassParityTests.cs" Link="Shared/InputStylusPlugInsSecondPassParityTests.cs" />
     <Compile Include="../Jalium.UI.Tests/PointerRoutingTests.cs" Link="Shared/PointerRoutingTests.cs" />
     <Compile Include="../Jalium.UI.Tests/RealTimeStylusTests.cs" Link="Shared/RealTimeStylusTests.cs" />
@@ -363,6 +389,15 @@
     <Compile Include="../Jalium.UI.Tests/WindowStylusPipelineTests.cs" Link="Shared/WindowStylusPipelineTests.cs" />
     <Compile Include="../Jalium.UI.Tests/ViewboxPointerHitMappingTests.cs" Link="Shared/ViewboxPointerHitMappingTests.cs" />
     <Compile Include="../Jalium.UI.Tests/AndroidTouchInputQueueTests.cs" Link="Shared/AndroidTouchInputQueueTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/CompositionTargetDispatcherLifetimeTests.cs" Link="Shared/CompositionTargetDispatcherLifetimeTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/CompositionTargetRenderingTests.cs" Link="Shared/CompositionTargetRenderingTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/CompositionTargetRequestFrameTests.cs" Link="Shared/CompositionTargetRequestFrameTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/FrameCadenceTests.cs" Link="Shared/FrameCadenceTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/HighRefreshFrameSchedulingTests.cs" Link="Shared/HighRefreshFrameSchedulingTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/DispatcherTimerFrameClockTests.cs" Link="Shared/DispatcherTimerFrameClockTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/VisualAnimationFrameRateTests.cs" Link="Shared/VisualAnimationFrameRateTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/AnimationContentTransitionRuntimeTests.cs" Link="Shared/AnimationContentTransitionRuntimeTests.cs" />
+    <Compile Include="../Jalium.UI.Tests/AnimationEngineTests.cs" Link="Shared/AnimationEngineTests.cs" />
     <Compile Include="../Jalium.UI.Tests/InputStaticSurfaceParityTests.cs" Link="Shared/InputStaticSurfaceParityTests.cs" />
     <Compile Include="../Jalium.UI.Tests/ScrollViewerInertiaTests.cs" Link="Shared/ScrollViewerInertiaTests.cs" />
     <Compile Include="../Jalium.UI.Tests/ScrollViewerMacOSBehaviorTests.cs" Link="Shared/ScrollViewerMacOSBehaviorTests.cs" />

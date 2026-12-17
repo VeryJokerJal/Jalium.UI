@@ -62,6 +62,59 @@ public sealed class ScrollViewerMacOSElasticityTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void VirtualizedTree_EdgeRowMovesWithTheStretchAndReturnsToItsOrigin(bool bottom)
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+        var files = Enumerable.Range(0, 100).Select(i => $"File {i}").ToArray();
+        var tree = new TreeView { ItemsSource = files };
+        VirtualizingPanel.SetIsVirtualizing(tree, true);
+        VirtualizingPanel.SetVirtualizationMode(tree, VirtualizationMode.Recycling);
+        VirtualizingPanel.SetScrollUnit(tree, ScrollUnit.Pixel);
+        var window = new DisplayedTestWindow { Width = 320, Height = 240, Content = tree };
+        try
+        {
+            window.Measure(new Size(window.Width, window.Height));
+            window.Arrange(new Rect(0, 0, window.Width, window.Height));
+            window.UpdateLayout();
+            var viewer = Assert.IsType<ScrollViewer>(tree.FindName("PART_ScrollViewer"));
+            viewer.IsOverlayScrollBarEnabled = false;
+            window.UpdateLayout();
+            Assert.True(viewer.CanContentScroll);
+            Assert.True(viewer.ScrollableHeight > 0);
+            if (bottom) viewer.ScrollToBottom();
+            window.UpdateLayout();
+            var row = Assert.IsType<TreeViewItem>(tree.ItemContainerGenerator.ContainerFromIndex(bottom ? files.Length - 1 : 0));
+            double origin = row.TransformToAncestor(viewer).Y;
+            double offset = viewer.VerticalOffset;
+
+            Raise(viewer, 0, bottom ? -125 : 125, MouseWheelPhase.Began);
+            window.UpdateLayout();
+            double stretch = Stretch(viewer, true);
+            Assert.True(bottom ? stretch < 0 : stretch > 0);
+            Assert.Equal(origin + stretch, row.TransformToAncestor(viewer).Y, precision: 6);
+            Assert.Equal(offset, viewer.VerticalOffset);
+
+            Raise(viewer, 0, 0, MouseWheelPhase.Ended);
+            AdvanceBounce(viewer, 100);
+            window.UpdateLayout();
+            double returning = Stretch(viewer, true);
+            Assert.InRange(Math.Abs(returning), 0.001, Math.Abs(stretch) - 0.001);
+            Assert.Equal(origin + returning, row.TransformToAncestor(viewer).Y, precision: 6);
+
+            AdvanceBounce(viewer, 1000);
+            window.UpdateLayout();
+            Assert.Equal(origin, row.TransformToAncestor(viewer).Y, precision: 6);
+            Assert.Equal(offset, viewer.VerticalOffset);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [Theory]
     [InlineData(true, false, true)]
     [InlineData(true, true, true)]
     [InlineData(false, false, true)]

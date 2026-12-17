@@ -32,6 +32,7 @@ set(HEADERS
     include/sfnt_reader.h
     include/font_data.h
     include/font_face.h
+    src/font_file_bytes.h
     include/opentype_cmap.h
     include/glyf_outline.h
     include/cff_charstring.h

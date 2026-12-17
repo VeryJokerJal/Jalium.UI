@@ -1,4 +1,6 @@
+using System.Diagnostics;
 using Jalium.UI;
+using Jalium.UI.Animation;
 using Jalium.UI.Controls;
 using Jalium.UI.Input;
 using Jalium.UI.Data;
@@ -437,7 +439,7 @@ public class RepeatButton : ButtonBase
         _arrowToScale = targetScale;
         _arrowAnimDurationMs = durationMs;
         _arrowAnimEase = ease;
-        _arrowAnimStartTick = Environment.TickCount64;
+        _arrowAnimStartTick = AnimationManager.CurrentFrameTimestampOrNow;
 
         if (_arrowAnimDurationMs <= 0.5)
         {
@@ -495,7 +497,7 @@ public class RepeatButton : ButtonBase
             return;
         }
 
-        _arrowStateTimer = new DispatcherTimer { Interval = CompositionTarget.FrameInterval };
+        _arrowStateTimer = new DispatcherTimer(DispatcherPriority.Render, Dispatcher) { Interval = TimeSpan.Zero };
         _arrowStateTimer.Tick += OnArrowTimerTick;
     }
 
@@ -525,7 +527,7 @@ public class RepeatButton : ButtonBase
             return false;
         }
 
-        var elapsedMs = Environment.TickCount64 - _arrowAnimStartTick;
+        var elapsedMs = Stopwatch.GetElapsedTime(_arrowAnimStartTick, AnimationManager.CurrentFrameTimestampOrNow).TotalMilliseconds;
         var rawProgress = Math.Clamp(elapsedMs / _arrowAnimDurationMs, 0.0, 1.0);
         var eased = Math.Clamp(_arrowAnimEase.Ease(rawProgress), 0.0, 1.0);
 

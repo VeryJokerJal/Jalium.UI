@@ -254,8 +254,7 @@ public partial class Storyboard : ParallelTimeline
             {
                 throw new InvalidOperationException($"The storyboard target property '{property.Name}' cannot be animated.");
             }
-            Type propertyType = Nullable.GetUnderlyingType(property.PropertyType) ?? property.PropertyType;
-            if (!propertyType.IsAssignableFrom(binding.Animation.TargetPropertyType))
+            if (!property.IsAnimationTypeCompatible(binding.Animation.TargetPropertyType))
             {
                 throw new ArgumentException($"The animation type does not match '{property.Name}'.");
             }
@@ -1079,7 +1078,7 @@ public partial class Storyboard : ParallelTimeline
     }
 
     [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026",
-        Justification = "Dependency-property segments use the registry; CLR intermediate segments use source-generated property accessors, with reflection retained as the normal binding fallback.")]
+        Justification = "Storyboard paths use the same dependency-property registry, typed parameters, and CLR accessor fallback as binding paths.")]
     private static DependencyProperty? ResolveProperty(ref DependencyObject target, PropertyPath propertyPath)
     {
         var segments = propertyPath.CachedParsedSegments;
@@ -1094,15 +1093,9 @@ public partial class Storyboard : ParallelTimeline
             {
                 if (name.StartsWith('(') && name.EndsWith(')'))
                 {
-                    name = name[1..^1];
-                    if (int.TryParse(name, out int parameter) && parameter >= 0 && parameter < propertyPath.PathParameters.Count)
-                        property = propertyPath.PathParameters[parameter] as DependencyProperty;
-                    else
-                    {
-                        int dot = name.LastIndexOf('.');
-                        Type? owner = dot >= 0 ? TypeResolver.ResolveTypeByName?.Invoke(name[..dot]) : null;
-                        property = DependencyProperty.FromName(owner ?? dependencyObject.GetType(), dot >= 0 ? name[(dot + 1)..] : name);
-                    }
+                    property = propertyPath.TryGetAttachedDependencyProperty(name);
+                    if (property is null && !name.Contains('.'))
+                        property = DependencyProperty.FromName(dependencyObject.GetType(), name[1..^1]);
                 }
                 else if (name.Length > 0)
                     property = DependencyProperty.FromName(dependencyObject.GetType(), name);

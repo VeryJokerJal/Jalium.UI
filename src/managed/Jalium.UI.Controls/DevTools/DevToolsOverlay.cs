@@ -97,9 +97,9 @@ internal sealed class DevToolsOverlay
             if (_animationTimer == null)
             {
                 _animationStopwatch.Restart();
-                _animationTimer = new DispatcherTimer
+                _animationTimer = new DispatcherTimer(DispatcherPriority.Render, _targetWindow.Dispatcher)
                 {
-                    Interval = CompositionTarget.FrameInterval
+                    Interval = TimeSpan.Zero
                 };
                 _animationTimer.Tick += OnAnimationTick;
                 _animationTimer.Start();

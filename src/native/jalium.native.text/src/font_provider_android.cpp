@@ -1,10 +1,16 @@
 #if defined(__ANDROID__)
 
 #include "font_provider.h"
+#include "font_face.h"
+#include "font_file_bytes.h"
 
 #include <dirent.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/system_properties.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <climits>
@@ -1008,6 +1014,39 @@ std::vector<FontProvider::FontMatch> ScanFontDirectoriesForCjk(
 }
 
 } // namespace
+
+// Large CJK collections can span tens of MiB. Let the OS share and reclaim
+// clean pages. A writable file can be truncated under a live mapping (SIGBUS),
+// so even a font in a system directory must reside on a read-only mount.
+std::shared_ptr<const FontFileBytes> FontFileBytes::MapSystemFont(const std::string& canonicalPath)
+{
+    bool systemFont = false;
+    for (const char* directory : kFontDirectories) {
+        if (canonicalPath.compare(0, std::strlen(directory), directory) == 0) {
+            systemFont = true;
+            break;
+        }
+    }
+    if (!systemFont) return nullptr;
+
+    const int fd = open(canonicalPath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return nullptr;
+    struct stat info{};
+    struct statvfs fs{};
+    void* mapping = MAP_FAILED;
+    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
+        info.st_size >= 12 && static_cast<uint64_t>(info.st_size) <= kMaxFontFileBytes &&
+        fstatvfs(fd, &fs) == 0 && (fs.f_flag & ST_RDONLY)) {
+        mapping = mmap(nullptr, static_cast<size_t>(info.st_size), PROT_READ, MAP_PRIVATE, fd, 0);
+    }
+    close(fd);
+    if (mapping == MAP_FAILED) return nullptr;
+
+    const auto length = static_cast<size_t>(info.st_size);
+    std::shared_ptr<const uint8_t> data(static_cast<const uint8_t*>(mapping),
+        [length](const uint8_t* ptr) { munmap(const_cast<uint8_t*>(ptr), length); });
+    return std::make_shared<FontFileBytes>(std::move(data), length);
+}
 
 // ============================================================================
 // FontProviderAndroid

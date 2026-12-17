@@ -14,6 +14,7 @@ internal sealed class OverlayLayer : Canvas
     private readonly HashSet<PopupRoot> _popupRoots = [];
     private readonly HashSet<PopupRoot> _lightDismissRoots = [];
     private readonly HashSet<UIElement> _modalRoots = [];
+    private long? _pendingTouchDismiss;
 
     /// <summary>
     /// Invoked before the first dynamic overlay visual is attached. Window uses
@@ -39,6 +40,24 @@ internal sealed class OverlayLayer : Canvas
     /// </summary>
     public bool HasPopupRoots => _popupRoots.Count > 0;
 
+    // The Android surface stays full-size behind the system bars and IME.
+    // Keep popup coordinates window-relative but place the content in the
+    // same usable area as its anchor, including when the IME disappears.
+    internal Rect? AndroidPopupBounds { get; private set; }
+
+    internal void UpdateAndroidPopupBounds(Rect bounds)
+    {
+        if (AndroidPopupBounds == bounds) return;
+        AndroidPopupBounds = bounds;
+        if (_popupRoots.Count == 0) return;
+
+        // Window has arranged the anchors. Reposition in this pass, without
+        // per-popup layout handlers. Re-measure can close or replace a root.
+        foreach (var root in _popupRoots.ToArray())
+            if (_popupRoots.Contains(root))
+                root.OwnerPopup.UpdatePosition();
+    }
+
     /// <summary>
     /// Returns true when any modal overlay content is currently open.
     /// </summary>
@@ -56,6 +75,7 @@ internal sealed class OverlayLayer : Canvas
         if (root.IsLightDismiss)
         {
             _lightDismissRoots.Add(root);
+            OnLightDismissRootsChanged();
         }
 
         InvalidateMeasure();
@@ -68,8 +88,9 @@ internal sealed class OverlayLayer : Canvas
     public void RemovePopupRoot(PopupRoot root)
     {
         _popupRoots.Remove(root);
-        _lightDismissRoots.Remove(root);
+        var wasLightDismiss = _lightDismissRoots.Remove(root);
         Children.Remove(root);
+        if (wasLightDismiss) OnLightDismissRootsChanged();
 
         InvalidateMeasure();
         InvalidateVisual();
@@ -78,10 +99,33 @@ internal sealed class OverlayLayer : Canvas
     internal void RefreshPopupRootLightDismiss(PopupRoot root)
     {
         if (!_popupRoots.Contains(root)) return;
-        if (root.IsLightDismiss) _lightDismissRoots.Add(root);
-        else _lightDismissRoots.Remove(root);
+        if (root.IsLightDismiss ? _lightDismissRoots.Add(root) : _lightDismissRoots.Remove(root))
+            OnLightDismissRootsChanged();
         InvalidateHitTestCache();
         InvalidateVisual();
+    }
+
+    private void OnLightDismissRootsChanged()
+    {
+        // An Up for an earlier popup must never dismiss a replacement.
+        _pendingTouchDismiss = null;
+        Platform.AndroidActivityBridge.RefreshBackNavigation();
+    }
+
+    internal bool TryDismissTopPopup()
+    {
+        if (!HasLightDismissPopups) return false;
+        for (var i = Children.Count - 1; i >= 0; i--)
+        {
+            var child = Children[i];
+            if (_modalRoots.Contains(child)) break;
+            if (child is PopupRoot root && _lightDismissRoots.Contains(root) && root.OwnerPopup.IsOpen)
+            {
+                root.OwnerPopup.SetCurrentValue(Popup.IsOpenProperty, false);
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>
@@ -124,7 +168,7 @@ internal sealed class OverlayLayer : Canvas
     /// Handles light dismiss logic. Called by Window on mouse down.
     /// Returns true if the click was consumed by light dismiss (i.e., clicked outside all popups).
     /// </summary>
-    public bool TryHandleLightDismiss(Point windowPosition)
+    public bool TryHandleLightDismiss(Point windowPosition, long? deferForTouchPress = null)
     {
         if (_lightDismissRoots.Count == 0) return false;
 
@@ -142,8 +186,24 @@ internal sealed class OverlayLayer : Canvas
                 return false; // Click is inside a popup — don't dismiss
         }
 
-        // Click is outside all light-dismiss popups — close them
+        // Android sends Down before it knows whether the system will take
+        // the stream for Back. Consume the outside press now, but leave the
+        // popup in place until Up. Cancel can then hand off to system Back.
+        if (deferForTouchPress.HasValue)
+        {
+            _pendingTouchDismiss = deferForTouchPress;
+            return true;
+        }
+
         return CloseLightDismissPopups() > 0;
+    }
+
+    internal void FinishTouchLightDismiss(long press, bool canceled)
+    {
+        if (_pendingTouchDismiss != press) return;
+        _pendingTouchDismiss = null;
+        if (!canceled && !_lightDismissRoots.Any(static root => root.HasPointerCaptureWithin))
+            CloseLightDismissPopups();
     }
 
     /// <summary>

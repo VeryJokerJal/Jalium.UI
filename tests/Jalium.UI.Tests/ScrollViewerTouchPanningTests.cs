@@ -315,6 +315,103 @@ public class ScrollViewerTouchPanningTests
         Assert.False(GetPrivateField<bool>(outer, "_isPointerPanningActive"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AndroidEditorPress_OnlyDefersForTheActiveContactAndATrackingViewer(bool password)
+    {
+        var (viewer, editor) = EditorForm(password);
+        var start = new Point(40, 20);
+        var touch = EditorTouch(11, start);
+        Assert.Null(WindowInputDispatcher.AndroidEditorPress.TryBegin(editor, touch, 1));
+
+        editor.RaiseEvent(CreatePointerDown(11, start));
+        var press = Assert.IsType<WindowInputDispatcher.AndroidEditorPress>(
+            WindowInputDispatcher.AndroidEditorPress.TryBegin(editor, touch, 1));
+
+        Assert.Null(WindowInputDispatcher.AndroidEditorPress.TryBegin(editor, EditorTouch(12, start), 1));
+        Assert.Equal(start, press.Origin);
+        Assert.True(press.Matches(editor));
+        Assert.False(press.Matches(new TextBox()));
+        Assert.False(press.ShouldPress(new Point(44, 25), isUp: false));
+        editor.RaiseEvent(CreatePointerUp(11, start, 200));
+        Assert.True(press.ShouldPress(start, isUp: true));
+
+        viewer.PanningMode = PanningMode.None;
+        editor.RaiseEvent(CreatePointerDown(11, start));
+        Assert.Null(WindowInputDispatcher.AndroidEditorPress.TryBegin(editor, touch, 210));
+        editor.RaiseEvent(CreatePointerUp(11, start, 250));
+    }
+
+    [Fact]
+    public void AndroidEditorPress_PanCannotActivateTheEditorEvenAfterReturningToItsOrigin()
+    {
+        var (viewer, editor) = EditorForm(false);
+        var start = new Point(50, 60);
+        var moved = new Point(49, 20);
+        editor.RaiseEvent(CreatePointerDown(42, start));
+        var press = Assert.IsType<WindowInputDispatcher.AndroidEditorPress>(
+            WindowInputDispatcher.AndroidEditorPress.TryBegin(editor, EditorTouch(42, start), 0));
+        editor.RaiseEvent(CreatePointerMove(42, moved, 16));
+        Assert.True(viewer.TracksPointerPan(42, requireMovement: true));
+        Assert.False(press.ShouldPress(moved, isUp: false));
+        editor.RaiseEvent(CreatePointerUp(42, start, 30));
+        Assert.False(press.ShouldPress(start, isUp: true));
+    }
+
+    [Theory]
+    [InlineData("cancel")]
+    [InlineData("release")]
+    [InlineData("select")]
+    public void AndroidEditorPress_DistinguishesCancellationLastPacketAndSelection(string gesture)
+    {
+        var (_, editor) = EditorForm(false);
+        var start = new Point(20, 55);
+        editor.RaiseEvent(CreatePointerDown(30, start));
+        var press = Assert.IsType<WindowInputDispatcher.AndroidEditorPress>(
+            WindowInputDispatcher.AndroidEditorPress.TryBegin(editor, EditorTouch(30, start), 0));
+        if (gesture == "select")
+        {
+            var moved = new Point(70, 54);
+            editor.RaiseEvent(CreatePointerMove(30, moved, 500));
+            Assert.True(press.ShouldPress(moved, isUp: false));
+            editor.RaiseEvent(CreatePointerUp(30, moved, 550));
+        }
+        else if (gesture == "cancel")
+        {
+            editor.RaiseEvent(CreatePointerCancel(30, start, 20));
+            press.Cancel();
+            Assert.False(press.ShouldPress(start, isUp: true));
+        }
+        else
+        {
+            var release = new Point(21, 18);
+            editor.RaiseEvent(CreatePointerUp(30, release, 120));
+            Assert.False(press.ShouldPress(release, isUp: true));
+        }
+    }
+
+    private static (ScrollViewer Viewer, UIElement Editor) EditorForm(bool password)
+    {
+        UIElement editor = password ? new PasswordBox() : new TextBox();
+        var viewer = new ScrollViewer
+        {
+            Content = new Border { Height = 600, Child = editor },
+            Width = 200, Height = 200, IsScrollInertiaEnabled = false,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Visible,
+            PanningMode = PanningMode.VerticalFirst
+        };
+        viewer.Measure(new Size(200, 200));
+        viewer.Arrange(new Rect(0, 0, 200, 200));
+        Assert.True(viewer.CanScrollVertically);
+        return (viewer, editor);
+    }
+
+    private static PointerInputData EditorTouch(uint id, Point position) =>
+        new(id, PointerInputKind.Touch, CreateTouchPoint(id, position, true, 0),
+            position, ModifierKeys.None, true, false, new StylusPointCollection());
+
     private static ScrollViewer CreateConfiguredViewer(
         double horizontalOffset = 0,
         double verticalOffset = 0,

@@ -173,14 +173,14 @@ public static partial class Css
                     return;
                 }
                 CssEngine.MarkActive();
-                CssEngine.NotifyCascadeChanged();
+                CssEngine.NotifyCascadeChanged(target);
                 CssEvaluationScheduler.InvalidateSubtree(target);
             };
             state.StyleSheetsChangedHandler = handler;
             collection.Changed += handler;
         }
 
-        CssEngine.NotifyCascadeChanged();
+        CssEngine.NotifyCascadeChanged(element);
         CssEvaluationScheduler.InvalidateSubtree(element);
     }
 

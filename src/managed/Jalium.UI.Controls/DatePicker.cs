@@ -190,6 +190,19 @@ public class DatePicker : Control
         Unloaded += (_, _) => SetCurrentValue(IsDropDownOpenProperty, false);
     }
 
+    protected override bool ApplyTemplateCore()
+    {
+        if (TemplateRootInternal != null || IsDropDownOpen || CalendarStyle != null)
+            return base.ApplyTemplateCore();
+
+        // The implicit Calendar style is attached inside LoadContent, before
+        // the new part knows its TemplatedParent. Keep the control itself for
+        // selection and date validation, and build its grid on first open.
+        return WithDeferredStyleTemplates(
+            static control => control is Calendar { Name: "PART_Calendar" },
+            base.ApplyTemplateCore);
+    }
+
     public override void OnApplyTemplate()
     {
         ReleaseParts();
@@ -331,6 +344,10 @@ public class DatePicker : Control
                 SynchronizeCalendarConfiguration();
             if (open && !_isOpen)
                 _calendar?.SetCurrentValue(Calendar.DisplayModeProperty, CalendarMode.Month);
+            // Realize the deferred grid with the latest selection and display
+            // range before the popup is measured or CalendarOpened is raised.
+            if (open)
+                _calendar?.ApplyTemplate();
             if (_popup is not null)
                 _popup.SetCurrentValue(Popup.IsOpenProperty, open);
             if (_isOpen != open)
@@ -346,7 +363,16 @@ public class DatePicker : Control
                     OnCalendarClosed(new RoutedEventArgs(CalendarClosedEvent, this));
                     Dispatcher.BeginInvokeCritical(() =>
                     {
-                        if (!IsDropDownOpen && IsLoaded)
+                        if (IsDropDownOpen || !IsLoaded)
+                            return;
+                        // Selecting a day isn't a request to start typing. On
+                        // Android focusing the editor also raises the IME.
+                        if (OperatingSystem.IsAndroid())
+                        {
+                            if (Keyboard.FocusedElement is null || IsKeyboardFocusWithin || _calendar?.IsKeyboardFocusWithin == true)
+                                Focus();
+                        }
+                        else
                             _textBox?.Focus();
                     });
                 }

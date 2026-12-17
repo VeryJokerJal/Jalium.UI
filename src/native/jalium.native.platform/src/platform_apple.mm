@@ -2046,6 +2046,7 @@ static NSSize ConstrainAccessibilityFrameSize(NSWindow* window, NSSize requested
 @interface JaliumAppleWindow : NSWindow
 @property(nonatomic, assign) JaliumPlatformWindow* jaliumOwner;
 @property(nonatomic) BOOL queryingPopupKeyboard;
+@property(nonatomic, weak) NSWindow* keyWindowBeforeMouseDown;
 @property(nonatomic) uint64_t responderFocusSequence;
 @property(nonatomic, weak) NSView* responderFocusView;
 @property(nonatomic) BOOL responderFocusState;
@@ -2557,6 +2558,16 @@ static BOOL PerformNativeSheetEditingEquivalent(JaliumAppleWindow* owner, NSWind
         [sheet sendEvent:key];
         return;
     }
+    // AppKit switches the key window before asking the view about first mouse.
+    // Save the source for this dispatch only, including nested mouse events.
+    if (event.type == NSEventTypeLeftMouseDown && NSThread.isMainThread) {
+        JaliumAppleWindow* __attribute__((objc_precise_lifetime)) keepAlive = self;
+        NSWindow* previous = _keyWindowBeforeMouseDown;
+        _keyWindowBeforeMouseDown = NSApp.active ? NSApp.keyWindow : nil;
+        @try { [super sendEvent:event]; }
+        @finally { keepAlive.keyWindowBeforeMouseDown = previous; }
+        return;
+    }
     [super sendEvent:event];
 }
 - (BOOL)performKeyEquivalent:(NSEvent*)event {
@@ -2752,6 +2763,20 @@ struct AppleTextInputContext {
 #include "platform_apple_gestures.inc"
 #include "platform_apple_tablets.inc"
 
+// Only popup hosts share their owner's input. Ordinary owned windows (e.g.
+// dialogs) start a separate group even when AppKit gives them a parent.
+static NSWindow* PopupInputOwner(NSWindow* window)
+{
+    for (int depth = 0; depth < 4096 && [window isKindOfClass:JaliumAppleWindow.class]; ++depth) {
+        auto* owner = ((JaliumAppleWindow*)window).jaliumOwner;
+        if (!owner || !IsLiveWindow(owner, window) || owner->destroying || !owner->visible || !owner->enabled)
+            return nil;
+        if (!(owner->style & JALIUM_WINDOW_STYLE_POPUP)) return window;
+        window = window.parentWindow;
+    }
+    return nil;
+}
+
 @implementation JaliumAppleView
 - (void)viewWillMoveToWindow:(NSWindow*)window {
     JaliumAppleView* __attribute__((objc_precise_lifetime)) keepAlive = self;
@@ -2885,6 +2910,18 @@ JALIUM_TRACK_VIEW_GEOMETRY(setBoundsRotation, CGFloat, [super boundsRotation] ==
         !self.window.visible || !self.window.keyWindow) return nil;
     JaliumAppleAccessibilityBridge* bridge = _accessibilityBridge;
     return bridge ? [bridge focusedElement] : [super accessibilityFocusedUIElement];
+}
+- (BOOL)acceptsFirstMouse:(NSEvent*)event {
+    // AppKit otherwise consumes the first press to switch key windows. Let
+    // the normal mouse route handle popup content and outside dismissal once.
+    if (!NSThread.isMainThread || !NSApp.active) return NO;
+    NSWindow* window = self.window;
+    if (![window isKindOfClass:JaliumAppleWindow.class]) return NO;
+    NSWindow* key = ((JaliumAppleWindow*)window).keyWindowBeforeMouseDown;
+    if (!key || key == window || ![self canDispatchPointerForWindow:window owner:_jaliumOwner] ||
+        (_jaliumOwner->style & JALIUM_WINDOW_STYLE_INPUT_TRANSPARENT)) return NO;
+    NSWindow* owner = PopupInputOwner(window);
+    return owner && owner == PopupInputOwner(key);
 }
 - (BOOL)acceptsFirstResponder { return _jaliumOwner && _jaliumOwner->enabled; }
 - (BOOL)becomeFirstResponder { ++_textInputGeneration; DispatchSimple(_jaliumOwner, JALIUM_EVENT_FOCUS_GAINED); return YES; }
@@ -5067,6 +5104,54 @@ void jalium_dispatcher_destroy(JaliumDispatcher* d){if(!d)return;d->alive.store(
 void jalium_dispatcher_set_callback(JaliumDispatcher* d,JaliumDispatcherCallback cb,void* data){if(!d)return;std::scoped_lock lock(d->mutex);d->callback=cb;d->userData=data;}
 void jalium_dispatcher_wake(JaliumDispatcher* d){if(!d||!d->alive.load()||d->queued.exchange(true))return;RetainDispatcher(d);dispatch_async(dispatch_get_main_queue(),^{if(d->alive.load()){d->queued.store(false);JaliumDispatcherCallback cb=nullptr;void* data=nullptr;{std::scoped_lock lock(d->mutex);cb=d->callback;data=d->userData;}if(cb)cb(data);}ReleaseDispatcher(d);});}
 
+#if TARGET_OS_OSX
+static int32_t MacScreenRefreshRate(NSScreen* screen)
+{
+    NSNumber* number = screen.deviceDescription[@"NSScreenNumber"];
+    CGDisplayModeRef mode = number ? CGDisplayCopyDisplayMode(number.unsignedIntValue) : nullptr;
+    double hz = mode ? CGDisplayModeGetRefreshRate(mode) : 0;
+    if (mode) CGDisplayModeRelease(mode);
+    if (hz > 1) return static_cast<int32_t>(llround(hz));
+
+    // Variable-rate displays can report no nominal mode rate. Do not cap
+    // ProMotion to the 60 Hz fallback when AppKit reports its supported rate.
+    NSInteger maximum = screen.maximumFramesPerSecond;
+    return maximum > 1 ? static_cast<int32_t>(maximum) : 60;
+}
+
+static NSScreen* MacFrameTimerScreen()
+{
+    // CompositionTarget shares one clock across visible windows. mainScreen
+    // follows the key window, which can be on a slower display than another
+    // animated window. Match the fastest visible destination, retaining the
+    // key window's screen only as the tie breaker and headless fallback.
+    NSScreen* preferred = NSScreen.mainScreen;
+    NSScreen* selected = nil;
+    int32_t selectedRate = 0;
+    for (const auto& target : CaptureAppleDisplayChangeTargets()) {
+        NSWindow* __attribute__((objc_precise_lifetime)) nativeWindow = target.nativeWindow;
+        auto eligible = [&] {
+            return nativeWindow && IsLiveWindow(target.window, nativeWindow) &&
+                !target.window->destroying && target.window->visible &&
+                target.window->state != JALIUM_WINDOW_STATE_MINIMIZED &&
+                target.window->width > 0 && target.window->height > 0;
+        };
+        if (!eligible()) continue;
+        bool visible = nativeWindow.visible && !nativeWindow.miniaturized;
+        if (!eligible() || !visible) continue;
+        NSScreen* screen = nativeWindow.screen;
+        if (!eligible() || !screen) continue;
+        int32_t rate = MacScreenRefreshRate(screen);
+        if (!eligible()) continue;
+        if (rate > selectedRate || (rate == selectedRate && screen == preferred)) {
+            selected = screen;
+            selectedRate = rate;
+        }
+    }
+    return selected ?: preferred;
+}
+#endif
+
 JaliumResult jalium_timer_create(JaliumTimer** out){if(!out)return JALIUM_ERROR_INVALID_ARGUMENT;auto* t=new JaliumTimer();t->fired=dispatch_semaphore_create(0);t->source=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0));if(!t->source){delete t;return JALIUM_ERROR_RESOURCE_CREATION_FAILED;}dispatch_source_set_event_handler(t->source,^{FireTimer(t);});dispatch_source_set_cancel_handler(t->source,^{delete t;});dispatch_resume(t->source);*out=t;return JALIUM_OK;}
 static void StopDisplayLink(JaliumTimer* t){if(!t||(!t->displayLink&&!t->displayLinkTarget))return;auto stop=^{[t->displayLink invalidate];t->displayLink=nil;((JaliumDisplayLinkTarget*)t->displayLinkTarget).timer=nullptr;t->displayLinkTarget=nil;};if(pthread_main_np())stop();else dispatch_sync(dispatch_get_main_queue(),stop);}
 void jalium_timer_destroy(JaliumTimer* t){if(!t)return;t->alive.store(false);StopDisplayLink(t);dispatch_source_cancel(t->source);}
@@ -5074,9 +5159,10 @@ static void ArmTimer(JaliumTimer* t, int64_t us, bool repeat)
 {
     if (!t || us < 0) return;
 
-    // Keep repeating frame timers aligned to the display. A headless AppKit
-    // session can have no screen or display link, so keep a timed fallback.
-    if (repeat && us > 0 && us <= 25000) {
+    // Keep repeating frame timers aligned to the display, including a reduced
+    // cadence under power/thermal limits. A headless AppKit session can have no
+    // screen or display link, so keep a timed fallback.
+    if (repeat && us > 0 && us <= 100000) {
         dispatch_source_set_timer(t->source, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
         __block bool displayLinked = false;
         auto start = ^{
@@ -5084,14 +5170,21 @@ static void ArmTimer(JaliumTimer* t, int64_t us, bool repeat)
             auto* target = [JaliumDisplayLinkTarget new];
             target.timer = t;
 #if TARGET_OS_OSX
-            CADisplayLink* link = [NSScreen.mainScreen displayLinkWithTarget:target selector:@selector(displayLinkTick:)];
+            NSScreen* screen = MacFrameTimerScreen();
+            CADisplayLink* link = [screen displayLinkWithTarget:target selector:@selector(displayLinkTick:)];
 #else
             CADisplayLink* link = [CADisplayLink displayLinkWithTarget:target selector:@selector(displayLinkTick:)];
 #endif
             if (!link) return;
 
-            float hz = std::clamp(std::round(1000000.0f / static_cast<float>(us)), 30.0f, 240.0f);
-            link.preferredFrameRateRange = CAFrameRateRangeMake(30.0f, hz, hz);
+            float hz = std::max(1.0f, std::round(1000000.0f / static_cast<float>(us)));
+#if TARGET_OS_OSX
+            hz = std::min(hz, static_cast<float>(MacScreenRefreshRate(screen)));
+#elif !TARGET_OS_VISION
+            NSInteger maximum = UIScreen.mainScreen.maximumFramesPerSecond;
+            if (maximum > 0) hz = std::min(hz, static_cast<float>(maximum));
+#endif
+            link.preferredFrameRateRange = CAFrameRateRangeMake(std::min(30.0f, hz), hz, hz);
             [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
             t->displayLinkTarget = target;
             t->displayLink = link;
@@ -5122,21 +5215,6 @@ float jalium_platform_get_system_dpi_scale(void){
 #endif
 }
 float jalium_window_get_dpi_scale(JaliumPlatformWindow* w){return w?w->scale:jalium_platform_get_system_dpi_scale();}
-#if TARGET_OS_OSX
-static int32_t MacScreenRefreshRate(NSScreen* screen)
-{
-    NSNumber* number = screen.deviceDescription[@"NSScreenNumber"];
-    CGDisplayModeRef mode = number ? CGDisplayCopyDisplayMode(number.unsignedIntValue) : nullptr;
-    double hz = mode ? CGDisplayModeGetRefreshRate(mode) : 0;
-    if (mode) CGDisplayModeRelease(mode);
-    if (hz > 1) return static_cast<int32_t>(llround(hz));
-
-    // Variable-rate displays can report no nominal mode rate. Do not cap
-    // ProMotion to the 60 Hz fallback when AppKit reports its supported rate.
-    NSInteger maximum = screen.maximumFramesPerSecond;
-    return maximum > 1 ? static_cast<int32_t>(maximum) : 60;
-}
-#endif
 
 int32_t jalium_window_get_monitor_refresh_rate(JaliumPlatformWindow* w){
 #if TARGET_OS_OSX

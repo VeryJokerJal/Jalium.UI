@@ -103,6 +103,7 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
 
     private static string? GetSystemMessageFontName()
     {
+        if (!OperatingSystem.IsWindows()) return null;
         try
         {
             var ncm = new NONCLIENTMETRICSW();
@@ -123,6 +124,7 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
 
     private static double? GetSystemMessageFontSize()
     {
+        if (!OperatingSystem.IsWindows()) return null;
         try
         {
             var ncm = new NONCLIENTMETRICSW();
@@ -2118,6 +2120,12 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
             var oldStyle = e.OldValue as Style;
             var newStyle = e.NewValue as Style;
 
+            // Prebuilt styles can replace an entire resource scope without
+            // mutating either dictionary. Drop results under the old scope.
+            if (oldStyle?.ResourcesOrNull is { HasLookupResources: true } ||
+                newStyle?.ResourcesOrNull is { HasLookupResources: true })
+                ResourceLookup.InvalidateResourceCache();
+
             element.UpdateStyleStack(oldStyle, newStyle);
 
             element.OnStyleChanged(oldStyle, newStyle);
@@ -2707,12 +2715,15 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
     /// <summary>
     /// 隐式样式解析专用的资源查找：祖先链无本地资源时走进程内共享缓存，否则退回按元素查找。
     /// </summary>
-    private object? LookupResourceForImplicitStyle(object key, bool scopeless)
+    private object? LookupResourceForImplicitStyle(
+        object key, FrameworkElement? scope, int scopeGeneration)
     {
-        if (!scopeless)
-        {
+        // A lookup callback may have changed the tree or the resource
+        // dictionaries since the previous key in the type hierarchy.
+        if (ResourceLookup.CacheGeneration != scopeGeneration)
             return TryFindResource(key);
-        }
+        if (scope != null)
+            return scope.TryFindResource(key);
 
         var generation = ResourceDictionary.ContentGeneration;
         var cache = t_scopelessResourceCache;
@@ -2732,7 +2743,9 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
         }
 
         var result = TryFindResource(key);
-        if (cache.Count < MaxScopelessResourceCacheEntries)
+        if (cache.Count < MaxScopelessResourceCacheEntries &&
+            t_scopelessResourceGeneration == generation &&
+            ResourceLookup.CacheGeneration == scopeGeneration)
         {
             cache[key] = result;
         }
@@ -2742,13 +2755,17 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
 
     private Style? LookupImplicitStyle()
     {
-        // 一次 O(depth) 的字段读，换掉下面 3-4 次完整查找里各自的祖先链遍历与字典操作。
-        var scopeless = !HasResourceBearingAncestor();
+        // The default key and base types share the same prefix of empty
+        // ancestors. Resolve from the first scope that can provide a value.
+        // Local resources must never seed the application-wide cache.
+        var generation = ResourceLookup.CacheGeneration;
+        var scope = HasResourceScope || ResourceLookup.HasCustomAncestorRedirect
+            ? this : FindResourceBearingAncestor();
 
         var defaultStyleKey = DefaultStyleKey;
         if (defaultStyleKey != null)
         {
-            var keyedStyle = LookupResourceForImplicitStyle(defaultStyleKey, scopeless) as Style;
+            var keyedStyle = LookupResourceForImplicitStyle(defaultStyleKey, scope, generation) as Style;
             if (keyedStyle != null && IsStyleApplicable(keyedStyle))
             {
                 return keyedStyle;
@@ -2763,7 +2780,7 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
         var currentType = GetType();
         while (currentType != null && currentType != typeof(FrameworkElement))
         {
-            var style = LookupResourceForImplicitStyle(currentType, scopeless) as Style;
+            var style = LookupResourceForImplicitStyle(currentType, scope, generation) as Style;
             if (style != null && IsStyleApplicable(style))
                 return style;
             currentType = currentType.BaseType;
@@ -2821,34 +2838,27 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
     private bool _rescopedWithResourceAncestor;
 
     /// <summary>
-    /// 本元素的祖先链上是否存在任何本地资源（含 Style.Resources）。
+    /// 第一个带有局部资源、样式资源或主题的祖先。
     /// </summary>
-    private bool HasResourceBearingAncestor()
+    private FrameworkElement? FindResourceBearingAncestor()
     {
         var redirect = ResourceLookup.AncestorRedirectLookup;
-        var depth = 0;
         var current = NextResourceScopeAncestor(this, redirect);
-
-        while (current != null && depth++ < 2048)
+        for (var depth = 0; current != null && depth < 2048; depth++)
         {
-            if (current.HasResourceScope)
-            {
-                return true;
-            }
-
-            if (current.Style?.ResourcesOrNull is { HasLookupResources: true })
-            {
-                return true;
-            }
+            if (current.HasResourceScope ||
+                current.Style?.ResourcesOrNull is { HasLookupResources: true })
+                return current;
 
             current = NextResourceScopeAncestor(current, redirect);
         }
 
-        return false;
+        // A cyclic or very deep tree cannot prove absence of a local scope.
+        return current == null ? null : this;
     }
 
     /// <summary>
-    /// 按 <see cref="ResourceLookup.FindResourceCore"/> 的同一套规则取下一级资源作用域祖先：
+    /// 按 <see cref="ResourceLookup.FindResource(FrameworkElement, object)"/> 的同一套规则取下一级资源作用域祖先：
     /// 先给控件层一次机会把查找重定向到非可视祖先（例如 PopupRoot 回落到 Popup 的 owner），
     /// 否则走 <see cref="FrameworkParent"/>。
     ///
@@ -2883,7 +2893,7 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
         // （VirtualizationRecycleResourceScopeTests.DifferentPanelReattach_
         // FallsBackToFullRecursiveRefresh）。剪枝只作用于普通构树路径——那才是
         // bottom-up 构建页面时 O(n x depth) 的来源。
-        var chainHasResources = forceFullRescope || HasResourceBearingAncestor();
+        var chainHasResources = forceFullRescope || FindResourceBearingAncestor() != null;
 
         RescopeSubtreeRecursive(
             this,
@@ -3636,12 +3646,12 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
 
         if (e.OldValue is Transform oldTransform)
         {
-            oldTransform.Changed -= element.OnLayoutTransformSubPropertyChanged;
+            TransformChangedEventManager.RemoveHandler(oldTransform, element.OnLayoutTransformSubPropertyChanged);
         }
 
         if (e.NewValue is Transform newTransform)
         {
-            newTransform.Changed += element.OnLayoutTransformSubPropertyChanged;
+            TransformChangedEventManager.AddHandler(newTransform, element.OnLayoutTransformSubPropertyChanged);
         }
 
         OnFrameworkLayoutPropertyChanged(d, e);

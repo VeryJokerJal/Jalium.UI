@@ -12,6 +12,78 @@ public class MenuPopupAndArrowRegressionTests
     public MenuPopupAndArrowRegressionTests() => LegacyMenuTemplateTestHelper.Register();
 
     [Fact]
+    public void MenuItem_NavigationDuringOpen_ShouldCloseThePopupOnce()
+    {
+        var root = LegacyMenuTemplateTestHelper.Apply(new MenuItem { Header = "File" });
+        root.Items.Add(new MenuItem { Header = "Open" });
+        root.SetLoadedState(true);
+        var closed = 0;
+        root.SubmenuOpened += (_, _) => root.SetLoadedState(false);
+        root.SubmenuClosed += (_, _) => closed++;
+        root.IsSubmenuOpen = true;
+        Assert.Equal(1, closed);
+        Assert.False(root.IsSubmenuOpen);
+        Assert.False(Assert.IsType<Popup>(root.GetTemplateChild("PART_Popup")).IsOpen);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MenuItem_OwnerLeavesPage_ShouldCloseSubmenu(bool unload)
+    {
+        var root = LegacyMenuTemplateTestHelper.Apply(new MenuItem { Header = "File" });
+        root.Items.Add(new MenuItem { Header = "Open" });
+        var page = new StackPanel { Children = { root } };
+        page.SetLoadedState(true);
+        root.IsSubmenuOpen = true;
+        Assert.True(root.IsSubmenuOpen);
+        if (unload)
+            page.SetLoadedState(false);
+        else
+            page.Visibility = Visibility.Collapsed;
+        Assert.False(root.IsSubmenuOpen);
+        Assert.False(Assert.IsType<Popup>(root.GetTemplateChild("PART_Popup")).IsOpen);
+    }
+
+    [Fact]
+    public void MenuItem_HiddenPopup_ShouldBuildScrollPartsOnlyOnFirstOpen()
+    {
+        var root = LegacyMenuTemplateTestHelper.Apply(new MenuItem { Header = "File" });
+        var first = new MenuItem { Header = "Open" };
+        root.Items.Add(first);
+        root.Measure(new Size(220, 120));
+        root.Arrange(new Rect(0, 0, 220, 40));
+        var host = Assert.IsType<MenuPopupScrollHost>(root.GetTemplateChild("PART_ScrollHost"));
+        Assert.NotNull(host.Template);
+        Assert.Null(host.TemplateRootInternal);
+
+        root.IsSubmenuOpen = true;
+        var parts = host.TemplateRootInternal;
+        Assert.NotNull(parts);
+        var panel = Assert.IsAssignableFrom<Panel>(host.GetTemplateChild("PART_ItemsPanel"));
+        Assert.Same(first, Assert.Single(panel.Children));
+        root.IsSubmenuOpen = false;
+
+        var replacement = new MenuItem { Header = "Save" };
+        root.Items.Clear();
+        root.Items.Add(replacement);
+        root.IsSubmenuOpen = true;
+        Assert.Same(parts, host.TemplateRootInternal);
+        Assert.Same(replacement, Assert.Single(panel.Children));
+        root.IsSubmenuOpen = false;
+    }
+
+    [Fact]
+    public void MenuPopupScrollHost_LocalTemplate_ShouldStillApplyImmediately()
+    {
+        var styled = new MenuPopupScrollHost { Style = (Style)MenuFlyoutTemplateTestHelper.Themes.Value[typeof(MenuPopupScrollHost)]! };
+        Assert.NotNull(styled.Template);
+        Assert.Null(styled.TemplateRootInternal);
+        var host = new MenuPopupScrollHost { Template = styled.Template };
+        Assert.NotNull(host.TemplateRootInternal);
+    }
+
+    [Fact]
     public void MenuPopupScrollHost_RepeatedMeasure_PreservesFiniteScrollViewport()
     {
         var host = CreateOverflowingMenuPopupHost(out var hostType);

@@ -457,9 +457,12 @@ bash eng/apple/run-gallery.sh Debug
 
 ### Android
 
-현재 표준 도우미는 **Windows NDK 호스트 도구**를 사용하므로 Git Bash 같은 Bash 환경에서 실행합니다.
+.NET SDK 10.0.300 릴리스 빌드에는 [Activity 참조 누수 수정](https://github.com/dotnet/android/pull/11112)이 포함된 워크로드 세트 `10.0.302.1`(.NET for Android `36.1.69`)을 사용합니다. `36.1.53`으로 빌드한 앱은 수정된 워크로드로 다시 빌드하세요.
+
+macOS, Linux 또는 Windows(Git Bash)의 Bash 환경에서 실행합니다. 호스트에 맞는 NDK 도구를 선택하고 Android 프로젝트용 라이브러리를 `src/native/out/android-package/`에 저장합니다.
 
 ```bash
+dotnet workload install android --version 10.0.302.1
 bash src/native/build-android.sh all
 ```
 

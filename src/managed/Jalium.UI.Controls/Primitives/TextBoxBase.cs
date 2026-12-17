@@ -1,4 +1,5 @@
 using Jalium.UI.Controls;
+using Jalium.UI.Controls.Platform;
 using Jalium.UI.Input;
 using Jalium.UI.Interop;
 using Jalium.UI.Media;
@@ -161,12 +162,12 @@ public abstract class TextBoxBase : Control, Styling.ICssCaretAnimationHost, Sty
     /// <summary>
     /// The caret blink interval in milliseconds.
     /// </summary>
-    protected const int CaretBlinkInterval = 530;
+    protected const int CaretBlinkInterval = CaretBlinkTiming.HoldMs;
 
     /// <summary>
     /// The duration of the fade animation in milliseconds.
     /// </summary>
-    protected const int CaretFadeDuration = 150;
+    protected const int CaretFadeDuration = CaretBlinkTiming.FadeMs;
 
     /// <summary>
     /// Timer that drives caret blinking/fading without forcing full-frame rendering.
@@ -184,11 +185,6 @@ public abstract class TextBoxBase : Control, Styling.ICssCaretAnimationHost, Sty
     /// blink tick then falls back to whole-element invalidation.
     /// </summary>
     protected Rect _lastRenderedCaretRect = Rect.Empty;
-
-    /// <summary>
-    /// Tick interval during fade phases (ms). Hold phases use longer dynamic intervals.
-    /// </summary>
-    private const int CaretAnimationTickMs = 33;
 
     /// <summary>
     /// Whether the user is currently selecting text.
@@ -1883,79 +1879,17 @@ public abstract class TextBoxBase : Control, Styling.ICssCaretAnimationHost, Sty
     /// <returns>The current caret opacity (0.0 to 1.0).</returns>
     protected double UpdateCaretAnimation()
     {
-        if (Styling.CssCaretAnimationProperties.IsManual(this))
+        if (Styling.CssCaretAnimationProperties.SuppressBlinking(this))
         {
             _caretOpacity = 1.0;
             _caretVisible = true;
             return 1.0;
         }
 
-        var now = DateTime.Now;
-        var elapsed = (now - _lastCaretBlink).TotalMilliseconds;
-
-        // Full cycle: visible -> fade out -> hidden -> fade in
-        // Total cycle time = (BlinkInterval + FadeDuration) * 2
-        var fullCycleTime = (CaretBlinkInterval + CaretFadeDuration) * 2.0;
-        var timeInCycle = elapsed % fullCycleTime;
-
-        double targetOpacity;
-
-        // Phase boundaries:
-        // 0 to BlinkInterval: fully visible
-        // BlinkInterval to BlinkInterval+FadeDuration: fading out
-        // BlinkInterval+FadeDuration to BlinkInterval*2+FadeDuration: fully hidden
-        // BlinkInterval*2+FadeDuration to fullCycleTime: fading in
-
-        double visibleEnd = CaretBlinkInterval;
-        double fadeOutEnd = CaretBlinkInterval + CaretFadeDuration;
-        double hiddenEnd = CaretBlinkInterval * 2 + CaretFadeDuration;
-        // fadeInEnd = fullCycleTime
-
-        if (timeInCycle < visibleEnd)
-        {
-            // Fully visible phase
-            targetOpacity = 1.0;
-        }
-        else if (timeInCycle < fadeOutEnd)
-        {
-            // Fading out phase
-            double progress = (timeInCycle - visibleEnd) / CaretFadeDuration;
-            targetOpacity = 1.0 - EaseInOutQuad(progress);
-        }
-        else if (timeInCycle < hiddenEnd)
-        {
-            // Fully hidden phase
-            targetOpacity = 0.0;
-        }
-        else
-        {
-            // Fading in phase
-            double progress = (timeInCycle - hiddenEnd) / CaretFadeDuration;
-            targetOpacity = EaseInOutQuad(progress);
-        }
-
-        _caretOpacity = targetOpacity;
+        _caretOpacity = CaretBlinkTiming.Sample((DateTime.Now - _lastCaretBlink).TotalMilliseconds).Opacity;
         _caretVisible = _caretOpacity > 0.01;
 
         return _caretOpacity;
-    }
-
-    /// <summary>
-    /// Ease-in-out quadratic easing function for smooth animation.
-    /// </summary>
-    /// <param name="t">Progress value from 0.0 to 1.0.</param>
-    /// <returns>The eased value from 0.0 to 1.0.</returns>
-    private static double EaseInOutQuad(double t)
-    {
-        t = Math.Clamp(t, 0.0, 1.0);
-        if (t < 0.5)
-        {
-            return 2.0 * t * t;
-        }
-        else
-        {
-            return 1.0 - Math.Pow(-2.0 * t + 2.0, 2) / 2.0;
-        }
     }
 
     /// <summary>
@@ -1969,37 +1903,7 @@ public abstract class TextBoxBase : Control, Styling.ICssCaretAnimationHost, Sty
             return;
         }
 
-        var elapsed = (now - _lastCaretBlink).TotalMilliseconds;
-        var fullCycleTime = (CaretBlinkInterval + CaretFadeDuration) * 2.0;
-        var timeInCycle = elapsed % fullCycleTime;
-
-        double visibleEnd = CaretBlinkInterval;
-        double fadeOutEnd = CaretBlinkInterval + CaretFadeDuration;
-        double hiddenEnd = CaretBlinkInterval * 2 + CaretFadeDuration;
-
-        double intervalMs;
-        if (timeInCycle < visibleEnd)
-        {
-            // Fully visible hold phase.
-            intervalMs = visibleEnd - timeInCycle;
-        }
-        else if (timeInCycle < fadeOutEnd)
-        {
-            // Fade-out phase.
-            intervalMs = Math.Min(CaretAnimationTickMs, fadeOutEnd - timeInCycle);
-        }
-        else if (timeInCycle < hiddenEnd)
-        {
-            // Fully hidden hold phase.
-            intervalMs = hiddenEnd - timeInCycle;
-        }
-        else
-        {
-            // Fade-in phase.
-            intervalMs = Math.Min(CaretAnimationTickMs, fullCycleTime - timeInCycle);
-        }
-
-        _caretTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(1, Math.Ceiling(intervalMs)));
+        _caretTimer.Interval = CaretBlinkTiming.TimerInterval((now - _lastCaretBlink).TotalMilliseconds);
     }
 
     /// <summary>
@@ -2624,7 +2528,8 @@ public abstract class TextBoxBase : Control, Styling.ICssCaretAnimationHost, Sty
 
     private void StartCaretTimer()
     {
-        if (Styling.CssCaretAnimationProperties.IsManual(this) ||
+        if (!CaretBlinkTiming.UsesBaseTimer(this, OperatingSystem.IsAndroid()) ||
+            Styling.CssCaretAnimationProperties.SuppressBlinking(this) ||
             (IsReadOnly && !IsReadOnlyCaretVisible))
             return;
 
@@ -2648,23 +2553,23 @@ public abstract class TextBoxBase : Control, Styling.ICssCaretAnimationHost, Sty
 
     private void OnCaretTimerTick(object? sender, EventArgs e)
     {
-        if (Styling.CssCaretAnimationProperties.IsManual(this) || !IsKeyboardFocused ||
+        if (Styling.CssCaretAnimationProperties.SuppressBlinking(this) || !IsKeyboardFocused ||
             (IsReadOnly && !IsReadOnlyCaretVisible))
         {
             StopCaretTimer();
             return;
         }
 
-        // Invalidate ONLY the caret rect when a subclass has published one.
-        // Fallback to whole-element invalidation on the first frame (before
-        // DrawCaret has run once) and when the cached rect is empty.
-        if (!_lastRenderedCaretRect.IsEmpty)
+        // A template publishes the caret in the text host's coordinates.
+        // Its text can be completely clipped while the border is still visible.
+        UIElement renderer = PlatformFactory.IsAndroid && !_lastRenderedCaretRect.IsEmpty &&
+            _textBoxContentHost is { UsesLocalCaret: true } host ? host : this;
+        if (CaretBlinkTiming.ShouldRepaint(renderer))
         {
-            InvalidateVisual(_lastRenderedCaretRect);
-        }
-        else
-        {
-            InvalidateVisual();
+            if (!_lastRenderedCaretRect.IsEmpty)
+                renderer.InvalidateVisual(_lastRenderedCaretRect);
+            else
+                InvalidateVisual(); // No caret was published yet.
         }
         ScheduleNextCaretTick(DateTime.Now);
     }
@@ -2674,7 +2579,7 @@ public abstract class TextBoxBase : Control, Styling.ICssCaretAnimationHost, Sty
 
     protected virtual void OnCssCaretAnimationChanged()
     {
-        if (Styling.CssCaretAnimationProperties.IsManual(this))
+        if (Styling.CssCaretAnimationProperties.SuppressBlinking(this))
         {
             StopCaretTimer();
             _caretVisible = true;

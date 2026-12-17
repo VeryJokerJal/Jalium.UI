@@ -448,6 +448,7 @@ public class NavigationWindow : Window, IUriContext
     {
         var service = NavigationService;
         SetValue(CanGoBackPropertyKey, service.CanGoBack);
+        IsSystemBackNavigationEnabled = service.CanGoBack;
         SetValue(CanGoForwardPropertyKey, service.CanGoForward);
         SetValue(BackStackPropertyKey, service.BackStack);
         SetValue(ForwardStackPropertyKey, service.ForwardStack);

@@ -29,6 +29,16 @@ public sealed partial class StylusDevice : InputDevice
         _stylusButtons = new StylusButtonCollection([_barrelButton, _eraserButton]);
     }
 
+    internal static StylusDevice ForTouch(uint pointerId) =>
+        new(unchecked((int)pointerId), $"Touch{pointerId}") { IsPromotedTouch = true };
+
+    // Touch packets also feed ink plug-ins. Their synthetic devices keep their
+    // own hit/capture state, including during a delayed plug-in continuation.
+    // Publishing that state globally would replace a real pen's capture and
+    // root the last touched visual after the contact and its window are gone.
+    internal bool IsPromotedTouch { get; private init; }
+    private bool CanPublishState => !IsPromotedTouch || ReferenceEquals(Tablet.CurrentStylusDevice, this);
+
     public override IInputElement? Target => DirectlyOver;
     public override PresentationSource? ActiveSource => _activeSource;
 
@@ -76,8 +86,11 @@ public sealed partial class StylusDevice : InputDevice
         _captured = element;
         _captureMode = captureMode;
         _directlyOver = ResolveDirectlyOver(_rawDirectlyOver);
-        UIElement.SetStylusCapturedElement(element as UIElement);
-        Synchronize();
+        if (CanPublishState)
+        {
+            UIElement.SetStylusCapturedElement(element as UIElement);
+            Synchronize();
+        }
         return true;
     }
 
@@ -109,6 +122,9 @@ public sealed partial class StylusDevice : InputDevice
 
     public void Synchronize()
     {
+        if (!CanPublishState)
+            return;
+
         UIElement.SetStylusDirectlyOverElement(DirectlyOver as UIElement);
         UIElement.SetStylusCapturedElement(Captured as UIElement);
     }

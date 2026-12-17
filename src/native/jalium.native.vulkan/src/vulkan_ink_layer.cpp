@@ -1,4 +1,5 @@
 #include "vulkan_ink_layer.h"
+#include "vulkan_host_memory.h"
 #include "jalium_brush_shader_source.h"
 #include "jalium_bitmap_stats.h"
 #include "jalium_types.h"  // JaliumInkDispatchResult — unified dispatch result codes
@@ -1029,7 +1030,8 @@ bool VulkanInkLayerBitmap::EnsureBuffer(VkBuffer& buffer, VkDeviceMemory& memory
     alloc.memoryTypeIndex = typeIndex;
     if (fns_->allocateMemory(device, &alloc, nullptr, &memory) != VK_SUCCESS) return false;
     if (fns_->bindBufferMemory(device, buffer, memory, 0) != VK_SUCCESS) return false;
-    if (fns_->mapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) return false;
+    if (vulkan_memory::MapHostBuffer(fns_->mapMemory, fns_->unmapMemory,
+            device, memory, alloc.allocationSize, &mapped) != VK_SUCCESS) return false;
     capacity = size;
     return true;
 }

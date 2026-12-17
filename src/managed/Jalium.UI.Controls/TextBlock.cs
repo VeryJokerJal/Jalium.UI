@@ -18,6 +18,12 @@ namespace Jalium.UI.Controls;
 [Jalium.UI.Markup.ContentProperty(nameof(Inlines))]
 public partial class TextBlock : FrameworkElement, IAddChild, IServiceProvider, IContentHost
 {
+    // Require precise type initialization. Android AOT can otherwise initialize
+    // TextBlock at entry to the wrapping-property check, before it skips brushes.
+    // Control builds its default foreground brush before registering FontStretch,
+    // which we share below via AddOwner.
+    static TextBlock() { }
+
     /// <inheritdoc />
     protected override Jalium.UI.Automation.Peers.AutomationPeer? OnCreateAutomationPeer()
     {

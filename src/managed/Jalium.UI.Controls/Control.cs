@@ -10,6 +10,18 @@ namespace Jalium.UI.Controls;
 /// </summary>
 public class Control : FrameworkElement
 {
+    [ThreadStatic] private static Predicate<Control>? s_deferStyleTemplate;
+
+    /// <summary>Build a subtree synchronously, letting selected controls apply their
+    /// style templates at first measure. Explicit templates and ApplyTemplate still work.</summary>
+    protected static TResult WithDeferredStyleTemplates<TResult>(Predicate<Control> defer, Func<TResult> build)
+    {
+        var previous = s_deferStyleTemplate;
+        s_deferStyleTemplate = defer;
+        try { return build(); }
+        finally { s_deferStyleTemplate = previous; }
+    }
+
     protected override bool SupportsCssContentLayout => true;
     protected override void PrepareCssContentLayout() => ApplyTemplate();
     private Styling.CssRoundedRectangleGeometry? _cssOuterClip;
@@ -1437,7 +1449,8 @@ public class Control : FrameworkElement
             // Apply template immediately if we have a new template.
             // TreeViewItem overrides ShouldDeferTemplateApplication to return true
             // for items in collapsed subtrees, deferring to MeasureOverride instead.
-            if (e.NewValue != null && !control.ShouldDeferTemplateApplication())
+            if (e.NewValue != null && !control.ShouldDeferTemplateApplication()
+                && !(s_deferStyleTemplate?.Invoke(control) == true && !control.IsLoaded && !control.HasLocalValue(TemplateProperty)))
             {
                 // A style can replace its template before all layers have been applied.
                 if (control.IsUpdatingStyleStack && control.GetValueSourceInternal(TemplateProperty).BaseValueSource is

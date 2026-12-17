@@ -1,5 +1,6 @@
 using Jalium.UI.Controls;
 using Jalium.UI.AndroidDemo.Themes;
+using Button = Jalium.UI.Controls.Button;
 
 namespace Jalium.UI.AndroidDemo;
 

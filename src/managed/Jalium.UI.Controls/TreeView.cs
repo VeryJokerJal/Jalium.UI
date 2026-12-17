@@ -1460,7 +1460,7 @@ public class TreeViewItem : HeaderedItemsControl
         StopExpandAnimation();
 
         _expandAnimationTargetExpanded = expanded;
-        _expandAnimationStartTick = Environment.TickCount64;
+        _expandAnimationStartTick = Jalium.UI.Animation.AnimationManager.CurrentFrameTimestampOrNow;
         _expandAnimationFromHeight = startHeight;
         _expandAnimationToHeight = targetHeight;
         _expandAnimationFromAngle = startAngle;
@@ -1473,9 +1473,9 @@ public class TreeViewItem : HeaderedItemsControl
         _itemsHost.ClipToBounds = true;
         _itemsHost.MaxHeight = Math.Max(0, startHeight);
 
-        _expandAnimTimer = new Threading.DispatcherTimer
+        _expandAnimTimer = new Threading.DispatcherTimer(Threading.DispatcherPriority.Render, Dispatcher)
         {
-            Interval = TimeSpan.FromMilliseconds(Math.Max(1, CompositionTarget.FrameIntervalMs))
+            Interval = TimeSpan.Zero
         };
         _expandAnimTimer.Tick += OnExpandAnimationTick;
         _expandAnimTimer.Start();
@@ -1488,7 +1488,8 @@ public class TreeViewItem : HeaderedItemsControl
         var durationMs = _expandAnimationTargetExpanded
             ? ExpandAnimationDurationMs
             : CollapseAnimationDurationMs;
-        var elapsedMs = Math.Max(0, Environment.TickCount64 - _expandAnimationStartTick);
+        var elapsedMs = System.Diagnostics.Stopwatch.GetElapsedTime(_expandAnimationStartTick,
+            Jalium.UI.Animation.AnimationManager.CurrentFrameTimestampOrNow).TotalMilliseconds;
         var progress = durationMs <= 0
             ? 1.0
             : Math.Clamp(elapsedMs / durationMs, 0.0, 1.0);

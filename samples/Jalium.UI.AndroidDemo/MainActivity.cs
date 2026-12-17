@@ -6,7 +6,7 @@ namespace Jalium.UI.AndroidDemo;
 [Activity(
     Label = "Jalium Demo",
     MainLauncher = true,
-    Theme = "@android:style/Theme.NoTitleBar.Fullscreen",
+    Theme = "@style/MainTheme",
     ConfigurationChanges = Android.Content.PM.ConfigChanges.Orientation
         | Android.Content.PM.ConfigChanges.ScreenSize
         | Android.Content.PM.ConfigChanges.KeyboardHidden)]

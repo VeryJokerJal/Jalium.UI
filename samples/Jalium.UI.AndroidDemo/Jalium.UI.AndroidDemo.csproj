@@ -13,8 +13,25 @@
 		<EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
 	</PropertyGroup>
 
+	<!-- Map separate assemblies so Mono can reclaim file pages. Keep the .NET 10 compression descriptors. -->
+	<PropertyGroup Condition="'$(Configuration)' == 'Release' and '$(AndroidEnableAssemblyCompression)' == '' and '$(AndroidUseAssemblyStore)' == ''">
+		<AndroidUseAssemblyStore>false</AndroidUseAssemblyStore>
+		<_JaliumMapAssemblies>true</_JaliumMapAssemblies>
+	</PropertyGroup>
+	<ItemDefinitionGroup Condition="'$(_JaliumMapAssemblies)' == 'true'">
+		<_ShrunkUserAssemblies>
+			<AndroidSkipCompression>true</AndroidSkipCompression>
+		</_ShrunkUserAssemblies>
+		<_ShrunkFrameworkAssemblies>
+			<AndroidSkipCompression>true</AndroidSkipCompression>
+		</_ShrunkFrameworkAssemblies>
+	</ItemDefinitionGroup>
+
 	<!-- Reference Jalium.UI Android entry package (includes all components + native .so) -->
 	<ItemGroup>
+		<!-- The SDK also picks up libs/**/*.so automatically. Keep the entry
+		     package authoritative, including when JaliumAndroidNativeRoot is set. -->
+		<AndroidNativeLibrary Remove="libs\**\*.so" />
 		<ProjectReference Include="..\..\src\packaging\Jalium.UI.Android\Jalium.UI.Android.csproj" />
 		<!-- Local project-reference builds need the implementation assembly as a
 		     compile-time bridge for types forwarded by the facade projects. NuGet
@@ -22,6 +39,7 @@
 		<ProjectReference Include="..\..\src\managed\Jalium.UI.Managed\Jalium.UI.Managed.csproj"
 		                  SetTargetFramework="TargetFramework=net10.0" />
 		<ProjectReference Include="..\..\src\managed\Jalium.UI.Xaml.SourceGenerator\Jalium.UI.Xaml.SourceGenerator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" SetTargetFramework="TargetFramework=netstandard2.0" AdditionalProperties="TargetFramework=netstandard2.0;RuntimeIdentifier=" UndefineProperties="PublishAot;PublishTrimmed;PublishSingleFile;PublishReadyToRun;SelfContained;RuntimeIdentifier;RuntimeIdentifiers;JaliumPlatform" />
+		<AndroidResource Include="..\..\docs\assets\logo.png" Link="Resources\drawable-xxxhdpi\launch_logo.png" />
 		<AdditionalFiles Include="Themes\KeyboardDemo.jalxaml" />
 	</ItemGroup>
 

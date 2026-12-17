@@ -87,6 +87,8 @@ static JaliumPlatformWindow* g_mainWindow = nullptr;
 // ANativeWindow arrives from Java (SurfaceChanged) before jalium_window_create() is called.
 // Store it here so jalium_window_create() can pick it up.
 static ANativeWindow* g_pendingNativeWindow = nullptr;
+static int32_t g_pendingWidth = 0;
+static int32_t g_pendingHeight = 0;
 
 // ANativeWindow_fromSurface() returns an acquired reference owned by the
 // managed Activity.  The platform layer keeps its own reference so the
@@ -176,6 +178,7 @@ void jalium_platform_shutdown_impl()
     // application shuts down in that interval, release the pending ownership
     // here rather than leaking it for the lifetime of the process.
     ReplaceOwnedNativeWindow(g_pendingNativeWindow, nullptr);
+    g_pendingWidth = g_pendingHeight = 0;
 
     JavaVM* vm = g_javaVM.load(std::memory_order_acquire);
     JNIEnv* env = nullptr;
@@ -200,16 +203,13 @@ void jalium_platform_shutdown_impl()
     }
     g_javaVM.store(nullptr, std::memory_order_release);
 
-    ALooper* runLooper = nullptr;
+    // Keep the slot occupied until its owner removes the dispatcher callback.
+    // Otherwise another loop can reset quit before this one returns from poll.
+    std::lock_guard<std::mutex> lock(g_looperMutex);
+    if (g_runLooper)
     {
-        std::lock_guard<std::mutex> lock(g_looperMutex);
-        runLooper = g_runLooper;
-        g_runLooper = nullptr;
-    }
-    if (runLooper)
-    {
-        ALooper_wake(runLooper);
-        ALooper_release(runLooper);
+        g_quitRequested.store(true, std::memory_order_release);
+        ALooper_wake(g_runLooper);
     }
 }
 
@@ -244,9 +244,10 @@ JaliumPlatformWindow* jalium_window_create(const JaliumWindowParams* params)
         // Transfer (do not acquire/release) the platform-owned pending
         // reference into the newly-created window wrapper.
         win->nativeWindow = g_pendingNativeWindow;
-        if (win->width == 0)  win->width  = ANativeWindow_getWidth(g_pendingNativeWindow);
-        if (win->height == 0) win->height = ANativeWindow_getHeight(g_pendingNativeWindow);
+        win->width = g_pendingWidth;
+        win->height = g_pendingHeight;
         g_pendingNativeWindow = nullptr;
+        g_pendingWidth = g_pendingHeight = 0;
     }
 
     LOGI("jalium_window_create: result win=%p nativeWindow=%p w=%d h=%d",
@@ -379,16 +380,10 @@ void jalium_window_get_client_size(JaliumPlatformWindow* window, int32_t* width,
         return;
     }
 
-    if (window->nativeWindow)
-    {
-        if (width) *width = ANativeWindow_getWidth(window->nativeWindow);
-        if (height) *height = ANativeWindow_getHeight(window->nativeWindow);
-    }
-    else
-    {
-        if (width) *width = window->width;
-        if (height) *height = window->height;
-    }
+    // Query the same dimensions Resize delivered. ANativeWindow_getWidth/Height
+    // may still describe buffers allocated by the previous swapchain.
+    if (width) *width = window->width;
+    if (height) *height = window->height;
 }
 
 void jalium_window_get_position(JaliumPlatformWindow* window, int32_t* x, int32_t* y)
@@ -515,40 +510,38 @@ extern "C" void jalium_android_set_native_window(ANativeWindow* nativeWindow, in
          nativeWindow, g_mainWindow, width, height);
 
     if (nativeWindow)
-        ANativeWindow_setBuffersGeometry(nativeWindow, 0, 0, WINDOW_FORMAT_RGBA_8888);
+    {
+        if (!g_mainWindow || g_mainWindow->nativeWindow != nativeWindow)
+            ANativeWindow_setBuffersGeometry(nativeWindow, 0, 0, WINDOW_FORMAT_RGBA_8888);
+        if (width <= 0) width = ANativeWindow_getWidth(nativeWindow);
+        if (height <= 0) height = ANativeWindow_getHeight(nativeWindow);
+    }
 
     if (g_mainWindow)
     {
         ReplaceOwnedNativeWindow(g_mainWindow->nativeWindow, nativeWindow);
         if (nativeWindow)
         {
-            // Prefer the authoritative dimensions plumbed from
-            // SurfaceHolder.Callback.surfaceChanged(width,height): they reflect the
-            // post-rotation surface size immediately, whereas ANativeWindow_getWidth/
-            // Height can lag during a device rotation. Fall back to the query only
-            // when the caller didn't supply usable dims.
-            int w = width  > 0 ? width  : ANativeWindow_getWidth(nativeWindow);
-            int h = height > 0 ? height : ANativeWindow_getHeight(nativeWindow);
-            g_mainWindow->width = w;
-            g_mainWindow->height = h;
+            g_mainWindow->width = width;
+            g_mainWindow->height = height;
 
-            LOGI("jalium_android_set_native_window: dispatching RESIZE w=%d h=%d", w, h);
+            LOGI("jalium_android_set_native_window: dispatching RESIZE w=%d h=%d", width, height);
 
             JaliumPlatformEvent evt{};
             evt.type = JALIUM_EVENT_RESIZE;
             evt.window = g_mainWindow;
-            evt.resize.width = w;
-            evt.resize.height = h;
+            evt.resize.width = width;
+            evt.resize.height = height;
             g_mainWindow->DispatchEvent(evt);
         }
     }
     else
     {
-        // Window not yet created — store for jalium_window_create() to pick up. The
-        // cold-start size resolves via ANativeWindow_getWidth/Height inside
-        // jalium_window_create (reliable for the initial, non-rotated orientation).
+        // Keep the last SurfaceChanged size even when rotation happens before Show.
         LOGI("jalium_android_set_native_window: storing as pendingNativeWindow");
         ReplaceOwnedNativeWindow(g_pendingNativeWindow, nativeWindow);
+        g_pendingWidth = nativeWindow ? width : 0;
+        g_pendingHeight = nativeWindow ? height : 0;
     }
 }
 
@@ -1046,6 +1039,7 @@ int32_t jalium_platform_run_message_loop(void)
         // Reset only after proving that this thread can publish the next loop.
         // A rejected concurrent loop must never clear the active loop's quit.
         g_quitRequested.store(false, std::memory_order_release);
+        g_exitCode.store(0, std::memory_order_release);
 
         // The loop reference keeps the callback data alive even if a foreign
         // thread disposes this Dispatcher while the ALooper is polling.
@@ -1073,26 +1067,26 @@ int32_t jalium_platform_run_message_loop(void)
          threadLooper, static_cast<int>(dispatcher->ownerTid),
          dispatcher->eventFd.load(std::memory_order_acquire));
 
-    while (!g_quitRequested.load(std::memory_order_acquire))
+    // The eventfd carries dispatcher work. Quit, disposal and platform shutdown
+    // explicitly wake this looper, including when the Activity is in the background.
+    bool pollFailed = false;
+    while (!g_quitRequested.load(std::memory_order_acquire) &&
+           !dispatcher->destroyed.load(std::memory_order_acquire))
     {
-        int events;
-        int fd;
-        void* data;
-
-        // Poll looper with timeout
-        int result = ALooper_pollOnce(100, &fd, &events, &data);
-
-        if (result == LOOPER_ID_DISPATCHER)
+        if (ALooper_pollOnce(-1, nullptr, nullptr, nullptr) == ALOOPER_POLL_ERROR)
         {
-            // Dispatcher callback — drain eventfd and invoke callback
-            // This is handled by the dispatcher's looper callback
+            LOGE("jalium_platform_run_message_loop: ALooper_pollOnce failed");
+            pollFailed = true;
+            break;
         }
     }
 
+    int32_t result;
     ALooper* dispatcherLooper = nullptr;
     ALooper* publishedLooper = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_looperMutex);
+        result = pollFailed ? JALIUM_ERROR_UNKNOWN : g_exitCode.load(std::memory_order_acquire);
         if (dispatcher && dispatcher->registeredLooper == threadLooper)
         {
             dispatcherLooper = dispatcher->registeredLooper;
@@ -1118,7 +1112,7 @@ int32_t jalium_platform_run_message_loop(void)
         ALooper_release(publishedLooper);
     ReleaseDispatcher(dispatcher);
 
-    return g_exitCode.load(std::memory_order_acquire);
+    return result;
 }
 
 int32_t jalium_platform_poll_events(void)
@@ -1259,7 +1253,10 @@ void jalium_dispatcher_destroy(JaliumDispatcher* dispatcher)
     if (eventFd >= 0)
         close(eventFd);
     if (registeredLooper)
+    {
+        ALooper_wake(registeredLooper);
         ALooper_release(registeredLooper);
+    }
     ReleaseDispatcher(dispatcher);
 }
 

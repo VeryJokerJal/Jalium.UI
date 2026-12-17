@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using Jalium.UI.Animation;
 using Jalium.UI.Input;
 using Jalium.UI.Threading;
 
@@ -11,14 +13,11 @@ namespace Jalium.UI.Controls;
 /// raises a paired ManipulationCompleted (IsInertial = true) and stops.
 ///
 /// Runs on the UI thread via <see cref="DispatcherTimer"/>; no worker thread,
-/// no marshalling — the timer is already piggybacked on the render loop when
-/// the interval matches a frame (16 ms).
+/// no marshalling — the timer follows each compositor frame and integrates
+/// elapsed time at Stopwatch precision, including sub-millisecond intervals.
 /// </summary>
 internal sealed class ManipulationInertiaProcessor
 {
-    // 60 fps. DispatcherTimer auto-promotes 16-ms intervals onto CompositionTarget.Rendering.
-    private const double TickIntervalMs = 16.0;
-
     // Per-axis "considered stopped" thresholds.
     private const double LinearStopDipsPerMs = 0.005;       // ~5 DIP/sec
     private const double AngularStopDegPerMs = 0.018;       // ~18 deg/sec
@@ -45,7 +44,7 @@ internal sealed class ManipulationInertiaProcessor
     private double _radiusY;
 
     private ManipulationDelta _cumulative;
-    private long _lastTickTicks;
+    private long _lastTickTimestamp;
     private bool _running;
 
     public ManipulationInertiaProcessor(
@@ -65,7 +64,7 @@ internal sealed class ManipulationInertiaProcessor
         _lifetime = lifetime; _coordinates = coordinates; _completion = completion; _faulted = faulted;
         _cumulative = cumulativeBefore;
         _timer = new DispatcherTimer(
-            TimeSpan.FromMilliseconds(TickIntervalMs),
+            TimeSpan.Zero,
             DispatcherPriority.Render,
             OnTick,
             dispatcher)
@@ -160,7 +159,7 @@ internal sealed class ManipulationInertiaProcessor
         UpdateVelocities();
         if (MotionComplete) return false;
 
-        _lastTickTicks = Environment.TickCount64;
+        _lastTickTimestamp = AnimationManager.CurrentFrameTimestampOrNow;
         _running = true;
         _timer.IsEnabled = true;
         return true;
@@ -180,30 +179,32 @@ internal sealed class ManipulationInertiaProcessor
     /// Manually advances the integrator one tick (or by <paramref name="dtOverrideMs"/> ms when given).
     /// Used by tests to drive the inertia loop deterministically without a real timer wait.
     /// </summary>
-    internal void TickForTesting(double dtOverrideMs = TickIntervalMs)
+    internal void TickForTesting(double dtOverrideMs = 16.0)
     {
         if (!_running) return;
-        long nowTicks = _lastTickTicks + (long)Math.Max(1.0, dtOverrideMs);
-        AdvanceTick(nowTicks);
+        AdvanceTick(dtOverrideMs);
     }
 
     private void OnTick(object? sender, EventArgs e)
     {
         if (!_running) return;
-        AdvanceTick(Environment.TickCount64);
+        long now = AnimationManager.CurrentFrameTimestampOrNow;
+        if (now <= _lastTickTimestamp) return;
+        double elapsedMs = Stopwatch.GetElapsedTime(_lastTickTimestamp, now).TotalMilliseconds;
+        _lastTickTimestamp = now;
+        AdvanceTick(elapsedMs);
     }
 
-    private void AdvanceTick(long nowTicks)
+    private void AdvanceTick(double elapsedMs)
     {
-        try { AdvanceTickCore(nowTicks); }
+        try { AdvanceTickCore(elapsedMs); }
         catch { Cancel(); _faulted?.Invoke(); throw; }
     }
 
-    private void AdvanceTickCore(long nowTicks)
+    private void AdvanceTickCore(double dt)
     {
         if (!IsCurrent) { Cancel(); _completion?.Invoke(_cumulative, CurrentVelocities); return; }
-        double dt = Math.Max(1.0, nowTicks - _lastTickTicks);
-        _lastTickTicks = nowTicks;
+        if (!(dt > 0) || !double.IsFinite(dt)) return;
 
         Vector deltaTranslation = MultiplyVector(_translationDirection, _translation.Advance(dt));
         double deltaRotation = _rotation.Advance(dt);

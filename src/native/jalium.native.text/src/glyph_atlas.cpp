@@ -2,6 +2,10 @@
 
 #include <cstring>
 #include <algorithm>
+#ifdef __ANDROID__
+#include <new>
+#include <sys/mman.h>
+#endif
 
 namespace jalium {
 
@@ -9,11 +13,24 @@ const AtlasGlyphEntry GlyphAtlas::kInvalidEntry = {};
 
 GlyphAtlas::GlyphAtlas()
 {
-    atlasPixels_.resize(
-        static_cast<size_t>(kAtlasWidth) * kAtlasHeight * kAtlasBytesPerPixel, 0);
+    constexpr size_t bytes = static_cast<size_t>(kAtlasWidth) * kAtlasHeight * kAtlasBytesPerPixel;
+#ifdef __ANDROID__
+    // A vector initialized to zero touches all 64 MiB on the UI thread.
+    // Only the rows that receive glyphs need physical backing.
+    void* pixels = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pixels == MAP_FAILED) throw std::bad_alloc();
+    atlasPixels_ = {static_cast<uint8_t*>(pixels), bytes};
+#else
+    atlasPixels_.resize(bytes, 0);
+#endif
 }
 
-GlyphAtlas::~GlyphAtlas() = default;
+GlyphAtlas::~GlyphAtlas()
+{
+#ifdef __ANDROID__
+    munmap(atlasPixels_.data(), atlasPixels_.size());
+#endif
+}
 
 const AtlasGlyphEntry& GlyphAtlas::GetOrInsert(
     GlyphRasterizer& rasterizer,
@@ -119,7 +136,12 @@ void GlyphAtlas::ClearLocked()
     packX_ = 0;
     packY_ = 0;
     rowHeight_ = 0;
-    std::memset(atlasPixels_.data(), 0, atlasPixels_.size());
+#ifdef __ANDROID__
+    // Dropping private anonymous pages also zeros all old glyphs and padding
+    // on the next read. A failed discard must still invalidate the pixels.
+    if (madvise(atlasPixels_.data(), atlasPixels_.size(), MADV_DONTNEED) != 0)
+#endif
+        std::memset(atlasPixels_.data(), 0, atlasPixels_.size());
     generation_.fetch_add(1, std::memory_order_acq_rel);
 }
 

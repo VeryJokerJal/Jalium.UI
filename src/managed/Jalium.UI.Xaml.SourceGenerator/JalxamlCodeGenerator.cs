@@ -1380,6 +1380,26 @@ internal static class JalxamlCodeGenerator
                     continue;
                 }
 
+                // Large localization tables otherwise emit a local, a parent
+                // stack scope and several builder calls for every string.
+                // Keep dictionary assignment semantics (including replacement).
+                if (node.ResolvedClrTypeName == "Jalium.UI.ResourceDictionary" &&
+                    child.ResolvedClrTypeName == "System.String" &&
+                    child.Attributes.Count == 1 && child.Children.Count == 0 && child.PropertyElements.Count == 0 &&
+                    ExtractResourceKey(child) is { Length: > 0 } key &&
+                    !key.TrimStart().StartsWith("{", StringComparison.Ordinal))
+                {
+                    var text = child.TextContent?.Trim() ?? string.Empty;
+                    // Let the normal pipeline handle markup, Razor and values
+                    // that require restrictive XAML validation.
+                    if (!text.StartsWith("{", StringComparison.Ordinal) &&
+                        text.IndexOf('@') < 0 && !RazorExpressionLowering.ContainsRazor(text))
+                    {
+                        sb.AppendLine($"{pad}{varName}[{EscapeStringLiteral(key)}] = {EscapeStringLiteral(text)};");
+                        continue;
+                    }
+                }
+
                 EmitChildElement(sb, varName, child, counter, namedAlready, indent, ctx, asPropertyElementChild: null, parentNode: node);
             }
         }
@@ -1619,18 +1639,24 @@ internal static class JalxamlCodeGenerator
         var pad = new string(' ', indent);
         var rootChild = sectionNode.Children[0];
 
+        var rootIndex = counter.Next();
+        var rootVar = $"__sec{rootIndex}";
+        var seed = $"__secSeed{rootIndex}";
+        var context = $"__secCtx{rootIndex}";
+        // Global factories outlive the defining template. Capture only the
+        // metadata needed to create a fresh name scope for each section host.
+        sb.AppendLine($"{pad}var {seed} = global::Jalium.UI.Markup.XamlBuilder.CreateTemplateContext({ctx.ContextExpression});");
         sb.AppendLine($"{pad}global::Jalium.UI.Markup.XamlBuilder.RegisterRazorSection({EscapeStringLiteral(sectionName)}, () =>");
         sb.AppendLine($"{pad}{{");
 
         var inner = indent + 4;
         var innerPad = new string(' ', inner);
-        var rootIndex = counter.Next();
-        var rootVar = $"__sec{rootIndex}";
 
         // Prime the ambient resource stack with the defining component so
         // {StaticResource} inside the section body resolves against its Resources —
         // same rationale as EmitTemplateVisualTree.
-        sb.AppendLine($"{innerPad}global::Jalium.UI.Markup.XamlBuilder.PushParent({ctx.OwnerExpression}, {ctx.ContextExpression});");
+        sb.AppendLine($"{innerPad}var {context} = global::Jalium.UI.Markup.XamlBuilder.CreateTemplateContext({seed});");
+        sb.AppendLine($"{innerPad}global::Jalium.UI.Markup.XamlBuilder.PushParent({ctx.OwnerExpression}, {context});");
         sb.AppendLine($"{innerPad}try");
         sb.AppendLine($"{innerPad}{{");
 
@@ -1638,7 +1664,12 @@ internal static class JalxamlCodeGenerator
         var bodyPad = new string(' ', bodyInner);
 
         sb.AppendLine($"{bodyPad}var {rootVar} = new global::{rootChild.ResolvedClrTypeName!}();");
-        EmitElementBody(sb, rootChild, rootVar, counter, new HashSet<string>(StringComparer.Ordinal), bodyInner, ctx);
+        var sectionContext = new EmitContext(ctx.Symbols, ctx.RootPrefixes, ctx.XmlnsResolver,
+            ownerExpression: ctx.OwnerExpression, contextExpression: context, reflectedMembers: ctx.ReflectedMembers)
+        {
+            DeferredStyles = ctx.DeferredStyles,
+        };
+        EmitElementBody(sb, rootChild, rootVar, counter, new HashSet<string>(StringComparer.Ordinal), bodyInner, sectionContext);
 
         // A lifted @if wrapping the whole section body stamped the root with a combined
         // condition — bind its Visibility exactly as elsewhere so the section content
@@ -1647,15 +1678,16 @@ internal static class JalxamlCodeGenerator
         {
             var ifDeps = RazorExpressionLowering.ExtractConditionDependencies(rootChild.RazorIfCondition);
             sb.AppendLine(
-                $"{bodyPad}global::Jalium.UI.Markup.XamlBuilder.SetRazorIfVisibility({rootVar}, {EscapeStringLiteral(rootChild.RazorIfCondition!)}, {RazorExpressionLowering.EmitDependencyArray(ifDeps)}, {ctx.ContextExpression});");
+                $"{bodyPad}global::Jalium.UI.Markup.XamlBuilder.SetRazorIfVisibility({rootVar}, {EscapeStringLiteral(rootChild.RazorIfCondition!)}, {RazorExpressionLowering.EmitDependencyArray(ifDeps)}, {context});");
         }
 
+        sb.AppendLine($"{bodyPad}global::Jalium.UI.Markup.XamlBuilder.EndComponent({rootVar}, {context});");
         sb.AppendLine($"{bodyPad}return ({rootVar} as object);");
 
         sb.AppendLine($"{innerPad}}}");
         sb.AppendLine($"{innerPad}finally");
         sb.AppendLine($"{innerPad}{{");
-        sb.AppendLine($"{bodyPad}global::Jalium.UI.Markup.XamlBuilder.PopParent({ctx.ContextExpression});");
+        sb.AppendLine($"{bodyPad}global::Jalium.UI.Markup.XamlBuilder.PopParent({context});");
         sb.AppendLine($"{innerPad}}}");
 
         sb.AppendLine($"{pad}}});");

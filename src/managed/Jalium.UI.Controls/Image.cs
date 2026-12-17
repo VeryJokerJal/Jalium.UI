@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using Jalium.UI.Input;
 using Jalium.UI.Media;
 using Jalium.UI.Media.Imaging;
@@ -12,26 +14,97 @@ namespace Jalium.UI.Controls;
 public class Image : FrameworkElement, IUriContext
 {
     private Border? _cssBorderPainter;
-    private sealed class SourceFailureListener
+
+    // Some previews never receive Loaded/Unloaded. Use a single subscription
+    // per shared source so their callbacks cannot accumulate in the cache.
+    private sealed class SourceListener
     {
-        private readonly WeakReference<Image> _owner;
+        private static readonly ConditionalWeakTable<ImageSource, SourceListener> s_listeners = new();
+        private readonly ConditionalWeakTable<Image, object> _owners = new();
 
-        public SourceFailureListener(Image owner)
-        {
-            _owner = new WeakReference<Image>(owner);
-        }
+        public ImageSource Source { get; }
 
-        public void OnLoadFailed(ImageSource source, Exception exception)
+        public static SourceListener Attach(Image owner, ImageSource source)
         {
-            if (_owner.TryGetTarget(out var owner))
+            lock (s_listeners)
             {
-                owner.OnSourceLoadFailed(source, exception);
-            }
-            else
-            {
-                source.LoadFailed -= OnLoadFailed;
+                var listener = s_listeners.GetValue(source, static key => new SourceListener(key));
+                listener._owners.Add(owner, new object());
+                return listener;
             }
         }
+
+        private SourceListener(ImageSource source)
+        {
+            Source = source;
+            source.LoadFailed += OnLoadFailed;
+            switch (source)
+            {
+                case BitmapImage bitmap:
+                    // The header can resolve before decoding. The control compares
+                    // intrinsic sizes so a matching decode costs no extra layout.
+                    bitmap.OnImageLoaded += OnLoaded;
+                    bitmap.MetadataResolved += OnLoaded;
+                    break;
+                case SvgImage svg:
+                    svg.OnSvgLoaded += OnLoaded;
+                    break;
+                case AnimatedBitmap animation:
+                    animation.FrameChanged += OnFrameChanged;
+                    animation.LoadCompleted += OnLoaded;
+                    break;
+            }
+        }
+
+        public void Detach(Image owner)
+        {
+            lock (s_listeners)
+            {
+                if (!_owners.Remove(owner) || _owners.Any())
+                    return;
+
+                s_listeners.Remove(Source);
+            }
+
+            Source.LoadFailed -= OnLoadFailed;
+            switch (Source)
+            {
+                case BitmapImage bitmap:
+                    bitmap.OnImageLoaded -= OnLoaded;
+                    bitmap.MetadataResolved -= OnLoaded;
+                    break;
+                case SvgImage svg:
+                    svg.OnSvgLoaded -= OnLoaded;
+                    break;
+                case AnimatedBitmap animation:
+                    animation.FrameChanged -= OnFrameChanged;
+                    animation.LoadCompleted -= OnLoaded;
+                    break;
+            }
+        }
+
+        private void Notify<T>(T args, Action<Image, ImageSource, T> callback)
+        {
+            // Keep BitmapImage's per-subscriber failure isolation. Deliver outside
+            // the lock since layout and ImageFailed handlers can change Source.
+            ExceptionDispatchInfo? failure = null;
+            foreach (var (owner, _) in _owners)
+            {
+                if (!ReferenceEquals(owner._sourceListener, this)) continue;
+                try { callback(owner, Source, args); }
+                catch (Exception ex) { failure ??= ExceptionDispatchInfo.Capture(ex); }
+            }
+            failure?.Throw();
+        }
+
+        private void OnLoadFailed(ImageSource source, Exception exception) =>
+            Notify(exception, static (owner, sender, error) => owner.OnSourceLoadFailed(sender, error));
+
+        private void OnLoaded(object? sender, EventArgs args) =>
+            Notify(args, static (owner, source, e) => owner.OnSourceAsyncLoaded(source, e));
+
+        private void OnFrameChanged(object? sender, EventArgs args) =>
+            Notify(args, static (owner, source, e) => owner.OnAnimatedFrameChanged(source, e));
     }
 
     /// <inheritdoc />
@@ -78,8 +151,7 @@ public class Image : FrameworkElement, IUriContext
     private bool _hasOwnSourceDrawing;
     private Uri? _baseUri;
     private bool _hasDpiChangedEverFired;
-    private ImageSource? _failureEventSource;
-    private SourceFailureListener? _failureEventListener;
+    private SourceListener? _sourceListener;
 
     /// <summary>
     /// The source instance that most recently reported a failure and has not since recovered.
@@ -235,7 +307,7 @@ public class Image : FrameworkElement, IUriContext
             return;
         }
 
-        AttachFailureListener(source);
+        AttachSourceListener(source);
         if (source.LoadFailure is { } failure)
         {
             // Re-reported on load so a handler attached after the failure still sees it. It no
@@ -250,7 +322,7 @@ public class Image : FrameworkElement, IUriContext
     }
 
     private void OnImageUnloaded(object? sender, RoutedEventArgs e) =>
-        DetachFailureListener();
+        DetachSourceListener();
 
     // ── Pinch-to-zoom / pan ─────────────────────────────────────────────
 
@@ -491,52 +563,16 @@ public class Image : FrameworkElement, IUriContext
             image._lastNotifiedSourceSize = default;
             image._lastNotifiedCssIntrinsic = default;
 
-            // Unsubscribe from old source's async load / frame events
-            if (e.OldValue is ImageSource oldSource)
-            {
-                image.DetachFailureListener(oldSource);
-            }
-
-            if (e.OldValue is BitmapImage oldBitmap)
-            {
-                oldBitmap.OnImageLoaded -= image.OnSourceAsyncLoaded;
-                oldBitmap.MetadataResolved -= image.OnSourceAsyncLoaded;
-            }
-            else if (e.OldValue is SvgImage oldSvg)
-                oldSvg.OnSvgLoaded -= image.OnSourceAsyncLoaded;
-            else if (e.OldValue is AnimatedBitmap oldAnim)
-            {
-                oldAnim.FrameChanged -= image.OnAnimatedFrameChanged;
-                oldAnim.LoadCompleted -= image.OnSourceAsyncLoaded;
-            }
+            image.DetachSourceListener();
 
             // Subscribe to new source's async load / frame events
             if (e.NewValue is ImageSource newSource)
             {
-                image.AttachFailureListener(newSource);
+                image.AttachSourceListener(newSource);
                 image.ApplySourceBaseUri(newSource);
                 if (!ReferenceEquals(image.Source, newSource))
                 {
                     return;
-                }
-
-                if (newSource is BitmapImage newBitmap)
-                {
-                    newBitmap.OnImageLoaded += image.OnSourceAsyncLoaded;
-
-                    // The header probe's answer arrives on its own channel — see
-                    // BitmapImage.MetadataResolved for why it is not folded into OnImageLoaded.
-                    // The same handler is right for both: it re-reads the intrinsic size and only
-                    // invalidates measure when that size actually changed, so a probe result
-                    // followed by the decode that confirms it costs one layout pass, not two.
-                    newBitmap.MetadataResolved += image.OnSourceAsyncLoaded;
-                }
-                else if (newSource is SvgImage newSvg)
-                    newSvg.OnSvgLoaded += image.OnSourceAsyncLoaded;
-                else if (newSource is AnimatedBitmap newAnim)
-                {
-                    newAnim.FrameChanged += image.OnAnimatedFrameChanged;
-                    newAnim.LoadCompleted += image.OnSourceAsyncLoaded;
                 }
 
                 // Reported AFTER the load subscription, deliberately. This used to report and then
@@ -555,33 +591,20 @@ public class Image : FrameworkElement, IUriContext
         }
     }
 
-    private void AttachFailureListener(ImageSource source)
+    private void AttachSourceListener(ImageSource source)
     {
-        if (ReferenceEquals(_failureEventSource, source) && _failureEventListener != null)
-        {
+        if (ReferenceEquals(_sourceListener?.Source, source))
             return;
-        }
 
-        DetachFailureListener();
-        var listener = new SourceFailureListener(this);
-        _failureEventSource = source;
-        _failureEventListener = listener;
-        source.LoadFailed += listener.OnLoadFailed;
+        DetachSourceListener();
+        _sourceListener = SourceListener.Attach(this, source);
     }
 
-    private void DetachFailureListener(ImageSource? expectedSource = null)
+    private void DetachSourceListener()
     {
-        var source = _failureEventSource;
-        var listener = _failureEventListener;
-        if (source == null || listener == null ||
-            (expectedSource != null && !ReferenceEquals(source, expectedSource)))
-        {
-            return;
-        }
-
-        source.LoadFailed -= listener.OnLoadFailed;
-        _failureEventSource = null;
-        _failureEventListener = null;
+        var listener = _sourceListener;
+        _sourceListener = null;
+        listener?.Detach(this);
     }
 
     private void ApplySourceBaseUri(ImageSource? source)

@@ -1370,7 +1370,11 @@ public class ScrollBar : RangeBase
             return;
         }
 
-        if (UseMacOSScrollBarBehavior && Controls.Platform.MacOSScrollBarSettings.PrefersReducedMotion)
+        // Layout also updates the hidden axis of a ScrollViewer. A collapsed
+        // bar has nothing to animate, but a running timer would subscribe the
+        // whole subtree to rendering for the duration of the transition.
+        if (Visibility == Visibility.Collapsed ||
+            (UseMacOSScrollBarBehavior && Controls.Platform.MacOSScrollBarSettings.PrefersReducedMotion))
         {
             StopAutoHideVisualTimer();
             ApplyAutoHideVisualState(targetCollapseProgress);

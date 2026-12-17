@@ -1,4 +1,5 @@
-﻿using System.Reflection;
+﻿using System.Diagnostics;
+using System.Reflection;
 using Jalium.UI;
 using Jalium.UI.Controls;
 using Jalium.UI.Controls.Editor;
@@ -749,7 +750,12 @@ public class EditControlTests
         editor.RaiseEvent(CreateMouseWheel(new Point(40, 40), -120, ModifierKeys.None));
 
         Assert.True(editor.IsScrollAnimatingForTesting);
+        // Input starts the animation; movement belongs to elapsed render time.
+        typeof(EditControl).GetField("_lastScrollAnimationTickTime", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(editor, Stopwatch.GetTimestamp() - Stopwatch.Frequency / 240);
+        InvokePrivateMethod(editor, "OnScrollAnimationTick", null!, EventArgs.Empty);
         Assert.True(editor.VerticalOffsetForTesting > 0);
+        InvokePrivateMethod(editor, "CancelScrollAnimation");
     }
 
     [Fact]

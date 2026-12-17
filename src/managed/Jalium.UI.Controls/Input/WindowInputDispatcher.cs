@@ -63,6 +63,7 @@ internal sealed partial class WindowInputDispatcher
     private readonly List<InertialManipulationRegistration> _inertialManipulations = [];
     private long _nextPointerSessionToken;
     private uint? _primaryTouchPointerId;
+    private long? _touchMousePress;
 
     // ── Gesture (Tap/DoubleTap/Flick/TwoFingerTap) tracking ──
     // System-gesture (Tap/Drag/HoldEnter/HoldLeave) is already produced by
@@ -316,6 +317,8 @@ internal sealed partial class WindowInputDispatcher
     {
         long packet = unchecked(++_mouseInputGeneration);
         long press = Mouse.PressEpoch;
+        if (SuppressMouseToPointerPromotion && _primaryTouchPointerId != null)
+            _touchMousePress = press;
         Func<bool>? packetLifetime = OperatingSystem.IsMacOS() ?
             () => packet == _mouseInputGeneration && press == Mouse.PressEpoch : null;
         var physicalModifiers = modifiers;
@@ -335,9 +338,11 @@ internal sealed partial class WindowInputDispatcher
         // 落在弹窗里的按下不是「点到外面」，既不关它的祖先、也不吞掉点击。
         var hitOverlayRoot = _host.OverlayLayer.FindPopupRootAt(position) ?? _host.HostedPopupRoot;
 
-        // Check light dismiss via OverlayLayer — clicks outside popups close them
+        // A system Back swipe can cancel the primary touch after Down.
+        bool deferTouchDismiss = OperatingSystem.IsAndroid() && button == MouseButton.Left &&
+            SuppressMouseToPointerPromotion && _primaryTouchPointerId != null;
         bool dismissed = topLevelMenuItemBehindOverlay == null
-            && _host.OverlayLayer.TryHandleLightDismiss(position);
+            && _host.OverlayLayer.TryHandleLightDismiss(position, deferTouchDismiss ? press : null);
 
         // Light dismiss for external popup windows (rendered outside the parent window).
         // 与覆盖层那一段同一次按下里一起判：点在所有弹窗之外时两种宿主形态一起关（和非客户区按下、
@@ -499,7 +504,11 @@ internal sealed partial class WindowInputDispatcher
         {
             _suppressMouseUpButton = null;
             if (button == MouseButton.Left)
+            {
                 ClearMousePressedChain();
+                if (OperatingSystem.IsAndroid() && SuppressMouseToPointerPromotion && _primaryTouchPointerId != null)
+                    _host.OverlayLayer.FinishTouchLightDismiss(pressEpoch, canceled: false);
+            }
             return false;
         }
 
@@ -713,6 +722,8 @@ internal sealed partial class WindowInputDispatcher
     /// <summary>Cancels mouse input when the platform device disappears.</summary>
     public void HandleMouseCancel()
     {
+        if (OperatingSystem.IsAndroid())
+            _host.OverlayLayer.FinishTouchLightDismiss(Mouse.PressEpoch, canceled: true);
         _wheelGestureRouting.Cancel();
         _suppressMouseUpButton = null;
         Mouse.UpdateState(Mouse.Position, null, default);
@@ -1292,7 +1303,10 @@ internal sealed partial class WindowInputDispatcher
             _host.RealTimeStylus.CancelSession(pointerId);
 
             if (_primaryTouchPointerId == pointerId)
+            {
                 _primaryTouchPointerId = null;
+                _pendingEditorPress = null;
+            }
         }
 
         List<ManipulationInertiaProcessor> detachedInertiaProcessors = [];
@@ -2176,7 +2190,10 @@ internal sealed partial class WindowInputDispatcher
 
         // Track primary touch pointer for mouse synthesis
         if (isTouch && isDown && _primaryTouchPointerId == null)
+        {
             _primaryTouchPointerId = pointerData.PointerId;
+            _touchMousePress = null;
+        }
         // Hit test and target resolution
         var captured = UIElement.MouseCapturedElement;
         var hitTarget = _host.HitTestElement(pointerData.Position, "pointer-route");
@@ -2212,8 +2229,7 @@ internal sealed partial class WindowInputDispatcher
             CancelManipulationSession(pointerData.PointerId, timestamp);
             RaisePointerCancelPipeline(target, pointerData.Point, pointerData.Modifiers, timestamp);
             CleanupPointerSession(pointerData.PointerId);
-            if (isTouch && _primaryTouchPointerId == pointerData.PointerId)
-                _primaryTouchPointerId = null;
+            FinishTouchPromotion(pointerData, cancelMouse: true);
             return;
         }
 
@@ -2232,16 +2248,44 @@ internal sealed partial class WindowInputDispatcher
             RaisePointerMovePipeline(target, pointerData.Point, pointerData.Modifiers, timestamp, pointerData.StylusPoints);
 
         // Synthesize mouse events for the primary touch pointer
-        bool willSynthesize = isTouch && _primaryTouchPointerId == pointerData.PointerId && !sourceHandled;
+        bool willSynthesize = isTouch && _primaryTouchPointerId == pointerData.PointerId && !sourceHandled &&
+            (_touchMousePress == null || _touchMousePress == Mouse.PressEpoch);
+        if (OperatingSystem.IsAndroid() && isTouch)
+        {
+            if (_pendingEditorPress != null && (isDown || (sourceHandled && _primaryTouchPointerId == pointerData.PointerId)))
+                _pendingEditorPress.Cancel();
+            if (willSynthesize)
+                willSynthesize = ShouldPromoteAndroidEditorTouch(pointerData, hitTarget, isDown, isUp, timestamp);
+        }
         if (willSynthesize)
             SynthesizeMouseFromTouch(pointerData.Position, pointerData.Modifiers, isDown, isUp, timestamp);
 
         if (isUp)
         {
             CleanupPointerSession(pointerData.PointerId);
-            if (isTouch && _primaryTouchPointerId == pointerData.PointerId)
-                _primaryTouchPointerId = null;
+            FinishTouchPromotion(pointerData, cancelMouse: sourceHandled);
         }
+    }
+
+    private void FinishTouchPromotion(PointerInputData data, bool cancelMouse)
+    {
+        if (data.Kind != PointerInputKind.Touch || _primaryTouchPointerId != data.PointerId)
+            return;
+
+        _primaryTouchPointerId = null;
+        _pendingEditorPress = null;
+        long? press = _touchMousePress;
+        _touchMousePress = null;
+        if (press != Mouse.PressEpoch || (Mouse.Captured != null && !IsWithinSubtree(Mouse.Captured, _host.Self)))
+            return;
+
+        // A consumed TouchUp must release the promoted press without clicking.
+        // Android fingers leave range on Up. No later hover packet will dismiss
+        // the old control's hover state or its pending tooltip.
+        if (cancelMouse)
+            HandleMouseCancel();
+        else if (!data.IsInRange)
+            HandleMouseLeave();
     }
 
     /// <summary>Handles pointer wheel (touch/pen wheel events).</summary>
@@ -2286,33 +2330,72 @@ internal sealed partial class WindowInputDispatcher
     /// <summary>Handles pointer cancel from cross-platform path.</summary>
     public void HandlePointerCancel(PointerInputData pointerData, int timestamp)
     {
+        if (pointerData.Kind == PointerInputKind.Touch)
+        {
+            CancelTouchContact(pointerData, timestamp);
+            return;
+        }
+
         if (_activePointerTargets.TryGetValue(pointerData.PointerId, out var target) && target != null)
         {
             if (!_lastPointerPoints.TryGetValue(pointerData.PointerId, out var point))
                 point = pointerData.Point;
 
-            if (pointerData.Kind == PointerInputKind.Touch)
-            {
-                var touchDevice = Touch.GetDevice((int)pointerData.PointerId);
-                if (touchDevice != null)
-                {
-                    touchDevice.DeactivateForManager();
-                    Touch.UnregisterTouchPoint((int)pointerData.PointerId);
-                }
-                _activeStylusDevices.Remove(pointerData.PointerId);
-            }
-
+            InvalidatePointerSession(pointerData.PointerId);
+            _gestureTrackers.Remove(pointerData.PointerId);
             CancelManipulationSession(pointerData.PointerId, timestamp);
             RaisePointerCancelPipeline(target, point, pointerData.Modifiers, timestamp);
         }
 
         CleanupPointerSession(pointerData.PointerId);
+    }
 
-        if (_primaryTouchPointerId == pointerData.PointerId)
+    private void CancelTouchContact(PointerInputData data, int timestamp)
+    {
+        uint id = data.PointerId;
+        if (!_activePointerTargets.Remove(id, out var target))
+            return;
+
+        // Android may reuse an id immediately, including during LostTouchCapture.
+        // Detach the old slots before notifying handlers. There is no later Up
+        // to retire the gesture tracker or delayed stylus plug-in callbacks.
+        _lastPointerPoints.Remove(id, out var point);
+        _lastTouchOverDirect.Remove(id, out var over);
+        _touchOverChains.Remove(id, out var chain);
+        _activeStylusDevices.Remove(id);
+        _activeManipulationSessions.Remove(id, out var manipulation);
+        _gestureTrackers.Remove(id);
+        InvalidatePointerSession(id);
+        _host.RealTimeStylus.CancelSession(id);
+
+        long? mousePress = null;
+        if (_primaryTouchPointerId == id)
         {
             _primaryTouchPointerId = null;
-            HandleMouseLeave();
+            _pendingEditorPress = null;
+            mousePress = _touchMousePress;
+            _touchMousePress = null;
         }
+
+        if (FindTouchDevice(over, id) is { } device)
+        {
+            device.SetDirectlyOver(null);
+            int touchId = unchecked((int)id);
+            if (ReferenceEquals(Touch.GetDevice(touchId), device))
+                Touch.UnregisterTouchPoint(touchId);
+            if (chain != null)
+                RaiseDetachedTouchLeaveChain(chain.ToArray(), device, timestamp);
+        }
+
+        if (mousePress == Mouse.PressEpoch && _primaryTouchPointerId == null &&
+            (Mouse.Captured == null || IsWithinSubtree(Mouse.Captured, _host.Self)))
+            HandleMouseCancel();
+
+        if (manipulation != null)
+            CancelManipulationSessionByInstance(manipulation, raiseBoundary: true, timestamp);
+        if (target != null && !_activePointerTargets.ContainsKey(id))
+            RaisePointerCancelPipeline(target, point ?? data.Point, data.Modifiers, timestamp,
+                () => !_activePointerTargets.ContainsKey(id));
     }
 
     // ── Touch Source Pipeline ──
@@ -2475,7 +2558,7 @@ internal sealed partial class WindowInputDispatcher
     {
         if (!_activeStylusDevices.TryGetValue(pointerData.PointerId, out var stylusDevice))
         {
-            stylusDevice = new StylusDevice((int)pointerData.PointerId, $"Touch{pointerData.PointerId}");
+            stylusDevice = StylusDevice.ForTouch(pointerData.PointerId);
             _activeStylusDevices[pointerData.PointerId] = stylusDevice;
         }
 
@@ -3507,7 +3590,10 @@ internal sealed partial class WindowInputDispatcher
             else if (isUp)
                 HandleMouseUp(MouseButton.Left, position, buttons, modifiers, timestamp);
             else
+            {
+                _touchMousePress ??= Mouse.PressEpoch;
                 HandleMouseMove(position, buttons, modifiers, timestamp);
+            }
         }
         finally
         {

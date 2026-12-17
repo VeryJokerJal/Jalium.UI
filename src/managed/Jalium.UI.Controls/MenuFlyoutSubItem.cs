@@ -191,7 +191,10 @@ public sealed class MenuFlyoutSubItem : MenuFlyoutItem
         ApplySubMenuChrome();
         AttachHostPopup();
         if (_subPopup != null)
+        {
+            _subPopup.PlacementBoundary = _hostPopup?.PlacementBoundary;
             _subPopup.IsOpen = true;
+        }
         _subPopupScrollHost?.PrepareForOpen();
     }
 

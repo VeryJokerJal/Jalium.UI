@@ -26,6 +26,7 @@ public abstract partial class CompositionTarget
     private const int MaximumPlausibleRefreshRate = 1000;
 
     private static volatile int _refreshRate = 60;
+    private static volatile int _powerFrameRateLimit = int.MaxValue;
     private static Timer? _frameTimer;
     private static int _subscriberCount;
     private static int _renderableWindowCount;
@@ -60,7 +61,12 @@ public abstract partial class CompositionTarget
     // spring "settle then re-arm" churn that used to stop+start the whole timer
     // thread ~1x/second), short enough that a single hover repaint costs only a
     // few idle ticks before the loop parks again.
-    private const int KeepAliveMs = 250;
+    // Android's native worker stays parked between bursts. Two display
+    // intervals cover a deferred frame even at the lowest thermal cadence,
+    // without clocking for a quarter second after every isolated caret blink.
+    private static int KeepAliveMs => OperatingSystem.IsAndroid()
+        ? Math.Max(50, 2 * (FrameIntervalMs + 1))
+        : 250;
     private static bool _highResolutionTimerRequested;
 
     // High-resolution waitable timer (Windows 10 1803+).
@@ -71,10 +77,8 @@ public abstract partial class CompositionTarget
     private static Thread? _hrtThread;
     private static volatile bool _hrtRunning;
 
-    // Cross-platform frame timer (non-Windows: timerfd on Linux, clock_nanosleep on Android)
-    private static IFrameTimer? _nativeTimer;
-    private static Thread? _nativeTimerThread;
-    private static volatile bool _nativeTimerRunning;
+    // Linux / Android. The worker owns its timer for one renderable lifetime.
+    private static volatile IFrameTimer? _nativeTimer;
 
     private static volatile bool _suspended;
 
@@ -122,10 +126,26 @@ public abstract partial class CompositionTarget
     internal static int RefreshRate => _refreshRate;
 
     /// <summary>
-    /// Gets the detected monitor refresh rate as the nominal target frame rate.
-    /// The animation loop is uncapped �?actual FPS is determined by rendering speed.
+    /// Animation cadence, including Android thermal and battery saver limits. Keep
+    /// the detected rate intact across display and power policy changes.
     /// </summary>
-    internal static int TargetFrameRate => _refreshRate;
+    internal static int TargetFrameRate => Math.Min(_refreshRate, _powerFrameRateLimit);
+
+    internal static void SetPowerFrameRateLimit(int? thermalLimit, bool powerSaveMode)
+    {
+        int limit = thermalLimit is >= MinimumPlausibleRefreshRate ? thermalLimit.Value : int.MaxValue;
+        limit = powerSaveMode ? Math.Min(30, limit) : limit;
+        lock (_timerLock)
+        {
+            if (_powerFrameRateLimit == limit)
+                return;
+
+            _powerFrameRateLimit = limit;
+            // Updating the policy also updates a repeating display link or
+            // fallback timer, while an idle/suspended clock stays parked.
+            RefreshFrameTimerRateLocked();
+        }
+    }
 
     /// <summary>
     /// Gets the frame interval in milliseconds for the animation frame loop, capped
@@ -145,25 +165,22 @@ public abstract partial class CompositionTarget
     /// refresh interval (e.g. 60 Hz → 16 ms, 165 Hz → 6 ms; 60 Hz fallback when unknown).
     /// </para>
     /// </summary>
-    internal static int FrameIntervalMs => _refreshRate > 0 ? Math.Max(1, 1000 / _refreshRate) : 16;
+    internal static int FrameIntervalMs => Math.Max(1, 1000 / TargetFrameRate);
 
     // Relative native waits support finer units than integer milliseconds.
     internal static long FrameIntervalTicks
     {
         get
         {
-            int rate = _refreshRate;
+            int rate = TargetFrameRate;
             return (TimeSpan.TicksPerSecond + rate - 1) / rate;
         }
     }
 
-    private static long FrameIntervalMicroseconds =>
-        (FrameIntervalTicks + TimeSpan.TicksPerMicrosecond - 1) / TimeSpan.TicksPerMicrosecond;
-
     /// <summary>
-    /// Gets the frame interval as a TimeSpan.
+    /// Gets the frame interval without truncating high-refresh periods to milliseconds.
     /// </summary>
-    internal static TimeSpan FrameInterval => TimeSpan.FromMilliseconds(FrameIntervalMs);
+    internal static TimeSpan FrameInterval => TimeSpan.FromTicks(FrameIntervalTicks);
 
     /// <summary>
     /// Subscribes to the frame timer. The backing System.Threading.Timer is
@@ -249,6 +266,7 @@ public abstract partial class CompositionTarget
     internal static void RequestFrame()
     {
         Volatile.Write(ref _frameRequested, 1);
+        if (_suspended) return; // Resume re-arms even when the old deadline has expired.
         long now = Environment.TickCount64;
         long previousDeadline = Interlocked.Exchange(ref _keepAliveUntilTick, now + KeepAliveMs);
         // Continuous invalidations extend the deadline without waking the timer.
@@ -289,8 +307,8 @@ public abstract partial class CompositionTarget
     /// window. When false the loop parks (blocks with ~0 CPU) until woken.
     /// </summary>
     private static bool ShouldTick() =>
-        Volatile.Read(ref _subscriberCount) > 0 ||
-        Environment.TickCount64 < Interlocked.Read(ref _keepAliveUntilTick);
+        !_suspended && (Volatile.Read(ref _subscriberCount) > 0 ||
+        Environment.TickCount64 < Interlocked.Read(ref _keepAliveUntilTick));
 
     /// <summary>
     /// Signals the timer object so a parked loop iteration returns at once and
@@ -311,12 +329,14 @@ public abstract partial class CompositionTarget
             long immediate = -1;
             SetWaitableTimerEx(_hrtHandle, in immediate, 0, nint.Zero, nint.Zero, nint.Zero, 0);
         }
-        else
+        else if (_nativeTimer != null)
         {
-            _nativeTimer?.Arm(1);
+            Monitor.PulseAll(_timerLock);
         }
-        // The pre-1803 fallback System.Threading.Timer fires periodically on its own
-        // (OnFrameTick early-outs via ShouldTick when parked), so it needs no poke.
+        else if (_frameTimer is not null)
+        {
+            ArmFallbackTimerLocked();
+        }
     }
 
     /// <summary>
@@ -329,7 +349,7 @@ public abstract partial class CompositionTarget
     /// </summary>
     private static void UpdateTimerState()
     {
-        bool shouldRun = _renderableWindowCount > 0;
+        bool shouldRun = _renderableWindowCount > 0 && !_suspended;
         if (shouldRun == _timerRunning) return;
 
         // Clear any stale in-flight latch from a previous run so the first
@@ -358,12 +378,30 @@ public abstract partial class CompositionTarget
     /// Suspends rendering. Frame tick callbacks are skipped while suspended.
     /// Used when the Android app is paused to save battery.
     /// </summary>
-    internal static void SuspendRendering() => _suspended = true;
+    internal static void SuspendRendering()
+    {
+        lock (_timerLock)
+        {
+            if (_suspended) return;
+            _suspended = true;
+            UpdateTimerState();
+        }
+    }
 
     /// <summary>
     /// Resumes rendering after a suspend. The next frame tick will dispatch normally.
     /// </summary>
-    internal static void ResumeRendering() => _suspended = false;
+    internal static void ResumeRendering()
+    {
+        lock (_timerLock)
+        {
+            if (!_suspended) return;
+            _suspended = false;
+            if (Volatile.Read(ref _frameRequested) != 0)
+                Interlocked.Exchange(ref _keepAliveUntilTick, Environment.TickCount64 + KeepAliveMs);
+            UpdateTimerState();
+        }
+    }
 
     /// <summary>
     /// Clears a suspend that leaked across an Android UI-thread generation.
@@ -375,7 +413,7 @@ public abstract partial class CompositionTarget
     /// (AndroidActivityBridge.MarkUiThreadReady) calls this unconditionally.
     /// Android-only entry point; desktop never re-generations its UI thread.
     /// </summary>
-    internal static void ResetSuspendedForNewSession() => _suspended = false;
+    internal static void ResetSuspendedForNewSession() => ResumeRendering();
 
     /// <summary>
     /// Updates the detected refresh rate. Called by Window when the monitor changes.
@@ -397,14 +435,12 @@ public abstract partial class CompositionTarget
             rate > MaximumPlausibleRefreshRate)
             return false;
 
-        bool changed = rate != _refreshRate;
-        _refreshRate = rate;
-        if (changed && OperatingSystem.IsMacOS())
+        lock (_timerLock)
         {
-            lock (_timerLock)
+            if (_refreshRate != rate)
             {
-                if (_timerRunning)
-                    QueueMacOSFrameTimerUpdate();
+                _refreshRate = rate;
+                RefreshFrameTimerRateLocked();
             }
         }
 
@@ -448,56 +484,42 @@ public abstract partial class CompositionTarget
             return;
         }
 
-        // Fallback: timeBeginPeriod + System.Threading.Timer (pre-1803 or failure).
+        // Fallback: deadline-paced one-shot timer (pre-1803 or failure).
         RequestHighResolutionTimer();
-        _frameTimer = new Timer(OnFrameTick, null, FrameIntervalMs, FrameIntervalMs); // periodic: self-clocks
+        StartFallbackTimerLocked();
     }
 
     private static void StartTimerNative()
     {
-        // Cross-platform path: use jalium.native.platform timer (timerfd / clock_nanosleep)
+        // Each new thread captures its own timer, even on a rapid pause/resume.
         try
         {
-            _nativeTimer = new NativeFrameTimer();
-            _nativeTimerRunning = true;
-            _nativeTimer.Arm(FrameIntervalMicroseconds);
-            _nativeTimerThread = new Thread(NativeTimerLoop)
+            var timer = new NativeFrameTimer();
+            _nativeTimer = timer;
+            var worker = new Thread(() => NativeTimerLoop(timer))
             {
                 IsBackground = true,
                 Name = "Jalium.FrameTimer"
             };
-            _nativeTimerThread.Start();
+            worker.Start();
         }
         catch
         {
             // Fallback to System.Threading.Timer
             _nativeTimer?.Dispose();
             _nativeTimer = null;
-            _frameTimer = new Timer(OnFrameTick, null, FrameIntervalMs, FrameIntervalMs); // periodic: self-clocks
+            StartFallbackTimerLocked();
         }
     }
 
     private static void StopTimer()
     {
-        // Stop native cross-platform timer
+        // A parked worker wakes now. An active one exits after its current
+        // interval. Never join under _timerLock or reuse the worker's timer.
         if (_nativeTimer != null)
         {
-            _nativeTimerRunning = false;
-            _nativeTimer.Arm(1); // Arm with tiny value to unblock wait
-            // The loop RE-ARMS this timer lock-free at the top of each iteration, so
-            // Dispose() must not run while the loop thread might still touch it. Only
-            // dispose once the thread has actually exited; on the (practically
-            // impossible) Join timeout, leak the native timer rather than free it
-            // under an active writer (use-after-free). _hrtRunning/_nativeTimerRunning
-            // are volatile and the wait has a 1 s backstop, so the thread exits
-            // promptly and the Join normally returns at once.
-            bool exited = _nativeTimerThread == null || _nativeTimerThread.Join(500);
-            _nativeTimerThread = null;
-            if (exited)
-            {
-                _nativeTimer.Dispose();
-            }
             _nativeTimer = null;
+            Monitor.PulseAll(_timerLock);
         }
 
         // Stop Windows high-resolution timer
@@ -522,6 +544,7 @@ public abstract partial class CompositionTarget
         {
             _frameTimer.Dispose();
             _frameTimer = null;
+            _fallbackFrameTimer = null;
             if (s_isWindows) ReleaseHighResolutionTimer();
         }
     }
@@ -540,39 +563,28 @@ public abstract partial class CompositionTarget
     /// </summary>
     private static void HighResTimerLoop()
     {
-        long deadline = 0;
-        int scheduledRate = 0;
+        FrameCadence cadence = default;
         while (_hrtRunning)
         {
             if (ShouldTick())
             {
-                int rate = _refreshRate;
-                long interval = (Stopwatch.Frequency + rate - 1) / rate;
                 long now = Stopwatch.GetTimestamp();
-                // Keep the next deadline on the frame cadence so wake and dispatch
-                // overhead do not accumulate. Skip a deadline after a long delay
-                // to leave room for the next frame instead of dispatching a burst.
-                if (scheduledRate != rate || deadline - now < interval / 2)
+                long deadline = cadence.GetNextDeadline(now, Stopwatch.Frequency, TargetFrameRate);
+                do
                 {
-                    deadline = now + interval;
-                    scheduledRate = rate;
-                }
-
-                long dueTime = -Math.Max(1L, Stopwatch.GetElapsedTime(now, deadline).Ticks);
-                SetWaitableTimerEx(_hrtHandle, in dueTime, 0, nint.Zero, nint.Zero, nint.Zero, 0);
-                WaitForSingleObject(_hrtHandle, 1000);
+                    long dueTime = -Math.Max(1L, Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), deadline).Ticks);
+                    SetWaitableTimerEx(_hrtHandle, in dueTime, 0, nint.Zero, nint.Zero, nint.Zero, 0);
+                    WaitForSingleObject(_hrtHandle, 1000);
+                    // An idle wake can race with the active wait. Keep this
+                    // deadline until it fires, even if the wait wakes early.
+                } while (_hrtRunning && Stopwatch.GetTimestamp() < deadline);
                 if (!_hrtRunning) break;
 
-                // An idle wake can race with arming the next active wait.
-                if (Stopwatch.GetTimestamp() < deadline)
-                    continue;
-
-                deadline += interval;
                 OnFrameTick(null);
             }
             else
             {
-                deadline = 0;
+                cadence.Reset();
                 // Parked: nothing to render. Block on the handle — woken at once by
                 // WakeLoopLocked's immediate SetWaitableTimerEx (Subscribe / RequestFrame),
                 // or re-check after 1 s. An idle window costs ~0 CPU and this thread is
@@ -586,40 +598,37 @@ public abstract partial class CompositionTarget
     /// <summary>
     /// Background thread loop for the native cross-platform timer (Linux/Android).
     /// </summary>
-    private static void NativeTimerLoop()
+    private static void NativeTimerLoop(IFrameTimer timer)
     {
-        while (_nativeTimerRunning)
+        using (timer)
         {
-            if (ShouldTick())
+            FrameCadence cadence = default;
+            while (ReferenceEquals(_nativeTimer, timer))
             {
-                // Active: re-arm on THIS thread before waiting, decoupled from the
-                // UI-thread render round trip (see HighResTimerLoop for rationale).
-                _nativeTimer?.Arm(FrameIntervalMicroseconds);
-                bool fired = _nativeTimer?.Wait(1000) ?? false;
-                if (!_nativeTimerRunning) break;
-                if (fired)
+                if (!ShouldTick())
                 {
+                    cadence.Reset();
+                    // Recheck under the same gate used by RequestFrame, Subscribe
+                    // and StopTimer. A wake cannot fall between the check and wait.
+                    lock (_timerLock)
+                    {
+                        while (ReferenceEquals(_nativeTimer, timer) && !ShouldTick())
+                            Monitor.Wait(_timerLock);
+                    }
+                    continue;
+                }
+                long now = Stopwatch.GetTimestamp();
+                long deadline = cadence.GetNextDeadline(now, Stopwatch.Frequency, TargetFrameRate);
+                bool fired;
+                do
+                {
+                    long remainingTicks = Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), deadline).Ticks;
+                    timer.Arm(Math.Max(1, (remainingTicks + TimeSpan.TicksPerMicrosecond - 1) /
+                        TimeSpan.TicksPerMicrosecond));
+                    fired = timer.Wait(1000);
+                } while (fired && ReferenceEquals(_nativeTimer, timer) && Stopwatch.GetTimestamp() < deadline);
+                if (fired && ReferenceEquals(_nativeTimer, timer))
                     OnFrameTick(null);
-                }
-            }
-            else
-            {
-                // Parked: arm a long interval; woken early by WakeLoopLocked's Arm(1).
-                _nativeTimer?.Arm(1_000_000L); // ~1 s in microseconds
-
-                // Close the check-then-park race: work can arrive after the
-                // ShouldTick() decision above but before this thread arms the
-                // parked deadline. In that ordering the long arm would overwrite
-                // WakeLoopLocked's immediate arm. Re-check after publishing the
-                // parked deadline so either this thread or the waking thread is
-                // guaranteed to leave an immediate deadline installed.
-                if (!_nativeTimerRunning || ShouldTick())
-                {
-                    _nativeTimer?.Arm(1);
-                }
-
-                _nativeTimer?.Wait(2000);
-                if (!_nativeTimerRunning) break;
             }
         }
     }
@@ -632,14 +641,6 @@ public abstract partial class CompositionTarget
         Jalium.UI.Diagnostics.HoverTrace.Gauge(Jalium.UI.Diagnostics.HoverTrace.G_TIMER_RUNNING, _timerRunning ? 1 : 0);
         Jalium.UI.Diagnostics.HoverTrace.Gauge(Jalium.UI.Diagnostics.HoverTrace.G_SUBS, _subscriberCount);
         Jalium.UI.Diagnostics.HoverTrace.Gauge(Jalium.UI.Diagnostics.HoverTrace.G_FRAME_INTERVAL_MS, FrameIntervalMs);
-
-        // Skip dispatching while suspended (e.g. Android app paused). The owning
-        // timer loop keeps clocking, so rendering resumes immediately when
-        // ResumeRendering clears the flag.
-        if (_suspended)
-        {
-            return;
-        }
 
         // Nothing to drive this frame (no subscriber and the keep-alive window has
         // lapsed). Covers the pre-1803 periodic fallback Timer, which fires every
@@ -707,7 +708,7 @@ public abstract partial class CompositionTarget
         {
             lock (_frameDispatchGate)
             {
-                if (Volatile.Read(ref _framePosted) == 0 || Generation != _frameDispatchGeneration ||
+                if (_suspended || Volatile.Read(ref _framePosted) == 0 || Generation != _frameDispatchGeneration ||
                     !ReferenceEquals(Owner, _frameDispatchOwner) ||
                     !ReferenceEquals(Owner, Dispatcher.MainDispatcher))
                 {
@@ -785,9 +786,7 @@ public abstract partial class CompositionTarget
 
             // Safety net: if all Rendering subscribers have been removed but the
             // subscriber count leaked (e.g. Subscribe without matching Unsubscribe),
-            // stop the timer to prevent an empty frame loop burning CPU/GPU.
-            // UpdateTimerState -> StopTimer sets _hrtRunning / _nativeTimerRunning
-            // false, so the self-clocking loop exits on its next iteration.
+            // let the loop park as soon as the keep-alive window expires.
             if (Rendering is null)
             {
                 lock (_timerLock)

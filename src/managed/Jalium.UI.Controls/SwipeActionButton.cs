@@ -33,8 +33,23 @@ public class SwipeActionButton : Button
     }
     private static void OnActionChanged(DependencyObject d,DependencyPropertyChangedEventArgs e) => ((SwipeActionButton)d)._invoke?.RaiseCanExecuteChanged();
     private static void OnSourceCommandChanged(DependencyObject d,DependencyPropertyChangedEventArgs e) { var button=(SwipeActionButton)d; button.ObserveCommand(); button._invoke?.RaiseCanExecuteChanged(); }
-    private void ObserveCommand() { UnobserveCommand(); if(IsLoaded && GetValue(SourceCommandProperty) is ICommand command) { _observed=command; command.CanExecuteChanged+=OnCommandChanged; } _invoke.RaiseCanExecuteChanged(); }
-    private void UnobserveCommand() { if(_observed is not null) _observed.CanExecuteChanged-=OnCommandChanged; _observed=null; }
+    private void ObserveCommand()
+    {
+        UnobserveCommand();
+        if (IsLoaded && GetValue(SourceCommandProperty) is ICommand command)
+        {
+            _observed = command;
+            CanExecuteChangedEventManager.AddHandler(command, OnCommandChanged);
+        }
+        _invoke.RaiseCanExecuteChanged();
+    }
+
+    private void UnobserveCommand()
+    {
+        if (_observed is not null)
+            CanExecuteChangedEventManager.RemoveHandler(_observed, OnCommandChanged);
+        _observed = null;
+    }
     internal void RefreshAvailability() => _invoke.RaiseCanExecuteChanged();
     private void OnCommandChanged(object? sender,EventArgs e) => _invoke.RaiseCanExecuteChanged();
 }

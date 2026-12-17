@@ -148,6 +148,48 @@ public class CssFontFaceTests
         Assert.Equal(1, resolver.CanceledRequests);
     }
 
+    private sealed class FontDocument : StackPanel
+    {
+        public int Walks { get; private set; }
+
+        protected internal override System.Collections.IEnumerator LogicalChildren
+        {
+            get
+            {
+                Walks++;
+                return base.LogicalChildren;
+            }
+        }
+    }
+
+    [Fact]
+    public void EditingAnotherDocumentDoesNotScanOrCancelLoadedFontRules()
+    {
+        var resolver = new FontResources { HoldFonts = true };
+        var root = new FontDocument { Children = { new TextBlock { Text = "XXXX" } } };
+        Css.GetStyleSheets(root).Add(CssStyleSheet.Parse(
+            "@font-face{font-family:App;src:url(face.ttf);font-display:swap} TextBlock{font-family:App}",
+            "font", new Uri("https://fonts.test/main.css"), resolver));
+        Layout(root);
+        WaitUntil(() => resolver.FontRequests == 1, root);
+        var ready = Css.WaitForFontsAsync(root);
+        int walks = root.Walks;
+        try
+        {
+            var other = new Border();
+            Css.SetStyleSheet(other, "Border { opacity: .5; }");
+            Css.GetStyleSheets(other).Clear();
+            Assert.Equal(walks, root.Walks);
+            Assert.False(ready.IsCompleted);
+        }
+        finally
+        {
+            Css.GetStyleSheets(root).Clear();
+            Pump(ready, root);
+        }
+        Assert.Equal(1, resolver.CanceledRequests);
+    }
+
     [Fact]
     public void SourceFallback_SkipsUnsupportedHintsAndContinuesAfterInvalidData()
     {

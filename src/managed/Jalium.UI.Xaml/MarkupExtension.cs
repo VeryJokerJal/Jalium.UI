@@ -858,6 +858,7 @@ internal sealed class DeferredTemplateBindingExpression : BindingExpressionBase
 
     private readonly DeferredTemplateBinding _binding;
     private FrameworkElement? _templatedParent;
+    private Action<DependencyProperty, object?, object?>? _parentChanged;
     private DependencyProperty? _sourceProperty;
 
     public DeferredTemplateBindingExpression(DeferredTemplateBinding binding, DependencyObject target, DependencyProperty targetProperty)
@@ -891,7 +892,7 @@ internal sealed class DeferredTemplateBindingExpression : BindingExpressionBase
         IsActive = true;
 
         // Subscribe to property changes on the templated parent
-        _templatedParent.PropertyChangedInternal += OnTemplatedParentPropertyChanged;
+        _templatedParent.AddBindingPropertyChangedHandler(_parentChanged ??= OnTemplatedParentPropertyChanged);
         if (Jalium.UI.Styling.CssBorderRadiusProperties.IsTemplateRadiusBinding(_sourceProperty, TargetProperty))
             _templatedParent.CssCornerRadiusPresentationChanged += TransferCssRadius;
         if (IsCssBorderBinding())
@@ -910,9 +911,11 @@ internal sealed class DeferredTemplateBindingExpression : BindingExpressionBase
 
         if (_templatedParent != null)
         {
-            _templatedParent.PropertyChangedInternal -= OnTemplatedParentPropertyChanged;
-            _templatedParent.CssCornerRadiusPresentationChanged -= TransferCssRadius;
-            _templatedParent.CssBorderPresentationChanged -= TransferCssBorder;
+            _templatedParent.PropertyChangedInternal -= _parentChanged;
+            if (Jalium.UI.Styling.CssBorderRadiusProperties.IsTemplateRadiusBinding(_sourceProperty, TargetProperty))
+                _templatedParent.CssCornerRadiusPresentationChanged -= TransferCssRadius;
+            if (IsCssBorderBinding())
+                _templatedParent.CssBorderPresentationChanged -= TransferCssBorder;
             _templatedParent = null;
         }
 

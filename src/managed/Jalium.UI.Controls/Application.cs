@@ -208,6 +208,7 @@ public partial class Application : Jalium.UI.Threading.DispatcherObject, IQueryA
                 StartupDiagnostics.Mark("MainWindowAssigned", blocksUiThread: true);
             }
             MainWindowChanged?.Invoke(this, EventArgs.Empty);
+            AndroidActivityBridge.RefreshBackNavigation();
         }
     }
 
@@ -1051,6 +1052,10 @@ public partial class Application : Jalium.UI.Threading.DispatcherObject, IQueryA
 
     #region Android Lifecycle
 
+    // Set by the Android host before Run. Keep this per application so that
+    // a restarted host never inherits an earlier session's completed frame.
+    internal TaskCompletionSource? AndroidStartupFrame { get; set; }
+
     private static void OnAndroidPause()
     {
         CompositionTarget.SuspendRendering();
@@ -1073,9 +1078,11 @@ public partial class Application : Jalium.UI.Threading.DispatcherObject, IQueryA
         _current?.Shutdown();
     }
 
-    private static void OnAndroidLowMemory()
+    internal static void OnAndroidLowMemory()
     {
-        // Trim bitmap and render caches to free memory
+        // The window drops native uploads separately. The process-wide
+        // downscale cache can still own managed pixels for retired pages.
+        Media.Imaging.BitmapDownscaleCache.Clear();
         TextMeasurement.ClearCache();
     }
 
@@ -1101,6 +1108,8 @@ public partial class Application : Jalium.UI.Threading.DispatcherObject, IQueryA
         {
             HostedLifecycleCleanup.Attempt(Storyboard.StopAll, ref failure);
             HostedLifecycleCleanup.Attempt(ToolTipService.Cleanup, ref failure);
+            if (PlatformFactory.IsAndroid)
+                HostedLifecycleCleanup.Attempt(Media.Imaging.BitmapDownscaleCache.Clear, ref failure);
             HostedLifecycleCleanup.Attempt(TextMeasurement.ClearCache, ref failure);
             HostedLifecycleCleanup.Attempt(() => RenderContext.Current?.Dispose(), ref failure);
             HostedLifecycleCleanup.Attempt(() => Dispatcher.CurrentDispatcher.CoreDispatcher.ShutdownWindowsCompositionQueue(), ref failure);

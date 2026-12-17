@@ -674,7 +674,7 @@ public enum RelativeSourceMode
 public abstract class BindingExpressionBase : Expression, IWeakEventListener
 {
     private bool _hasValidationError;
-    private readonly List<ValidationError> _validationErrors = new();
+    private List<ValidationError>? _validationErrors;
     private BindingGroup? _attachedBindingGroup;
 
     /// <summary>
@@ -735,10 +735,10 @@ public abstract class BindingExpressionBase : Expression, IWeakEventListener
     public virtual bool HasValidationError => _hasValidationError;
 
     /// <summary>Gets the first validation error associated with this expression.</summary>
-    public virtual ValidationError? ValidationError => _validationErrors.Count == 0 ? null : _validationErrors[0];
+    public virtual ValidationError? ValidationError => _validationErrors is { Count: > 0 } errors ? errors[0] : null;
 
     /// <summary>Gets all validation errors associated with this expression.</summary>
-    public virtual ReadOnlyCollection<ValidationError> ValidationErrors => _validationErrors.AsReadOnly();
+    public virtual ReadOnlyCollection<ValidationError> ValidationErrors => (_validationErrors ??= new()).AsReadOnly();
 
     /// <summary>
     /// Initializes a new instance of the <see cref="BindingExpressionBase"/> class.
@@ -830,20 +830,20 @@ public abstract class BindingExpressionBase : Expression, IWeakEventListener
         _hasValidationError = value;
         if (!value)
         {
-            _validationErrors.Clear();
+            _validationErrors?.Clear();
         }
     }
 
     internal void AddValidationErrorState(ValidationError error)
     {
         _hasValidationError = true;
-        _validationErrors.Add(error);
+        (_validationErrors ??= new()).Add(error);
     }
 
     internal void ClearValidationErrorState()
     {
         _hasValidationError = false;
-        _validationErrors.Clear();
+        _validationErrors?.Clear();
     }
 
     /// <summary>Registers this expression with its current binding group.</summary>
@@ -951,8 +951,7 @@ public sealed class BindingExpression : BindingExpressionBase
     private bool _listensForLostFocus;
     private List<(INotifyPropertyChanged Notify, string PropertyName, bool IsFinalProperty)>? _intermediateSubscriptions;
     private List<INotifyCollectionChanged>? _indexedCollectionSubscriptions;
-    private List<(DependencyObject Source, DependencyProperty Property,
-        Action<DependencyProperty, object?, object?> Handler)>? _intermediateDependencySubscriptions;
+    private List<WeakDependencySourceSubscription>? _intermediateDependencySubscriptions;
 
     // Converter / ConverterParameter 自身的可变状态订阅。
     // 若 Converter 实现 INotifyPropertyChanged 或继承自 DependencyObject，其属性变化时
@@ -971,17 +970,19 @@ public sealed class BindingExpression : BindingExpressionBase
     /// </summary>
     private bool _deferredConverterLoadedHooked;
 
-    // ── INotifyPropertyChanged 订阅句柄 ───────────────────────────────────────
-    // 缓存为字段（构造函数初始化指向实例方法），让 WeakEventManager 注册时 delegate
-    // 实例稳定，RemoveHandler 能精确找到对应订阅；同时字段强引用让 lambda 跟着
-    // BindingExpression 一起活，target 被 GC 时 BindingExpression GC，handler 也 GC，
-    // PropertyChangedEventManager 内部的 WeakReference 失效，source 不再钉住 target。
-    // 这是 WPF 风格：source 用 weak event 持 target，避免长寿 VM 钉死短寿 UI。
-    private readonly EventHandler<PropertyChangedEventArgs> _sourcePcHandler;
-    private readonly EventHandler<PropertyChangedEventArgs> _converterPcHandler;
-    private readonly EventHandler<PropertyChangedEventArgs> _converterParamPcHandler;
-    private readonly EventHandler<PropertyChangedEventArgs> _intermediatePcHandler;
-    private readonly EventHandler<NotifyCollectionChangedEventArgs> _indexedCollectionChangedHandler;
+    // Weak event managers hold the delegates weakly. Keep one stable instance
+    // per subscription kind, but only create the ones this binding actually uses.
+    private EventHandler<PropertyChangedEventArgs>? _sourcePcHandler;
+    private EventHandler<PropertyChangedEventArgs>? _converterPcHandler;
+    private EventHandler<PropertyChangedEventArgs>? _converterParamPcHandler;
+    private EventHandler<PropertyChangedEventArgs>? _intermediatePcHandler;
+    private EventHandler<NotifyCollectionChangedEventArgs>? _indexedCollectionChangedHandler;
+
+    private EventHandler<PropertyChangedEventArgs> SourceHandler => _sourcePcHandler ??= OnSourcePropertyChanged;
+    private EventHandler<PropertyChangedEventArgs> ConverterHandler => _converterPcHandler ??= OnConverterPropertyChanged;
+    private EventHandler<PropertyChangedEventArgs> ParameterHandler => _converterParamPcHandler ??= OnConverterParameterPropertyChanged;
+    private EventHandler<PropertyChangedEventArgs> IntermediateHandler => _intermediatePcHandler ??= OnIntermediatePropertyChanged;
+    private EventHandler<NotifyCollectionChangedEventArgs> IndexedCollectionHandler => _indexedCollectionChangedHandler ??= OnIndexedCollectionChanged;
 
     /// <summary>
     /// Gets the parent binding.
@@ -1012,13 +1013,6 @@ public sealed class BindingExpression : BindingExpressionBase
         _binding = binding;
         if (binding.TemplateSourceProperty is not null)
             TargetValueLayer = DependencyObject.LayerValueSource.ParentTemplate;
-        // 方法组转换为 EventHandler<PropertyChangedEventArgs> —— 缓存稳定 delegate 实例
-        // 给 WeakEventManager 用，否则每次 += 创建新 delegate，-= 无法精准移除。
-        _sourcePcHandler = OnSourcePropertyChanged;
-        _converterPcHandler = OnConverterPropertyChanged;
-        _converterParamPcHandler = OnConverterParameterPropertyChanged;
-        _intermediatePcHandler = OnIntermediatePropertyChanged;
-        _indexedCollectionChangedHandler = OnIndexedCollectionChanged;
     }
 
     /// <inheritdoc />
@@ -1916,8 +1910,8 @@ public sealed class BindingExpression : BindingExpressionBase
             _sourceNotify = notify;
             // WeakEventManager：source 用弱引用持 handler，target 被 GC 时 BindingExpression
             // 跟着 GC，handler 引用自动失效；先 Remove 防重复订阅累积。
-            PropertyChangedEventManager.RemoveHandler(_sourceNotify, _sourcePcHandler, "");
-            PropertyChangedEventManager.AddHandler(_sourceNotify, _sourcePcHandler, "");
+            PropertyChangedEventManager.RemoveHandler(_sourceNotify, SourceHandler, "");
+            PropertyChangedEventManager.AddHandler(_sourceNotify, SourceHandler, "");
         }
 
         _dependencySourceSubscription?.Detach();
@@ -1930,8 +1924,7 @@ public sealed class BindingExpression : BindingExpressionBase
                 _binding.TemplateSourceProperty, TargetProperty);
             if (watchTemplateRadius || _binding.Path is { CachedParsedSegments.Length: > 0 })
             {
-                (_dependencySourceSubscription ??= new WeakDependencySourceSubscription(this)).Attach(depObj, watchTemplateRadius,
-                    followsDataContext: _binding.Source is null && string.IsNullOrEmpty(_binding.ElementName) && _binding.RelativeSource is null);
+                (_dependencySourceSubscription ??= new WeakDependencySourceSubscription(this)).Attach(depObj, watchTemplateRadius);
             }
         }
 
@@ -1974,7 +1967,7 @@ public sealed class BindingExpression : BindingExpressionBase
 
         if (_sourceNotify != null)
         {
-            PropertyChangedEventManager.RemoveHandler(_sourceNotify, _sourcePcHandler, "");
+            PropertyChangedEventManager.RemoveHandler(_sourceNotify, SourceHandler, "");
             _sourceNotify = null;
         }
 
@@ -2033,7 +2026,7 @@ public sealed class BindingExpression : BindingExpressionBase
             else if (converter is INotifyPropertyChanged convNpc)
             {
                 _converterNotify = convNpc;
-                PropertyChangedEventManager.AddHandler(convNpc, _converterPcHandler, "");
+                PropertyChangedEventManager.AddHandler(convNpc, ConverterHandler, "");
             }
         }
 
@@ -2048,7 +2041,7 @@ public sealed class BindingExpression : BindingExpressionBase
             else if (parameter is INotifyPropertyChanged paramNpc)
             {
                 _converterParamNotify = paramNpc;
-                PropertyChangedEventManager.AddHandler(paramNpc, _converterParamPcHandler, "");
+                PropertyChangedEventManager.AddHandler(paramNpc, ParameterHandler, "");
             }
         }
     }
@@ -2057,7 +2050,7 @@ public sealed class BindingExpression : BindingExpressionBase
     {
         if (_converterNotify != null)
         {
-            PropertyChangedEventManager.RemoveHandler(_converterNotify, _converterPcHandler, "");
+            PropertyChangedEventManager.RemoveHandler(_converterNotify, ConverterHandler, "");
             _converterNotify = null;
         }
 
@@ -2069,7 +2062,7 @@ public sealed class BindingExpression : BindingExpressionBase
 
         if (_converterParamNotify != null)
         {
-            PropertyChangedEventManager.RemoveHandler(_converterParamNotify, _converterParamPcHandler, "");
+            PropertyChangedEventManager.RemoveHandler(_converterParamNotify, ParameterHandler, "");
             _converterParamNotify = null;
         }
 
@@ -2107,6 +2100,9 @@ public sealed class BindingExpression : BindingExpressionBase
         UpdateTarget();
     }
 
+    internal static bool PruneDeadSourceHandler(Action<DependencyProperty, object?, object?> handler) =>
+        handler.Target is WeakDependencySourceSubscription subscription && subscription.ReleaseIfCollected();
+
     // The same expression follows many data items as its container is recycled.
     // Reuse its callbacks while keeping the source's reference to the binding weak.
     private sealed class WeakDependencySourceSubscription
@@ -2117,6 +2113,7 @@ public sealed class BindingExpression : BindingExpressionBase
         private DependencyObject? _source;
 
         public DependencyObject? Source => _source;
+        public DependencyProperty? IntermediateProperty { get; init; }
 
         public WeakDependencySourceSubscription(BindingExpression expression)
         {
@@ -2124,33 +2121,47 @@ public sealed class BindingExpression : BindingExpressionBase
             _propertyChanged = OnPropertyChanged;
         }
 
-        public void Attach(DependencyObject source, bool watchRadius, bool followsDataContext)
+        public void Attach(DependencyObject source, bool watchRadius)
         {
             _source = source;
-            if (followsDataContext)
-                source.AddBindingPropertyChangedHandler(_propertyChanged);
-            else
-                source.PropertyChangedInternal += _propertyChanged;
+            source.AddBindingPropertyChangedHandler(_propertyChanged);
             if (watchRadius)
                 source.CssCornerRadiusPresentationChanged += _radiusChanged ??= OnRadiusChanged;
         }
 
         public void Detach()
         {
-            if (_source is not { } source) return;
+            if (ReleaseSource() is { } source)
+                source.PropertyChangedInternal -= _propertyChanged;
+        }
+
+        // The owner is already compacting its property callbacks. Don't
+        // mutate that list again while it is being scanned.
+        public bool ReleaseIfCollected()
+        {
+            if (_expression.TryGetTarget(out _)) return false;
+            ReleaseSource();
+            return true;
+        }
+
+        private DependencyObject? ReleaseSource()
+        {
+            var source = _source;
             _source = null;
-            source.PropertyChangedInternal -= _propertyChanged;
-            if (_radiusChanged != null)
+            if (source != null && _radiusChanged != null)
                 source.CssCornerRadiusPresentationChanged -= _radiusChanged;
+            return source;
         }
 
         private void OnPropertyChanged(DependencyProperty property, object? oldValue, object? newValue)
         {
             if (_source == null) return;
-            if (_expression.TryGetTarget(out var expression))
-                expression.OnSourceDependencyPropertyChanged(property);
-            else
+            if (!_expression.TryGetTarget(out var expression))
                 Detach();
+            else if (IntermediateProperty is null)
+                expression.OnSourceDependencyPropertyChanged(property);
+            else if (property == IntermediateProperty)
+                expression.RefreshSourcePath();
         }
 
         private void OnRadiusChanged()
@@ -2167,22 +2178,22 @@ public sealed class BindingExpression : BindingExpressionBase
     {
         if (_intermediateDependencySubscriptions != null)
         {
-            foreach (var (source, _, handler) in _intermediateDependencySubscriptions)
-                source.PropertyChangedInternal -= handler;
+            foreach (var subscription in _intermediateDependencySubscriptions)
+                subscription.Detach();
             _intermediateDependencySubscriptions = null;
         }
         if (_intermediateSubscriptions != null)
         {
             foreach (var (notify, _, _) in _intermediateSubscriptions)
             {
-                PropertyChangedEventManager.RemoveHandler(notify, _intermediatePcHandler, "");
+                PropertyChangedEventManager.RemoveHandler(notify, IntermediateHandler, "");
             }
             _intermediateSubscriptions = null;
         }
         if (_indexedCollectionSubscriptions != null)
         {
             foreach (var collection in _indexedCollectionSubscriptions)
-                CollectionChangedEventManager.RemoveHandler(collection, _indexedCollectionChangedHandler);
+                CollectionChangedEventManager.RemoveHandler(collection, IndexedCollectionHandler);
             _indexedCollectionSubscriptions = null;
         }
     }
@@ -2217,20 +2228,14 @@ public sealed class BindingExpression : BindingExpressionBase
                 var property = _binding.Path.TryGetAttachedDependencyProperty(PropertyPath.BindingPropertyName(segments[i])) ??
                     DependencyProperty.FromName(current.GetType(), PropertyPath.BindingPropertyName(segments[i]));
                 if (property != null && _intermediateDependencySubscriptions?.Any(entry =>
-                    ReferenceEquals(entry.Source, dependencySource) && entry.Property == property) != true)
+                    ReferenceEquals(entry.Source, dependencySource) && entry.IntermediateProperty == property) != true)
                 {
-                    var weakExpression = new WeakReference<BindingExpression>(this);
-                    Action<DependencyProperty, object?, object?>? handler = null;
-                    handler = (changed, _, _) =>
+                    var subscription = new WeakDependencySourceSubscription(this)
                     {
-                        if (weakExpression.TryGetTarget(out var expression))
-                        {
-                            if (changed == property) expression.RefreshSourcePath();
-                        }
-                        else dependencySource.PropertyChangedInternal -= handler;
+                        IntermediateProperty = property
                     };
-                    dependencySource.AddBindingPropertyChangedHandler(handler);
-                    (_intermediateDependencySubscriptions ??= new()).Add((dependencySource, property, handler));
+                    subscription.Attach(dependencySource, watchRadius: false);
+                    (_intermediateDependencySubscriptions ??= new()).Add(subscription);
                 }
             }
             if (PropertyPath.TryGetIndexedSegment(segments[i], out var propertyName, out _))
@@ -2240,12 +2245,12 @@ public sealed class BindingExpression : BindingExpressionBase
                     break;
                 if (collection is INotifyCollectionChanged changed)
                 {
-                    CollectionChangedEventManager.AddHandler(changed, _indexedCollectionChangedHandler);
+                    CollectionChangedEventManager.AddHandler(changed, IndexedCollectionHandler);
                     (_indexedCollectionSubscriptions ??= new()).Add(changed);
                 }
                 else if (collection is INotifyPropertyChanged indexedNotify && !ReferenceEquals(indexedNotify, _sourceNotify))
                 {
-                    PropertyChangedEventManager.AddHandler(indexedNotify, _intermediatePcHandler, "");
+                    PropertyChangedEventManager.AddHandler(indexedNotify, IntermediateHandler, "");
                     (_intermediateSubscriptions ??= new()).Add((indexedNotify, "Item[]", false));
                 }
             }
@@ -2259,7 +2264,7 @@ public sealed class BindingExpression : BindingExpressionBase
             {
                 // Subscribe to this intermediate object for property changes
                 // (e.g., for path A.B.C, subscribe to A's value for "B" changes)
-                PropertyChangedEventManager.AddHandler(inpc, _intermediatePcHandler, "");
+                PropertyChangedEventManager.AddHandler(inpc, IntermediateHandler, "");
                 var nextSegment = segments[i + 1];
                 bool isFinalProperty = i + 1 == segments.Length - 1 &&
                     !PropertyPath.TryGetIndexedSegment(nextSegment, out _, out _);

@@ -31,6 +31,7 @@ class SoftwareEllipseMaskCache;
 class SoftwareTextMaskCache;
 class SoftwareTextCompositeCache;
 class SoftwareBackdropCache;
+struct SoftwareCoverageSpan;
 class SoftwareRoundedRectMaskCache;
 class SoftwareEllipticalRoundedRectMaskCache;
 class SoftwarePathRasterCache;
@@ -46,6 +47,8 @@ class X11SoftwarePresenter;
 // ============================================================================
 // Resource Classes
 // ============================================================================
+
+struct SoftwareGradientLut;
 
 struct SoftwareGradientRaster {
     int32_t x = 0;
@@ -79,8 +82,7 @@ public:
     // Encoded-sRGB wire values; interpolation mode is explicit. Legacy factories
     // retain the historical linear-light default.
     std::vector<JaliumGradientStop> stops;
-    std::vector<uint32_t> colorLut;
-    std::vector<float> alphaLut;
+    std::unique_ptr<SoftwareGradientLut> lut;
     SoftwareLinearGradientBrush(float sx, float sy, float ex, float ey,
                                 const JaliumGradientStop* s, uint32_t count,
                                 uint32_t spread);
@@ -95,6 +97,7 @@ public:
         float left, float top, float right, float bottom, float opacity, const float* deviceToBrush) const;
 
 private:
+    std::vector<JaliumGradientStop> linearStops_;
     mutable std::mutex rasterCacheMutex_;
     mutable std::vector<std::shared_ptr<SoftwareGradientRaster>> rasterCache_;
     mutable size_t rasterCacheBytes_ = 0;
@@ -106,8 +109,7 @@ public:
     uint32_t spreadMethod; // 0=Pad, 1=Repeat, 2=Reflect
     uint32_t colorInterpolationMode = 0;
     std::vector<JaliumGradientStop> stops;
-    std::vector<uint32_t> colorLut;
-    std::vector<float> alphaLut;
+    std::unique_ptr<SoftwareGradientLut> lut;
     SoftwareRadialGradientBrush(float cx, float cy, float rx, float ry,
                                  float ox, float oy,
                                  const JaliumGradientStop* s, uint32_t count,
@@ -125,6 +127,7 @@ public:
         float left, float top, float right, float bottom, float opacity, const float* deviceToBrush) const;
 
 private:
+    std::vector<JaliumGradientStop> linearStops_;
     mutable std::mutex rasterCacheMutex_;
     mutable std::vector<std::shared_ptr<SoftwareGradientRaster>> rasterCache_;
     mutable size_t rasterCacheBytes_ = 0;
@@ -180,9 +183,19 @@ public:
     }
 };
 
+// An integer subregion of the scaled image, before it is placed on screen.
+struct SoftwareBitmapRegion {
+    uint32_t x, y, width, height;
+
+    bool Contains(const SoftwareBitmapRegion& other) const {
+        return x <= other.x && y <= other.y &&
+            static_cast<uint64_t>(x) + width >= static_cast<uint64_t>(other.x) + other.width &&
+            static_cast<uint64_t>(y) + height >= static_cast<uint64_t>(other.y) + other.height;
+    }
+};
+
 struct SoftwareScaledBitmap {
-    uint32_t width = 0;
-    uint32_t height = 0;
+    SoftwareBitmapRegion region{};
     bool opaque = false;
     float destinationWidth = 0.0f;
     float destinationHeight = 0.0f;
@@ -223,7 +236,7 @@ public:
     std::shared_ptr<const SoftwareScaledBitmap> GetOrCreateScaled(
         uint32_t width, uint32_t height,
         float destinationWidth, float destinationHeight,
-        float phaseX, float phaseY, float opacity);
+        float phaseX, float phaseY, float opacity, SoftwareBitmapRegion visible);
     size_t ScaledCacheBytes() const;
     void ClearScaledCache();
 
@@ -744,6 +757,9 @@ private:
                      uint8_t& r, uint8_t& g, uint8_t& b, uint8_t& a) const;
     void CompositeSpan(int32_t y, int32_t x0, int32_t x1,
                        const PreparedPaint& paint, uint8_t coverage = 255);
+    void CompositeRoundedMask(const std::vector<SoftwareCoverageSpan>& spans,
+        int32_t maskX, int32_t maskY, int32_t px0, int32_t py0, int32_t px1, int32_t py1,
+        const PreparedPaint& paint);
     bool TightenToRectClip(int32_t& x0, int32_t& y0,
                            int32_t& x1, int32_t& y1) const;
     bool TightenSpanToRoundedClips(int32_t y, int32_t& x0, int32_t& x1) const;
@@ -855,6 +871,14 @@ private:
     float scaleY_ = 1.0f;
     bool fullInvalidation_ = true;
     bool hasDirtyRect_ = false;
+
+    // Damage belongs to the window. A layer captured during a partial
+    // repaint can be reused later at a different position and must be
+    // complete, including areas outside this frame's damage.
+    bool ShouldClipToDamage() const {
+        return !fullInvalidation_ && hasDirtyRect_ && retainedCaptureStack_.empty();
+    }
+
     int32_t dirtyLeft_ = 0;
     int32_t dirtyTop_ = 0;
     int32_t dirtyRight_ = 0;

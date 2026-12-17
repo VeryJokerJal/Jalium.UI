@@ -148,6 +148,13 @@ set_target_properties(${PROJECT_NAME} PROPERTIES
     DEBUG_POSTFIX ""
 )
 
+if(ANDROID AND JALIUM_PLATFORM_BUILD_TESTS)
+    add_executable(jalium.native.software.android.tests EXCLUDE_FROM_ALL
+        tests/software_android_tests.cpp)
+    target_link_libraries(jalium.native.software.android.tests PRIVATE
+        jalium.native.software jalium.native.core jalium.native.text android mediandk)
+endif()
+
 if(JALIUM_SOFTWARE_BUILD_TESTS AND UNIX AND NOT APPLE AND NOT ANDROID)
     if(TARGET jalium.native.platform)
         if(WAYLAND_CLIENT_FOUND)

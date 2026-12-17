@@ -457,9 +457,12 @@ bash eng/apple/run-gallery.sh Debug
 
 ### Android
 
-標準ヘルパーは **Windows NDK ホストツール**を使用します。Git Bash などの Bash 環境で実行してください。
+.NET SDK 10.0.300 のリリースビルドでは、[Activity の参照リーク修正](https://github.com/dotnet/android/pull/11112)を含むワークロードセット `10.0.302.1`（.NET for Android `36.1.69`）を使います。`36.1.53` で作成したアプリは修正済みのワークロードで再ビルドしてください。
+
+macOS、Linux、Windows（Git Bash）の Bash 環境で実行してください。ホストに対応する NDK ツールが選択され、Android プロジェクト用のライブラリが `src/native/out/android-package/` に配置されます。
 
 ```bash
+dotnet workload install android --version 10.0.302.1
 bash src/native/build-android.sh all
 ```
 

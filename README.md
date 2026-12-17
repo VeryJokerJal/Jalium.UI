@@ -457,9 +457,12 @@ The Gallery helper builds the native payload, runs its native checks, builds the
 
 ### Android
 
-The current canonical helper uses the **Windows NDK host tools** and a Bash environment such as Git Bash:
+For .NET SDK 10.0.300, the release build uses workload set `10.0.302.1` (.NET for Android `36.1.69`). It includes the [fix for retained Activity references](https://github.com/dotnet/android/pull/11112). Rebuild apps made with `36.1.53` using a fixed workload.
+
+Run the helper in Bash on macOS, Linux or Windows (Git Bash). It selects the host NDK tools and stages the libraries in `src/native/out/android-package/` for the Android projects.
 
 ```bash
+dotnet workload install android --version 10.0.302.1
 bash src/native/build-android.sh all
 ```
 

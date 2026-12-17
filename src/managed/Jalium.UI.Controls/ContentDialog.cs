@@ -556,12 +556,12 @@ public class ContentDialog : ContentControl
 
         if (e.OldValue is ICommand oldCommand)
         {
-            oldCommand.CanExecuteChanged -= dialog.OnButtonCommandCanExecuteChanged;
+            CanExecuteChangedEventManager.RemoveHandler(oldCommand, dialog.OnButtonCommandCanExecuteChanged);
         }
 
         if (e.NewValue is ICommand newCommand)
         {
-            newCommand.CanExecuteChanged += dialog.OnButtonCommandCanExecuteChanged;
+            CanExecuteChangedEventManager.AddHandler(newCommand, dialog.OnButtonCommandCanExecuteChanged);
         }
 
         dialog.UpdateButtonState();

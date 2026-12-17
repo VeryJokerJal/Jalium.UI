@@ -1291,6 +1291,17 @@ internal sealed partial class DispatcherCore : IDisposable
     private static readonly long s_inputDrainTicks = Stopwatch.Frequency * 6 / 1000;
     private static readonly long s_backloggedInputDrainTicks = Stopwatch.Frequency * 16 / 1000;
 
+    internal static long GetInputDrainBudgetTicks(int refreshRate, bool backlogged)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(refreshRate);
+        long frameTicks = Stopwatch.Frequency / refreshRate;
+        // Keep the existing 60 Hz input policy. At higher refresh rates, leave
+        // part of the frame for animation/render work even during pointer bursts.
+        return Math.Max(1, Math.Min(
+            backlogged ? s_backloggedInputDrainTicks : s_inputDrainTicks,
+            backlogged ? frameTicks : frameTicks / 2));
+    }
+
     /// <summary>
     /// Dispatches pending hardware/input messages (mouse, keyboard, touch/pointer)
     /// for this thread so they are not starved behind posted dispatcher wake
@@ -1327,7 +1338,8 @@ internal sealed partial class DispatcherCore : IDisposable
                 // Expensive wheel or pointer handlers can exhaust a frame before
                 // reaching the message count limit. Leave enough time for older
                 // input to catch up before yielding to queued dispatcher work.
-                long timeBudget = catchingUpOnInput ? s_backloggedInputDrainTicks : s_inputDrainTicks;
+                long timeBudget = GetInputDrainBudgetTicks(
+                    Jalium.UI.Media.CompositionTarget.TargetFrameRate, catchingUpOnInput);
                 if (Stopwatch.GetTimestamp() - start >= timeBudget)
                     break;
             }
@@ -1434,6 +1446,27 @@ internal sealed partial class DispatcherCore : IDisposable
     #endregion
 
     #region IDisposable
+
+    /// <summary>
+    /// Retire one application's queue while keeping the owning thread for a
+    /// replacement host. Ordinary dispatcher disposal stays terminal.
+    /// </summary>
+    internal void DisposeForHostRestart()
+    {
+        VerifyAccess();
+        ClearAsMainThread();
+        try
+        {
+            Dispose();
+        }
+        finally
+        {
+            // Shutdown handlers must still see the retiring dispatcher until
+            // Dispose has aborted its work and released all native wake handles.
+            if (ReferenceEquals(_currentDispatcher.Value, this))
+                _currentDispatcher.Value = null;
+        }
+    }
 
     public void Dispose()
     {

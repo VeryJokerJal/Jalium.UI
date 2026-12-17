@@ -1570,15 +1570,16 @@ public partial class Border : Decorator
 
     private void UpdateLiquidGlassMouseTracking(bool enabled)
     {
-        if (enabled && !_lgEventsWired)
+        Loaded -= OnLgDeferredLoaded;
+        Unloaded -= OnLgUnloaded;
+        if (enabled)
         {
-            if (!TryWireLgWindowTracking())
-            {
-                // Not in visual tree yet 閳?defer to Loaded
-                Loaded += OnLgDeferredLoaded;
-            }
+            // An unloaded page can be reused under another window.
+            Loaded += OnLgDeferredLoaded;
+            Unloaded += OnLgUnloaded;
+            if (IsLoaded) TryWireLgWindowTracking();
         }
-        else if (!enabled)
+        else
         {
             UnwireLgWindowTracking();
         }
@@ -1610,8 +1611,6 @@ public partial class Border : Decorator
 
     private void UnwireLgWindowTracking()
     {
-        Loaded -= OnLgDeferredLoaded;
-
         if (_lgTrackingWindow != null && _lgMouseMoveHandler != null)
         {
             _lgTrackingWindow.RemoveHandler(MouseMoveEvent, _lgMouseMoveHandler);
@@ -1624,14 +1623,16 @@ public partial class Border : Decorator
         }
         _lgEventsWired = false;
         _lgMouseOver = false;
+        ResetLgPress();
     }
 
     private void OnLgDeferredLoaded(object? sender, RoutedEventArgs e)
     {
-        Loaded -= OnLgDeferredLoaded;
         if (LiquidGlass)
             TryWireLgWindowTracking();
     }
+
+    private void OnLgUnloaded(object? sender, RoutedEventArgs e) => UnwireLgWindowTracking();
 
     private void OnLgWindowMouseMove(object sender, Input.MouseEventArgs e)
     {
@@ -1724,18 +1725,25 @@ public partial class Border : Decorator
                 _lgMouseDownHandler = null;
                 _lgMouseUpHandler = null;
             }
-            StopLgSpringTimer();
-            _lgSpringX = new SpringAxis { Position = 1.0, Target = 1.0 };
-            _lgSpringY = new SpringAxis { Position = 1.0, Target = 1.0 };
-            _lgSpringOffX = default;
-            _lgSpringOffY = default;
-            _lgPressed = false;
+            ResetLgPress();
         }
+    }
+
+    private void ResetLgPress()
+    {
+        bool release = _lgPressed && IsMouseCaptured;
+        StopLgSpringTimer();
+        _lgSpringX = new SpringAxis { Position = 1.0, Target = 1.0 };
+        _lgSpringY = new SpringAxis { Position = 1.0, Target = 1.0 };
+        _lgSpringOffX = default;
+        _lgSpringOffY = default;
+        _lgPressed = false;
+        if (release) ReleaseMouseCapture();
     }
 
     private void OnLgMouseDown(object sender, Input.MouseButtonEventArgs e)
     {
-        if (e.ChangedButton == MouseButton.Left)
+        if (LiquidGlass && e.ChangedButton == MouseButton.Left)
         {
             _lgPressed = true;
             _lgPressPoint = e.GetPosition(this);
@@ -1782,7 +1790,7 @@ public partial class Border : Decorator
     {
         if (_lgSpringSubscribed) return;
 
-        _lgLastTickTime = Environment.TickCount64;
+        _lgLastTickTime = Jalium.UI.Animation.AnimationManager.CurrentFrameTimestampOrNow;
         _lgSpringSubscribed = true;
         CompositionTarget.Rendering += OnLgSpringTick;
         CompositionTarget.Subscribe();
@@ -1800,11 +1808,12 @@ public partial class Border : Decorator
 
     private void OnLgSpringTick(object? sender, EventArgs e)
     {
-        long now = Environment.TickCount64;
-        double dt = (now - _lgLastTickTime) / 1000.0;
+        long now = Jalium.UI.Animation.AnimationManager.CurrentFrameTimestampOrNow;
+        if (now <= _lgLastTickTime) return;
+        // Bound the work after suspension while retaining sub-millisecond
+        // samples on high-refresh displays during normal interaction.
+        double dt = Math.Min(0.1, System.Diagnostics.Stopwatch.GetElapsedTime(_lgLastTickTime, now).TotalSeconds);
         _lgLastTickTime = now;
-
-        if (dt <= 0) return;
 
         double stiffness = _lgPressed ? LgPressStiffness : LgReleaseStiffness;
         // maxDisplacement=0.5 prevents scale spring from diverging beyond 鍗?.5 of target (0.5..1.5 range)

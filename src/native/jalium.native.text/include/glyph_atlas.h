@@ -8,6 +8,9 @@
 #include <unordered_map>
 #include <vector>
 #include <mutex>
+#ifdef __ANDROID__
+#include <span>
+#endif
 
 namespace jalium {
 
@@ -177,7 +180,13 @@ public:
     }
 
 private:
+#ifdef __ANDROID__
+    // A private, zero-filled mapping, owned for the lifetime of this atlas.
+    // The address and logical dimensions must stay stable for cached quads.
+    std::span<uint8_t> atlasPixels_;
+#else
     std::vector<uint8_t> atlasPixels_;
+#endif
 
     // Row-based packer state
     uint32_t packX_ = 0;

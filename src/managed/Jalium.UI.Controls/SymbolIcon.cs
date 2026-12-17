@@ -10,6 +10,7 @@ namespace Jalium.UI.Controls;
 [TemplatePart(Name = "PART_Glyph", Type = typeof(FontIcon))]
 public class SymbolIcon : IconElement
 {
+    internal const string SymbolFontFamily = "Segoe MDL2 Assets";
     private static readonly Lazy<bool> s_hasSymbolFont = new(IsSymbolFontAvailable);
     internal static bool HasNativeSymbolFont => s_hasSymbolFont.Value;
 
@@ -72,7 +73,18 @@ public class SymbolIcon : IconElement
     {
         try
         {
-            return NativeMethods.FontFamilyIsAvailable("Segoe MDL2 Assets") != 0;
+            int available = NativeMethods.FontFamilyIsAvailable(SymbolFontFamily);
+            if (available >= 0 || !OperatingSystem.IsAndroid())
+                return available != 0;
+
+            // Android reports unknown (-1) for system fonts. Its fallback
+            // fonts cannot substitute private-use MDL2 glyphs. Honor a copy
+            // registered by the app before the first icon is constructed.
+            nint font = NativeMethods.FontResourceAcquire(SymbolFontFamily);
+            if (font == 0)
+                return false;
+            NativeMethods.FontResourceRelease(font);
+            return true;
         }
         catch (DllNotFoundException)
         {

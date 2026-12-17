@@ -363,7 +363,11 @@ public:
 
     /// Batch consumption API used by vulkan_render_target.cpp.
     const std::vector<VkImpellerDrawBatch>& GetBatches() const { return batches_; }
-    void ClearBatches() { batches_.clear(); }
+    void ClearBatches() { batches_.clear(); sealedBatchCount_ = 0; }
+
+    // A span already recorded in the replay stream must stay immutable.
+    // Appending to its last batch would move new paths behind intervening draws.
+    size_t SealBatchesForReplay() noexcept { return sealedBatchCount_ = batches_.size(); }
 
     /// Push a batch and snapshot the current scissor + computed coverage AABB.
     /// Then try to COALESCE it into the previous batch when both are solid-fill
@@ -395,7 +399,7 @@ public:
 
         if (VkBatchMergeEnabled()
             && batch.pipelineType == 0 && batch.stencilContours.empty()
-            && !batches_.empty())
+            && batches_.size() > sealedBatchCount_)
         {
             auto& last = batches_.back();
             const bool scissorEq = (last.hasScissor == batch.hasScissor) &&
@@ -527,6 +531,7 @@ private:
     std::vector<float> flatPoints_;
 
     std::vector<VkImpellerDrawBatch> batches_;
+    size_t sealedBatchCount_ = 0;
     uint32_t encodedPathCount_ = 0;
 
     // ── Transform-independent local-space stroke MESH cache ──────────────────

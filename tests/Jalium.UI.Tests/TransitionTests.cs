@@ -5,6 +5,7 @@ using Jalium.UI.Input;
 using Jalium.UI.Markup;
 using Jalium.UI.Media;
 using Jalium.UI.Media.Animation;
+using Jalium.UI.Media.Rendering;
 using AnimationDuration = Jalium.UI.Duration;
 
 namespace Jalium.UI.Tests;
@@ -133,6 +134,40 @@ public class TransitionTests
 
         Assert.True(element.HasAutomaticTransition(TransitionElement.TestDoubleProperty));
         Assert.Equal(0.0, element.TestDouble);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DynamicResource_UsesInitialStyleOrTemplateValueThenTransitionsOnRefresh(bool template)
+    {
+        var element = new TransitionElement { TransitionProperty = "TestDouble" };
+        var host = new Border { Child = element };
+        var property = TransitionElement.TestDoubleProperty;
+        var layer = template ? DependencyObject.LayerValueSource.ParentTemplate : DependencyObject.LayerValueSource.StyleSetter;
+        try
+        {
+            element.Resources["Amount"] = 7.0;
+            DynamicResourceBindingOperations.SetDynamicResource(element, property, "Amount", layer);
+            Assert.Equal(7.0, element.TestDouble);
+            Assert.False(element.HasAutomaticTransition(property));
+
+            host.Measure(new Size(32, 32));
+            host.Arrange(new Rect(0, 0, 32, 32));
+            var recorder = new DrawingRecorder();
+            recorder.BindWholeFrame();
+            try { host.Render(recorder); }
+            finally { recorder.Commit().Release(); }
+            element.Resources["Amount"] = 12.0;
+            DynamicResourceBindingOperations.RefreshElement(element);
+            Assert.True(element.HasAutomaticTransition(property));
+            Assert.Equal(7.0, element.TestDouble);
+        }
+        finally
+        {
+            DynamicResourceBindingOperations.ClearDynamicResource(element, property, layer);
+            host.Child = null;
+        }
     }
 
     [Fact]

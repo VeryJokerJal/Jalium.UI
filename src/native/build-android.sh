@@ -15,14 +15,25 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-ANDROID_SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-${ANDROID_SDK:-$HOME/AppData/Local/Android/Sdk}}}"
+case "$(uname -s)" in
+    Darwin) DEFAULT_HOST=darwin-x86_64; DEFAULT_SDK="$HOME/Library/Android/sdk" ;;
+    Linux)  DEFAULT_HOST=linux-x86_64; DEFAULT_SDK="$HOME/Android/Sdk" ;;
+    *)      DEFAULT_HOST=windows-x86_64; DEFAULT_SDK="$HOME/AppData/Local/Android/Sdk" ;;
+esac
+ANDROID_SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-${ANDROID_SDK:-$DEFAULT_SDK}}}"
 TARGET_ABI="${1:-all}"
 ANDROID_API="${JALIUM_ANDROID_API:-24}"
 NDK_VERSION="${JALIUM_ANDROID_NDK_VERSION:-27.2.12479018}"
 NDK_DIR="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-$ANDROID_SDK/ndk/$NDK_VERSION}}"
-HOST_TAG="${JALIUM_ANDROID_NDK_HOST_TAG:-windows-x86_64}"
+HOST_TAG="${JALIUM_ANDROID_NDK_HOST_TAG:-$DEFAULT_HOST}"
+case "$HOST_TAG" in
+    windows-*) EXE=.exe ;;
+    *) EXE= ;;
+esac
 JOBS="${JALIUM_ANDROID_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}"
-ANDROID_PACKAGE_ROOT="$SCRIPT_DIR/../../samples/Jalium.UI.AndroidDemo/libs"
+# Keep the package independent of the tracked, historical sample libraries.
+# Jalium.UI.Android.csproj consumes this directory on every host.
+ANDROID_PACKAGE_ROOT="$SCRIPT_DIR/out/android-package"
 PACKAGE_STAMP="$ANDROID_PACKAGE_ROOT/.jalium-android-payload-complete"
 
 # Build provenance recorded into every payload stamp; the NuGet pack guard
@@ -84,8 +95,13 @@ fi
 echo "Using pinned NDK: $NDK_DIR ($ACTUAL_NDK_VERSION)"
 
 TOOLCHAIN="$NDK_DIR/build/cmake/android.toolchain.cmake"
-MAKE_PROGRAM="$NDK_DIR/prebuilt/$HOST_TAG/bin/make.exe"
-READELF="$NDK_DIR/toolchains/llvm/prebuilt/$HOST_TAG/bin/llvm-readelf.exe"
+MAKE_PROGRAM="$NDK_DIR/prebuilt/$HOST_TAG/bin/make$EXE"
+READELF="$NDK_DIR/toolchains/llvm/prebuilt/$HOST_TAG/bin/llvm-readelf$EXE"
+# GNU Make expands $(MAKE) unquoted in recursive rules. The NDK can live on
+# a volume whose name contains spaces, so prefer the system make in that case.
+if [[ "$MAKE_PROGRAM" == *" "* && -z "$EXE" ]] && command -v make >/dev/null; then
+    MAKE_PROGRAM="$(command -v make)"
+fi
 
 for required_tool in "$TOOLCHAIN" "$MAKE_PROGRAM" "$READELF"; do
     if [ ! -f "$required_tool" ]; then
@@ -100,10 +116,19 @@ done
 mkdir -p "$ANDROID_PACKAGE_ROOT"
 rm -f "$PACKAGE_STAMP" "$PACKAGE_STAMP.tmp"
 
-check_16k_alignment() {
+check_android_library() {
     local library="$1"
     local alignment
     local load_count=0
+    local dynamic
+
+    # The Android 8.1 linker can crash before the first JNI call for a
+    # library marked DF_1_GLOBAL. Catch it even on hosts testing newer APIs.
+    dynamic="$("$READELF" -dW "$library")" || return 1
+    if grep -Eq '\(FLAGS_1\).*[[:space:]]GLOBAL([[:space:]]|$)' <<< "$dynamic"; then
+        echo "ERROR: $library uses DF_1_GLOBAL, incompatible with Android 8.1 dlopen."
+        return 1
+    fi
 
     while IFS= read -r alignment; do
         load_count=$((load_count + 1))
@@ -163,6 +188,7 @@ build_abi() {
         -DCMAKE_BUILD_TYPE=Release \
         -DANDROID_STL=c++_shared \
         -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
+        -DJALIUM_PLATFORM_BUILD_TESTS="${JALIUM_ANDROID_BUILD_TESTS:-OFF}" \
         -DJALIUM_NATIVE_RID="$RID" \
         -DCMAKE_MAKE_PROGRAM="$MAKE_PROGRAM"
 
@@ -186,9 +212,9 @@ build_abi() {
             echo "ERROR: Complete-stamped payload is missing $NATIVE_OUTPUT_DIR/$library"
             exit 1
         fi
-        check_16k_alignment "$NATIVE_OUTPUT_DIR/$library"
+        check_android_library "$NATIVE_OUTPUT_DIR/$library"
     done
-    check_16k_alignment "$STL_SO"
+    check_android_library "$STL_SO"
 
     echo "=== Copying complete RID payload from $NATIVE_OUTPUT_DIR to $OUTPUT_DIR ==="
     rm -f "$OUTPUT_DIR"/libjalium.native.*.so "$OUTPUT_DIR/libc++_shared.so"
@@ -198,7 +224,7 @@ build_abi() {
     cp -v "$STL_SO" "$OUTPUT_DIR/libc++_shared.so"
 
     for library in "${EXPECTED_LIBRARIES[@]}" libc++_shared.so; do
-        check_16k_alignment "$OUTPUT_DIR/$library"
+        check_android_library "$OUTPUT_DIR/$library"
     done
 
     stamp_tmp="$OUTPUT_DIR/.jalium-native-complete.tmp"

@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using Jalium.UI.Animation;
 using Jalium.UI.Controls.Primitives;
 using Jalium.UI.Input;
 using Jalium.UI.Threading;
@@ -300,6 +302,10 @@ public partial class ToastNotificationItem : ContentControl
     private DispatcherTimer? _fadeTimer;
     private double _currentOpacity = 1.0;
     private bool _isFadingOut;
+    private long _fadeStartTimestamp;
+    private double _fadeStartOpacity;
+    private const double FadeInDurationMs = 200;
+    private const double FadeOutDurationMs = 160;
 
     #endregion
 
@@ -398,46 +404,55 @@ public partial class ToastNotificationItem : ContentControl
     {
         _isFadingOut = false;
         _currentOpacity = 0.0;
-
-        _fadeTimer?.Stop();
-        _fadeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
-        _fadeTimer.Tick += (s, e) =>
-        {
-            _currentOpacity += 0.08;
-            if (_currentOpacity >= 1.0)
-            {
-                _currentOpacity = 1.0;
-                _fadeTimer?.Stop();
-                _fadeTimer = null;
-            }
-            SetCurrentValue(OpacityProperty, _currentOpacity);
-            InvalidateVisual();
-        };
-        _fadeTimer.Start();
+        StartFadeTimer();
         SetCurrentValue(OpacityProperty, 0d);
     }
 
     private void StartFadeOut()
     {
         _isFadingOut = true;
+        StartFadeTimer();
+    }
 
-        _fadeTimer?.Stop();
-        _fadeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
-        _fadeTimer.Tick += (s, e) =>
+    private void StartFadeTimer()
+    {
+        StopFadeTimer();
+        _fadeStartOpacity = _currentOpacity;
+        _fadeStartTimestamp = AnimationManager.CurrentFrameTimestampOrNow;
+        _fadeTimer = new DispatcherTimer(TimeSpan.Zero, DispatcherPriority.Render,
+            OnFadeAnimationTick, Dispatcher);
+        _fadeTimer.Start();
+    }
+
+    private void OnFadeAnimationTick(object? sender, EventArgs e) =>
+        AdvanceFadeAnimation(Stopwatch.GetElapsedTime(_fadeStartTimestamp,
+            AnimationManager.CurrentFrameTimestampOrNow).TotalMilliseconds);
+
+    private void AdvanceFadeAnimation(double elapsedMs)
+    {
+        var timer = _fadeTimer;
+        if (timer is not { IsEnabled: true }) return;
+        bool fadingOut = _isFadingOut;
+        elapsedMs = Math.Max(0, elapsedMs);
+        // Preserve the fade speed when display cadence changes or frames are
+        // skipped. Counting opacity increments per callback makes high-Hz
+        // displays finish sooner and delayed frames stretch the animation.
+        _currentOpacity = fadingOut
+            ? Math.Max(0, _fadeStartOpacity - elapsedMs / FadeOutDurationMs)
+            : Math.Min(1, _fadeStartOpacity + elapsedMs / FadeInDurationMs);
+        SetCurrentValue(OpacityProperty, _currentOpacity);
+        InvalidateVisual();
+
+        if (!ReferenceEquals(timer, _fadeTimer)) return;
+        if (fadingOut ? _currentOpacity <= 0 : _currentOpacity >= 1)
         {
-            _currentOpacity -= 0.1;
-            if (_currentOpacity <= 0.0)
+            StopFadeTimer();
+            if (fadingOut)
             {
-                _currentOpacity = 0.0;
                 _isFadingOut = false;
-                _fadeTimer?.Stop();
-                _fadeTimer = null;
                 SetCurrentValue(IsOpenProperty, false);
             }
-            SetCurrentValue(OpacityProperty, _currentOpacity);
-            InvalidateVisual();
-        };
-        _fadeTimer.Start();
+        }
     }
 
     #endregion

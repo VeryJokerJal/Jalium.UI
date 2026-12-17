@@ -43,6 +43,11 @@ public:
 
     bool IsValid() const noexcept { return valid_; }
 
+    bool Matches(const ByteReader& table, uint16_t numGlyphs, bool isCff2) const noexcept {
+        return valid_ && cff_.Data() == table.Data() && cff_.Size() == table.Size() &&
+               numGlyphs_ == numGlyphs && isCff2_ == isCff2;
+    }
+
 private:
     bool     ParseCff2();
     void     ParseFdSelect(uint32_t off);      // formats 0/3 (CFF) and 4 (CFF2)

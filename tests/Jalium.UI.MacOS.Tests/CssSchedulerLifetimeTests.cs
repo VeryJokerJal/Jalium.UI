@@ -7,6 +7,62 @@ namespace Jalium.UI.Tests;
 [Collection("macOS Window globals")]
 public sealed class CssSchedulerLifetimeTests
 {
+    private sealed class CountingPanel : StackPanel
+    {
+        public int Walks { get; set; }
+
+        protected internal override System.Collections.IEnumerator LogicalChildren
+        {
+            get
+            {
+                Walks++;
+                return base.LogicalChildren;
+            }
+        }
+    }
+
+    [Fact]
+    public void FontInvalidationsCoalesceUntilTheNextRead()
+    {
+        var root = new CountingPanel();
+        Css.SetStyleSheet(root, "@font-face { font-family: Unused; src: local(Unused); }");
+        Assert.Empty(Css.GetFontLoadErrors(root));
+        root.Walks = 0;
+        var node = CssNode.Get(root);
+        for (int i = 0; i < 64; i++)
+            CssFontFaces.Invalidate(node);
+        Assert.Equal(0, root.Walks);
+        Assert.Empty(Css.GetFontLoadErrors(root));
+        Assert.Equal(1, root.Walks);
+        Assert.Empty(Css.GetFontLoadErrors(root));
+        Assert.Equal(1, root.Walks);
+    }
+
+    [Fact]
+    public void NestedDocumentWalkRetainsSiblingOrderAndRecoversAfterException()
+    {
+        var leaf = new Border();
+        var branch = new Border { Child = leaf };
+        var sibling = new Border();
+        var root = new StackPanel { Children = { branch, sibling } };
+        var node = CssNode.Get(root);
+        var visited = new List<DependencyObject>();
+        CssEvaluationScheduler.VisitSubtree(node, current =>
+        {
+            visited.Add(current.Target);
+            if (current.Target == branch)
+                Assert.Throws<InvalidOperationException>(() =>
+                    CssEvaluationScheduler.VisitSubtree(node, nested =>
+                    {
+                        if (nested.Target == leaf) throw new InvalidOperationException();
+                    }));
+        });
+        Assert.Equal(new DependencyObject[] { root, branch, leaf, sibling }, visited);
+        visited.Clear();
+        CssEvaluationScheduler.VisitSubtree(node, current => visited.Add(current.Target));
+        Assert.Equal(new DependencyObject[] { root, branch, leaf, sibling }, visited);
+    }
+
     [Theory]
     [InlineData(true)] [InlineData(false)]
     public void PendingInvalidationsDoNotOwnDetachedVisualsOrTheirData(bool subtree)
@@ -26,6 +82,32 @@ public sealed class CssSchedulerLifetimeTests
         GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
         CssEvaluationScheduler.FlushIfPending(root.Dispatcher); Assert.Equal(.75, child.Opacity);
         GC.KeepAlive(root); GC.KeepAlive(child);
+    }
+
+    [Fact]
+    public void NestedWalkReleasesTheSecondTreeEvenWhenItsCallbackThrows()
+    {
+        var weak = WalkNestedTree();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        Assert.False(weak.IsAlive);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference WalkNestedTree()
+    {
+        var outer = CssNode.Get(new Border());
+        var child = new Border();
+        var inner = CssNode.Get(new StackPanel { Children = { new Border(), child } });
+        CssEvaluationScheduler.VisitSubtree(outer, _ =>
+            Assert.Throws<InvalidOperationException>(() =>
+                CssEvaluationScheduler.VisitSubtree(inner, current =>
+                {
+                    if (current != inner)
+                        throw new InvalidOperationException();
+                })));
+        return new WeakReference(child);
     }
 
     [Fact]

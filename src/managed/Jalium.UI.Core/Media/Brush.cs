@@ -92,7 +92,7 @@ public abstract partial class Brush : Animatable, IFormattable
     string IFormattable.ToString(string? format, IFormatProvider? provider) => ToString(provider);
 
     /// <summary>
-    /// Adds a weak visual or document owner for in-place brush change invalidation. An owner can
+    /// Adds a weak visual, document or animation owner for in-place brush change invalidation. An owner can
     /// consume the same brush through multiple dependency properties, hence the reference count.
     /// </summary>
     internal void AddRenderOwner(DependencyObject owner)
@@ -196,6 +196,7 @@ public abstract partial class Brush : Animatable, IFormattable
     private static void InvalidateOwner(DependencyObject owner)
     {
         if (owner is UIElement visual) visual.InvalidateVisual();
+        else if (owner is BrushAnimation animation) animation.OnEndpointChanged();
         else if (owner is FrameworkContentElement content)
             Jalium.UI.Styling.CssDocumentConsumers.Invalidate(Jalium.UI.Styling.CssNode.Get(content));
     }

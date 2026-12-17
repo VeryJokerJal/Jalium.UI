@@ -5,6 +5,88 @@ namespace Jalium.UI.Tests;
 
 public class StyleTriggerPrecedenceTests
 {
+    [Theory]
+    [InlineData("condition", 2)]
+    [InlineData("multi", 2)]
+    [InlineData("setter", 1)]
+    [InlineData("trigger-setter", 1)]
+    public void RecreatedStylesReuseShadowPropertiesAcrossTargetsAndAfterRemoval(string kind, int slots)
+    {
+        var reused = new TriggerProbeElement();
+        DependencyProperty[]? first = null;
+        for (var i = 0; i < 32; i++)
+        {
+            var target = i % 2 == 0 ? reused : new TriggerProbeElement();
+            target.DataContext = new BindingProbe { Token = "current" };
+            target.SetValue(TriggerProbeElement.FlagProperty, true);
+            var style = new Style(typeof(TriggerProbeElement));
+            var token = TriggerProbeElement.TokenProperty;
+            static Binding BindToken() => new(nameof(BindingProbe.Token));
+            switch (kind)
+            {
+                case "condition":
+                    foreach (var value in new[] { "other", "current" })
+                    {
+                        var data = new DataTrigger { Binding = BindToken(), Value = value };
+                        data.Setters.Add(new Setter(token, value));
+                        style.Triggers.Add(data);
+                    }
+                    break;
+                case "multi":
+                    var multi = new MultiDataTrigger();
+                    multi.Conditions.Add(new Condition(BindToken(), "current"));
+                    multi.Conditions.Add(new Condition(BindToken(), "current"));
+                    multi.Setters.Add(new Setter(token, "current"));
+                    style.Triggers.Add(multi);
+                    break;
+                case "setter":
+                    style.Setters.Add(new Setter(token, BindToken()));
+                    break;
+                default:
+                    var trigger = new Trigger { Property = TriggerProbeElement.FlagProperty, Value = true };
+                    trigger.Setters.Add(new Setter(token, BindToken()));
+                    style.Triggers.Add(trigger);
+                    break;
+            }
+
+            target.Style = style;
+            Assert.Equal("current", target.GetValue(token));
+            var properties = target.GetBindingExpressionsInternal()
+                .Select(expression => expression.TargetProperty).OrderBy(p => p.GlobalIndex).ToArray();
+            Assert.Equal(slots, properties.Length);
+            first ??= properties;
+            Assert.Equal(first, properties);
+            target.Style = null;
+            Assert.Empty(target.GetBindingExpressionsInternal());
+            Assert.Equal("Default", target.GetValue(token));
+        }
+    }
+
+    [Fact]
+    public void OutOfOrderDetachCanReuseOneSlotWithoutDisturbingOtherConditions()
+    {
+        var target = new TriggerProbeElement { DataContext = new BindingProbe { Token = "a" } };
+        var first = new DataTrigger { Binding = new Binding("Token"), Value = "a" };
+        var other = new DataTrigger { Binding = new Binding("Token"), Value = "b" };
+        var replacement = new DataTrigger { Binding = new Binding("Token"), Value = "c" };
+        first.Attach(target);
+        var slot = Assert.Single(target.GetBindingExpressionsInternal()).TargetProperty;
+        other.Attach(target);
+        Assert.True(first.IsActiveForElement(target));
+        first.Detach(target);
+        replacement.Attach(target);
+        Assert.True(target.HasBindingInternal(slot));
+        target.DataContext = new BindingProbe { Token = "b" };
+        Assert.True(other.IsActiveForElement(target));
+        Assert.False(replacement.IsActiveForElement(target));
+        target.DataContext = new BindingProbe { Token = "c" };
+        Assert.False(other.IsActiveForElement(target));
+        Assert.True(replacement.IsActiveForElement(target));
+        other.Detach(target);
+        replacement.Detach(target);
+        Assert.Empty(target.GetBindingExpressionsInternal());
+    }
+
     [Fact]
     public void StyleTrigger_ShouldOverrideStyleSetter_AndRestoreOnDeactivate()
     {

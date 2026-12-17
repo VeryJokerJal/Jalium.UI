@@ -4,6 +4,7 @@ using Jalium.UI.Controls;
 using Jalium.UI.Controls.Primitives;
 using Jalium.UI.Controls.Themes;
 using Jalium.UI.Media;
+using Jalium.UI.Media.Rendering;
 
 namespace Jalium.UI.Tests;
 [Collection("Application")]
@@ -52,6 +53,56 @@ public class TextBoxThemeTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TextBox_TemplateBrushesAreVisibleOnFirstPaintAndTransitionOnLaterChanges(bool explicitStyle)
+    {
+        ResetApplicationState();
+        _ = new Application();
+        var host = new StackPanel();
+        try
+        {
+            var box = new TextBox();
+            if (explicitStyle)
+            {
+                box.Style = new Style(typeof(TextBox))
+                {
+                    Setters =
+                    {
+                        new Setter(Control.BackgroundProperty, new SolidColorBrush(Colors.Gray)),
+                        new Setter(Control.BorderBrushProperty, new SolidColorBrush(Colors.White))
+                    }
+                };
+            }
+            host.Children.Add(box);
+            host.Measure(new Size(320, 80));
+            host.Arrange(new Rect(0, 0, 320, 80));
+            var outer = Assert.IsType<Border>(box.FindName("OuterBorder"));
+            Assert.NotNull(box.Background);
+            Assert.NotNull(box.BorderBrush);
+            Assert.Same(box.Background, outer.Background);
+            Assert.Same(box.BorderBrush, outer.BorderBrush);
+            Assert.False(outer.HasAutomaticTransition(Border.BackgroundProperty));
+            Assert.False(outer.HasAutomaticTransition(Border.BorderBrushProperty));
+
+            var recorder = new DrawingRecorder();
+            recorder.BindWholeFrame();
+            try { host.Render(recorder); }
+            finally { recorder.Commit().Release(); }
+
+            box.Background = new SolidColorBrush(Colors.Red);
+            box.BorderBrush = new SolidColorBrush(Colors.Blue);
+            Assert.True(outer.HasAutomaticTransition(Border.BackgroundProperty));
+            Assert.True(outer.HasAutomaticTransition(Border.BorderBrushProperty));
+        }
+        finally
+        {
+            host.Children.Clear();
+            ResetApplicationState();
+        }
+    }
+
     [Fact]
     public void TextBox_InternalResolvers_ShouldUseThemeResources()
     {
@@ -86,16 +137,17 @@ public class TextBoxThemeTests
     [Fact]
     public void TextBoxBase_EditingMenuUsesThePublicThemeTemplate()
     {
-        // Clipboard access in a real editing menu requires an STA dispatcher.
+        // Clipboard access in a real Windows editing menu requires an STA dispatcher.
         Exception? failure = null;
         var thread = new Thread(() =>
         {
             try { VerifyEditingMenuTheme(); }
             catch (Exception ex) { failure = ex; }
         });
-        thread.SetApartmentState(ApartmentState.STA);
+        if (OperatingSystem.IsWindows())
+            thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
-        Assert.True(thread.Join(TimeSpan.FromSeconds(30)), "Editing menu STA thread did not complete.");
+        Assert.True(thread.Join(TimeSpan.FromSeconds(30)), "Editing menu thread did not complete.");
         if (failure is not null)
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }

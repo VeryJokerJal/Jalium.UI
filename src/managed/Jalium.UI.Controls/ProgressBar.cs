@@ -273,7 +273,7 @@ public class ProgressBar : Primitives.RangeBase
     {
         if (!IsIndeterminate) return;
 
-        if (!ShouldRunIndeterminateAnimation())
+        if (!ShouldRunIndeterminateAnimation(checkViewport: true))
         {
             StopIndeterminateAnimation();
             return;
@@ -437,6 +437,11 @@ public class ProgressBar : Primitives.RangeBase
     protected override void OnPostRender(DrawingContext drawingContext)
     {
         base.OnPostRender(drawingContext);
+        // Loaded can fire before a whole subtree reaches its window. The
+        // post-render hook also runs when a scroll replays cached commands.
+        if (!_isAnimationSubscribed && IsIndeterminate && ShouldRunIndeterminateAnimation(checkViewport: true))
+            StartIndeterminateAnimation();
+
         if (_indicatorBorder == null || (UsesCssBoxGeometry() && _trackElement is not Border))
             CssBorderAdornment.Draw(this, drawingContext, ref _cssBorderPainter);
     }
@@ -612,7 +617,7 @@ public class ProgressBar : Primitives.RangeBase
 
     private void UpdateIndeterminateAnimationState()
     {
-        if (ShouldRunIndeterminateAnimation())
+        if (ShouldRunIndeterminateAnimation(checkViewport: OperatingSystem.IsAndroid()))
         {
             StartIndeterminateAnimation();
             return;
@@ -624,26 +629,8 @@ public class ProgressBar : Primitives.RangeBase
         }
     }
 
-    private bool ShouldRunIndeterminateAnimation()
-    {
-        if (!IsIndeterminate || Visibility != Visibility.Visible)
-        {
-            return false;
-        }
-
-        Visual? current = this;
-        while (current != null)
-        {
-            if (current is IWindowHost)
-            {
-                return true;
-            }
-
-            current = current.VisualParent;
-        }
-
-        return false;
-    }
+    private bool ShouldRunIndeterminateAnimation(bool checkViewport)
+        => IsIndeterminate && Primitives.AnimationViewport.CanRender(this, checkViewport);
 
     private static new void OnVisualPropertyChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {

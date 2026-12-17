@@ -52,7 +52,11 @@ struct PushConstants
 };
 
 [[vk::push_constant]]
+#ifdef JALIUM_ANDROID_GLASS
+ConstantBuffer<PushConstants> gPushConstants;
+#else
 PushConstants gPushConstants;
+#endif
 
 struct PsInput
 {
@@ -60,6 +64,29 @@ struct PsInput
     float2 screenPos : TEXCOORD0;
 };
 
+#ifdef JALIUM_ANDROID_GLASS
+// The screen-space blur passes do the linear-light filtering once, before
+// refraction. Do not compile the nested 2D kernel into every dispersion tap.
+float4 sampleBlurred(float2 uv, float2 texelStep, float blurRadius)
+{
+    // Axis-aligned panels reuse the unused vertex corner field for a
+    // cropped source rect. Clamp to its valid texels, not stale backing space.
+    bool rotated = gPushConstants.geometryFlags.x > 0.5f;
+    float2 lo = rotated ? 0.5f * texelStep : gPushConstants.quadPoint23.xy;
+    float2 hi = rotated ? (gPushConstants.screenSize - 0.5f) * texelStep : gPushConstants.quadPoint23.zw;
+    float4 center = sourceTexture.SampleLevel(sourceSampler, clamp(uv, lo, hi), 0);
+    if (blurRadius <= 0.5f) return center;
+    // If allocating a scratch surface failed, retain a bounded softening
+    // filter on the original scene without needing another pipeline.
+    float2 d = texelStep * (min(blurRadius, 12.0f) / 3.0f);
+    float2 e = float2(d.x, -d.y);
+    return center * 0.5f + 0.125f * (
+        sourceTexture.SampleLevel(sourceSampler, clamp(uv + d, lo, hi), 0) +
+        sourceTexture.SampleLevel(sourceSampler, clamp(uv - d, lo, hi), 0) +
+        sourceTexture.SampleLevel(sourceSampler, clamp(uv + e, lo, hi), 0) +
+        sourceTexture.SampleLevel(sourceSampler, clamp(uv - e, lo, hi), 0));
+}
+#else
 // sRGB ↔ linear (must match D3D12 gaussian_blur.cs.hlsl). The captured scene is
 // stored in sRGB; averaging in sRGB perceptually DARKENS mixed dark/bright
 // regions. D3D12 pre-blurs in linear light, so we replicate that here or the
@@ -149,6 +176,7 @@ float4 sampleBlurred(float2 uv, float2 texelStep, float blurRadius)
     float4 cx1 = lerp(c01, c11, fr.x);
     return lerp(cx0, cx1, fr.y);
 }
+#endif
 
 // ── SDF functions (byte-for-byte with the D3D12 authority) ──────────────────
 float sdRoundedRect(float2 coord, float2 halfSize, float radius)
@@ -220,10 +248,8 @@ float neighborSdf(float2 pixelCoord, float4 nRect, float nRadius)
     return sdRoundedRect(pixelCoord - nCenter, nHalf, nr);
 }
 
-float evalCombinedSd(float2 pixelCoord, float2 center, float2 halfSize, float r,
-                     float shapeType, float shapeN)
+float combineNeighbors(float2 pixelCoord, float d)
 {
-    float d = sdShape(pixelCoord - center, halfSize, r, shapeType, shapeN);
     int nCount = (int)gPushConstants.shadowInfo23.y;
     float k = gPushConstants.fusionInfo.x;
     if (nCount > 0) d = smin(d, neighborSdf(pixelCoord, gPushConstants.n0Rect, gPushConstants.neighborRadii.x), k);
@@ -233,15 +259,33 @@ float evalCombinedSd(float2 pixelCoord, float2 center, float2 halfSize, float r,
     return d;
 }
 
+float evalCombinedSd(float2 pixelCoord, float2 center, float2 halfSize, float r,
+                     float shapeType, float shapeN)
+{
+    float d = sdShape(pixelCoord - center, halfSize, r, shapeType, shapeN);
+    return combineNeighbors(pixelCoord, d);
+}
+
 float2 gradCombinedSd(float2 pixelCoord, float2 center, float2 halfSize, float r,
                       float shapeType, float shapeN)
 {
+#ifdef JALIUM_ANDROID_GLASS
+    // Keep one copy of the distance function in the mobile shader. Inlining
+    // it at every offset makes pipeline creation stall on some Android drivers.
+    float2 g = 0;
+    [loop] for (int i = 0; i < 4; ++i) {
+        float2 axis = i < 2 ? float2(1, 0) : float2(0, 1);
+        float2 dir = (i & 1) ? -axis : axis;
+        g += dir * evalCombinedSd(pixelCoord + dir * 0.5f, center, halfSize, r, shapeType, shapeN);
+    }
+#else
     const float e = 0.5f;
     float dx = evalCombinedSd(pixelCoord + float2(e, 0), center, halfSize, r, shapeType, shapeN)
              - evalCombinedSd(pixelCoord - float2(e, 0), center, halfSize, r, shapeType, shapeN);
     float dy = evalCombinedSd(pixelCoord + float2(0, e), center, halfSize, r, shapeType, shapeN)
              - evalCombinedSd(pixelCoord - float2(0, e), center, halfSize, r, shapeType, shapeN);
     float2 g = float2(dx, dy);
+#endif
     float len = length(g);
     return len > 0.001f ? g / len : float2(0, 1);
 }
@@ -284,7 +328,9 @@ float4 UnclippedMain(PsInput input) : SV_Target
     const float fallbackFloor = saturate(gPushConstants.lightInfo.w);
 
     // Initialise the shared Gaussian kernel (used by sampleBlurred / *Texel).
+#ifndef JALIUM_ANDROID_GLASS
     setupBlur(blurRadius);
+#endif
 
     // Glass panel geometry (screen px).
     float2 glassCenter = rectXY + rectWH * 0.5f;
@@ -293,17 +339,10 @@ float4 UnclippedMain(PsInput input) : SV_Target
     float r = min(cornerRadius, min(halfSize.x, halfSize.y));
 
     // Combined SDF (self + neighbours via smooth min).
-    float sd;
-    float selfSd;
-    if (nCount > 0) {
-        sd = evalCombinedSd(pixelCoord, glassCenter, halfSize, r, shapeType, shapeN);
-        selfSd = sdShape(centered, halfSize, r, shapeType, shapeN);
-    } else {
-        sd = sdShape(centered, halfSize, r, shapeType, shapeN);
-        selfSd = sd;
-    }
+    float selfSd = sdShape(centered, halfSize, r, shapeType, shapeN);
+    float sd = combineNeighbors(pixelCoord, selfSd);
 
-    // Voronoi ownership for fused panels.
+    // Yield a shared pixel to the nearest neighbour.
     if (nCount > 0 && selfSd > 0.0f) {
         float minNSd = 1e10f;
         float2 closestNC = float2(0, 0);
@@ -326,12 +365,7 @@ float4 UnclippedMain(PsInput input) : SV_Target
     // ── OUTSIDE GLASS: outer shadow ──
     if (sd > aaW) {
         float2 shadowOff = float2(0.0f, 4.0f);
-        float sdShadow;
-        if (nCount > 0) {
-            sdShadow = evalCombinedSd(pixelCoord - shadowOff, glassCenter, halfSize, r, shapeType, shapeN);
-        } else {
-            sdShadow = sdShape(centered - shadowOff, halfSize, r, shapeType, shapeN);
-        }
+        float sdShadow = evalCombinedSd(pixelCoord - shadowOff, glassCenter, halfSize, r, shapeType, shapeN);
         float outerShadow = 0.0f;
         if (sdShadow > 0.0f) {
             outerShadow = smoothstep(24.0f, 0.0f, sdShadow) * 0.1f;
@@ -341,21 +375,39 @@ float4 UnclippedMain(PsInput input) : SV_Target
 
     float glassMask = 1.0f - smoothstep(-aaW, aaW, sd);
 
+    // Refraction and the highlight use the same normal. Evaluate it only
+    // once, and only near an edge.
+    float edgeDist = -sd;
+    float strokeCenter = 0.75f;
+    float blurSigma = 0.5f;
+    float strokeIntensity = exp(-((edgeDist - strokeCenter) * (edgeDist - strokeCenter)) / (2.0f * blurSigma * blurSigma));
+    float glowIntensity = exp(-(edgeDist * edgeDist) / 18.0f) * 0.15f;
+    float totalHighlight = strokeIntensity + glowIntensity;
+
+    float2 surfaceNormal = float2(0, 1);
+    if (-sd < refractionHeight || totalHighlight > 0.005f) {
+        float gradR = (nCount > 0 || shapeType > 0.5f) ? r
+            : min(r * 1.5f, min(halfSize.x, halfSize.y));
+#ifdef JALIUM_ANDROID_GLASS
+        surfaceNormal = gradCombinedSd(pixelCoord, glassCenter, halfSize, gradR, shapeType, shapeN);
+#else
+        surfaceNormal = nCount > 0
+            ? gradCombinedSd(pixelCoord, glassCenter, halfSize, gradR, shapeType, shapeN)
+            : normalize(gradShape(centered, halfSize, gradR, shapeType, shapeN));
+#endif
+    }
+
     // ── REFRACTION ──
     float4 refracted;
     float2 baseUV = pixelCoord * texelStep;
+#ifdef JALIUM_ANDROID_GLASS
+    if (gPushConstants.geometryFlags.x < 0.5f)
+        baseUV -= gPushConstants.quadPoint01.xy * texelStep;
+#endif
 
     if (-sd < refractionHeight) {
         float sdClamped = min(sd, 0.0f);
-        float2 grad;
-        if (nCount > 0) {
-            grad = gradCombinedSd(pixelCoord, glassCenter, halfSize, r, shapeType, shapeN);
-        } else {
-            float gradR = shapeType > 0.5f ? r
-                : min(r * 1.5f, min(halfSize.x, halfSize.y));
-            grad = normalize(gradShape(centered, halfSize, gradR, shapeType, shapeN));
-        }
-
+        float2 grad = surfaceNormal;
         float d = circleMap(1.0f - (-sdClamped) / refractionHeight) * (-refractionAmount);
 
         float2 normalizedCenter = centered / max(length(centered), 0.001f);
@@ -404,23 +456,8 @@ float4 UnclippedMain(PsInput input) : SV_Target
     refracted.rgb = lerp(refracted.rgb, tintRGB, tintOpacity);
 
     // ── HIGHLIGHT ──
-    float edgeDist = -sd;
-    float strokeCenter = 0.75f;
-    float blurSigma = 0.5f;
-    float strokeIntensity = exp(-((edgeDist - strokeCenter) * (edgeDist - strokeCenter)) / (2.0f * blurSigma * blurSigma));
-    float glowIntensity = exp(-(edgeDist * edgeDist) / 18.0f) * 0.15f;
-    float totalHighlight = strokeIntensity + glowIntensity;
-
     if (totalHighlight > 0.005f) {
-        float2 hlGrad;
-        if (nCount > 0) {
-            hlGrad = gradCombinedSd(pixelCoord, glassCenter, halfSize, r, shapeType, shapeN);
-        } else {
-            float gradR2 = shapeType > 0.5f ? r
-                : min(r * 1.5f, min(halfSize.x, halfSize.y));
-            hlGrad = normalize(gradShape(centered, halfSize, gradR2, shapeType, shapeN));
-        }
-
+        float2 hlGrad = surfaceNormal;
         float lightMod;
         if (lightPosX >= 0.0f) {
             float2 lightPos = float2(lightPosX, lightPosY);
@@ -455,13 +492,8 @@ float4 UnclippedMain(PsInput input) : SV_Target
     }
 
     // ── INNER SHADOW ──
-    float sdOffset;
-    if (nCount > 0) {
-        sdOffset = evalCombinedSd(pixelCoord + float2(0.0f, shadowOffset), glassCenter, halfSize, r, shapeType, shapeN);
-    } else {
-        float2 shOff = float2(0.0f, shadowOffset);
-        sdOffset = sdShape(centered + shOff, halfSize, r, shapeType, shapeN);
-    }
+    float sdOffset = evalCombinedSd(pixelCoord + float2(0, shadowOffset), glassCenter,
+                                    halfSize, r, shapeType, shapeN);
 
     float shIntensity = 0.0f;
     if (sdOffset > -shadowRadius) {

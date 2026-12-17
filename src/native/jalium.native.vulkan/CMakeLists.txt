@@ -27,6 +27,8 @@ if(WIN32)
 endif()
 
 set(HEADERS
+    include/vulkan_android_frame.h
+    include/vulkan_host_memory.h
     include/vulkan_backend.h
     include/vulkan_capabilities.h
     include/vulkan_graphics_constants.h
@@ -122,6 +124,27 @@ if(WIN32)
             ${CMAKE_DL_LIBS}
     )
 elseif(ANDROID)
+    # Keep the mobile shader in sync with the shared refraction code. The
+    # NDK ships glslc for the build host. A toolchain without shader-tools
+    # can still use the embedded shader with a pre-blurred input.
+    find_program(JALIUM_NDK_GLSLC NAMES glslc glslc.exe
+        PATHS "${ANDROID_NDK}/shader-tools/${ANDROID_HOST_TAG}"
+              "${CMAKE_ANDROID_NDK}/shader-tools/${CMAKE_ANDROID_NDK_TOOLCHAIN_HOST_TAG}"
+        NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    if(JALIUM_NDK_GLSLC)
+        set(glass_source "${CMAKE_CURRENT_SOURCE_DIR}/shaders/liquid_glass_quad.frag.hlsl")
+        set(glass_spv "${CMAKE_CURRENT_BINARY_DIR}/liquid_glass_android.inc")
+        add_custom_command(OUTPUT "${glass_spv}"
+            COMMAND "${JALIUM_NDK_GLSLC}" -O -x hlsl -fshader-stage=fragment
+                -DJALIUM_ANDROID_GLASS=1 -mfmt=c "${glass_source}" -o "${glass_spv}"
+            DEPENDS "${glass_source}"
+                ../jalium.native.core/shaders/elliptical_clip.hlsli
+                ../jalium.native.core/shaders/continuous_corner.hlsli
+            VERBATIM)
+        target_sources(${PROJECT_NAME} PRIVATE "${glass_spv}")
+        target_include_directories(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+        target_compile_definitions(${PROJECT_NAME} PRIVATE JALIUM_ANDROID_GLASS=1)
+    endif()
     target_link_libraries(${PROJECT_NAME}
         PRIVATE
             vulkan
@@ -148,6 +171,24 @@ set_target_properties(${PROJECT_NAME} PROPERTIES
     OUTPUT_NAME "jalium.native.vulkan"
     DEBUG_POSTFIX ""
 )
+
+if(JALIUM_VULKAN_BUILD_TESTS OR (ANDROID AND JALIUM_PLATFORM_BUILD_TESTS))
+    add_executable(jalium.native.vulkan.android-frame.tests
+        tests/vulkan_android_frame_tests.cpp)
+    target_include_directories(jalium.native.vulkan.android-frame.tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include ${JALIUM_VULKAN_INCLUDE_DIRS})
+    if(ANDROID)
+        target_link_libraries(jalium.native.vulkan.android-frame.tests PRIVATE
+            jalium.native.vulkan jalium.native.core android mediandk vulkan)
+    endif()
+    add_test(NAME jalium.native.vulkan.android-frame
+             COMMAND jalium.native.vulkan.android-frame.tests)
+    if(UNIX AND NOT APPLE)
+        add_executable(jalium.native.vulkan.text-cache.tests tests/vulkan_text_run_cache_tests.cpp)
+        target_include_directories(jalium.native.vulkan.text-cache.tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        add_test(NAME jalium.native.vulkan.text-cache COMMAND jalium.native.vulkan.text-cache.tests)
+    endif()
+endif()
 
 if(JALIUM_VULKAN_BUILD_TESTS OR
    ((JALIUM_TEXT_BUILD_TESTS OR JALIUM_PLATFORM_BUILD_TESTS) AND
@@ -254,10 +295,6 @@ if(JALIUM_VULKAN_BUILD_TESTS AND UNIX AND NOT APPLE AND NOT ANDROID)
         ${CMAKE_CURRENT_SOURCE_DIR}/../jalium.native.core/include)
     add_test(NAME jalium.native.vulkan.video-import
         COMMAND jalium.native.vulkan.video-import.tests)
-
-    add_executable(jalium.native.vulkan.text-cache.tests tests/vulkan_text_run_cache_tests.cpp)
-    target_include_directories(jalium.native.vulkan.text-cache.tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    add_test(NAME jalium.native.vulkan.text-cache COMMAND jalium.native.vulkan.text-cache.tests)
 
     add_executable(jalium.native.vulkan.render.tests tests/vulkan_render_tests.cpp)
     target_include_directories(jalium.native.vulkan.render.tests PRIVATE
