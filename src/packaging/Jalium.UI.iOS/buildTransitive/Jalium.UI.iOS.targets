@@ -1,0 +1,15 @@
+<Project>
+  <PropertyGroup>
+    <CollectAppManifestsDependsOn>$(CollectAppManifestsDependsOn);JaliumIOSAddHighRefreshRateManifest</CollectAppManifestsDependsOn>
+  </PropertyGroup>
+
+  <!-- Add the default in the consuming app, after its target platform has been
+       inferred. Keeping this out of library resources preserves Overwrite=false. -->
+  <Target Name="JaliumIOSAddHighRefreshRateManifest"
+          Condition="'$(TargetPlatformIdentifier)' == 'ios' and ('$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe' or '$(IsAppExtension)' == 'true')">
+    <ItemGroup>
+      <PartialAppManifest Include="$(MSBuildThisFileDirectory)Jalium.UI.iOS.HighRefreshRate.plist"
+                          Exclude="@(PartialAppManifest)" Overwrite="false" />
+    </ItemGroup>
+  </Target>
+</Project>

@@ -26,14 +26,7 @@ internal static class CssCounterStyles
         if (document.Dirty || document.Version != CssEngine.CascadeVersion)
         {
             var sheets = new List<CssStyleSheet>();
-            if (CssEngine.ApplicationStyleSheetsProvider?.Invoke() is { } application) sheets.AddRange(application);
-            var pending = new Stack<CssNode>(); var visited = new HashSet<CssNode>(); pending.Push(root);
-            while (pending.TryPop(out var node))
-            {
-                if (!visited.Add(node)) continue;
-                if (node.CssRuntimeState?.ScopedStyleSheets is { } scoped) sheets.AddRange(scoped);
-                foreach (var child in node.EnumerateChildren().Reverse()) pending.Push(child);
-            }
+            CssEvaluationScheduler.VisitStyleSheets(root, sheets.AddRange);
             document.Sheets = sheets.ToArray(); document.Dirty = false; document.Version = CssEngine.CascadeVersion;
         }
         var rules = new Dictionary<string, CssCounterStyleRule>(StringComparer.Ordinal);

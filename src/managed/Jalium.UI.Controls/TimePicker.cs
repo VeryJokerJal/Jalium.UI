@@ -113,6 +113,18 @@ public class TimePicker : Control
         UpdateDisplay();
     }
 
+    protected override bool ApplyTemplateCore()
+    {
+        if (TemplateRootInternal != null || IsDropDownOpen)
+            return base.ApplyTemplateCore();
+
+        // Bind the options and selected indices now. Leave the popup's list
+        // templates and item containers unbuilt until they're visible.
+        return WithDeferredStyleTemplates(
+            static control => control is ListBox { Name: "PART_HourList" or "PART_MinuteList" or "PART_PeriodList" },
+            base.ApplyTemplateCore);
+    }
+
     public override void OnApplyTemplate()
     {
         base.OnApplyTemplate();
@@ -183,6 +195,9 @@ public class TimePicker : Control
         if (!_hasPendingSelection) { SetPendingTime(SelectedTime ?? TimeSpan.Zero); _hasPendingSelection = true; }
         ApplyTemplate();
         if (_popup == null || _popup.IsOpen) return;
+        _hours?.ApplyTemplate();
+        _minutes?.ApplyTemplate();
+        _periods?.ApplyTemplate();
         _popup.SetCurrentValue(Popup.IsOpenProperty, true);
         if (_popup.IsOpen && _hours != null)
         {

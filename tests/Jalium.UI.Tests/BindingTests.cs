@@ -174,6 +174,79 @@ public class BindingTests
         return new WeakReference(target);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Binding_RebuildingTemplatesPrunesDeadCallbacksEvenWhenSourceNeverChanges(bool explicitSource)
+    {
+        var source = new TestFrameworkElement { Text = "Initial" };
+        var live = BindText(source, explicitSource);
+        var retired = WatchRetiredBinding(source, explicitSource);
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        Assert.False(retired.Target.IsAlive);
+
+        // No property change on the source to wake a dead weak subscription.
+        var more = Enumerable.Range(0, 96).Select(_ => BindText(source, explicitSource)).ToArray();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        Assert.False(retired.Callback.IsAlive);
+        source.Text = "Updated";
+        Assert.Equal("Updated", live.Text);
+        Assert.All(more, target => Assert.Equal("Updated", target.Text));
+    }
+
+    private static TestFrameworkElement BindText(TestFrameworkElement source, bool explicitSource)
+    {
+        var target = new TestFrameworkElement();
+        var binding = new Binding(nameof(TestFrameworkElement.Text)) { Mode = BindingMode.OneWay };
+        if (explicitSource) binding.Source = source;
+        else target.DataContext = source;
+        target.SetBinding(TestFrameworkElement.TextProperty, binding);
+        return target;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference Target, WeakReference Callback) WatchRetiredBinding(
+        TestFrameworkElement source, bool explicitSource)
+    {
+        var target = BindText(source, explicitSource);
+        var expression = target.GetBindingExpression(TestFrameworkElement.TextProperty);
+        var subscription = typeof(BindingExpression).GetField(
+            "_dependencySourceSubscription", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(expression);
+        Assert.NotNull(subscription);
+        return (new(target), new(subscription));
+    }
+
+    [Fact]
+    public void Binding_PrunesRetiredPathsWithoutLosingLiveIntermediateSubscriptions()
+    {
+        var child = new TestFrameworkElement { Text = "First" };
+        var source = new TestFrameworkElement { Child = child };
+        TestFrameworkElement BindPath()
+        {
+            var target = new TestFrameworkElement();
+            target.SetBinding(TestFrameworkElement.TextProperty, new Binding("Child.Text") { Source = source });
+            return target;
+        }
+
+        var retained = BindPath();
+        for (int i = 0; i < 96; ++i) BindPath();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        var additional = Enumerable.Range(0, 96).Select(_ => BindPath()).ToArray();
+        child.Text = "Updated";
+        Assert.Equal("Updated", retained.Text);
+        Assert.All(additional, target => Assert.Equal("Updated", target.Text));
+        source.Child = new TestFrameworkElement { Text = "Replacement" };
+        child.Text = "Former";
+        Assert.Equal("Replacement", retained.Text);
+        Assert.All(additional, target => Assert.Equal("Replacement", target.Text));
+    }
+
     [Fact]
     public void Binding_LostFocusCommitsToTheCurrentSourceAfterRebinding()
     {

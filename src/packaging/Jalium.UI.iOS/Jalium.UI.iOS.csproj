@@ -30,4 +30,8 @@
     <BundleResource Include="$(JaliumAppleNativeRoot)/slices/$(RuntimeIdentifier)/$(Configuration)/jalium_*.metallib" />
     <BundleResource Include="$(JaliumAppleNativeRoot)/slices/$(RuntimeIdentifier)/$(Configuration)/jalium_metal_manifest.json" />
   </ItemGroup>
+  <ItemGroup>
+    <None Update="buildTransitive/Jalium.UI.iOS.targets;buildTransitive/Jalium.UI.iOS.HighRefreshRate.plist"
+          Pack="true" PackagePath="buildTransitive/" />
+  </ItemGroup>
 </Project>

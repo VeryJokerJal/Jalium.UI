@@ -319,7 +319,7 @@ public partial class RibbonSplitButton : RibbonMenuButton, ICommandSource
 
         if (e.OldValue is ICommand oldCommand)
         {
-            oldCommand.CanExecuteChanged -= splitButton.OnCanExecuteChanged;
+            CanExecuteChangedEventManager.RemoveHandler(oldCommand, splitButton.OnCanExecuteChanged);
         }
 
         if (e.OldValue == null && e.NewValue is ICommand)
@@ -329,7 +329,7 @@ public partial class RibbonSplitButton : RibbonMenuButton, ICommandSource
 
         if (e.NewValue is ICommand newCommand)
         {
-            newCommand.CanExecuteChanged += splitButton.OnCanExecuteChanged;
+            CanExecuteChangedEventManager.AddHandler(newCommand, splitButton.OnCanExecuteChanged);
             splitButton.UpdateCanExecute();
         }
         else

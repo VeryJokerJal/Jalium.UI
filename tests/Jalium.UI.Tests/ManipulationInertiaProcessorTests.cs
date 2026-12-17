@@ -136,6 +136,84 @@ public class ManipulationInertiaProcessorTests
         Assert.Equal(0, completedCount);
     }
 
+    [Theory]
+    [InlineData(60)]
+    [InlineData(90)]
+    [InlineData(120)]
+    [InlineData(144)]
+    [InlineData(165)]
+    [InlineData(240)]
+    [InlineData(360)]
+    [InlineData(480)]
+    [InlineData(2000)]
+    public void FractionalFrameIntervals_PreserveElapsedTimeAndDistance(int refreshRate)
+    {
+        var target = new Border();
+        int deltaCount = 0;
+        target.AddHandler(UIElement.ManipulationDeltaEvent, new RoutedEventHandler((_, _) => deltaCount++));
+        var processor = new ManipulationInertiaProcessor(
+            target, Point.Zero, NewDelta(), Dispatcher.GetForCurrentThread());
+        Assert.True(processor.Start(new Vector(0.5, 0), 0, Vector.Zero,
+            new InertiaTranslationBehavior { DesiredDeceleration = 0 }, null, null));
+        try
+        {
+            for (int frame = 0; frame < refreshRate; frame++)
+                processor.TickForTesting(1000d / refreshRate);
+
+            Assert.Equal(refreshRate, deltaCount);
+            Assert.Equal(500d, processor.Cumulative.Translation.X, precision: 6);
+            Assert.True(processor.IsRunning);
+        }
+        finally { processor.Cancel(); }
+    }
+
+    [Fact]
+    public void DuplicateFrameTimestamp_DoesNotInventMotion()
+    {
+        var target = new Border();
+        int deltaCount = 0;
+        target.AddHandler(UIElement.ManipulationDeltaEvent, new RoutedEventHandler((_, _) => deltaCount++));
+        var processor = new ManipulationInertiaProcessor(
+            target, Point.Zero, NewDelta(), Dispatcher.GetForCurrentThread());
+        Assert.True(processor.Start(new Vector(0.5, 0), 0, Vector.Zero,
+            new InertiaTranslationBehavior { DesiredDeceleration = 0 }, null, null));
+        try
+        {
+            processor.TickForTesting(0);
+            Assert.Equal(0, deltaCount);
+            Assert.Equal(0d, processor.Cumulative.Translation.X);
+
+            processor.TickForTesting(0.25);
+            Assert.Equal(1, deltaCount);
+            Assert.Equal(0.125, processor.Cumulative.Translation.X, precision: 6);
+        }
+        finally { processor.Cancel(); }
+    }
+
+    [Fact]
+    public void LongFrameGap_FinishesAtStoppingDistanceWithoutCatchUpTicks()
+    {
+        var target = new Border();
+        int deltaCount = 0, completedCount = 0;
+        target.AddHandler(UIElement.ManipulationDeltaEvent, new RoutedEventHandler((_, _) => deltaCount++));
+        target.AddHandler(UIElement.ManipulationCompletedEvent, new RoutedEventHandler((_, _) => completedCount++));
+        var processor = new ManipulationInertiaProcessor(
+            target, Point.Zero, NewDelta(), Dispatcher.GetForCurrentThread());
+        Assert.True(processor.Start(new Vector(0.5, 0), 0, Vector.Zero,
+            new InertiaTranslationBehavior { DesiredDeceleration = 0.001 }, null, null));
+        try
+        {
+            processor.TickForTesting(5000);
+            processor.TickForTesting(5000);
+
+            Assert.False(processor.IsRunning);
+            Assert.Equal(125d, processor.Cumulative.Translation.X, precision: 6);
+            Assert.Equal(1, deltaCount);
+            Assert.Equal(1, completedCount);
+        }
+        finally { processor.Cancel(); }
+    }
+
     private static ManipulationDelta NewDelta() =>
         new() { Translation = Vector.Zero, Rotation = 0, Scale = new Vector(1, 1), Expansion = Vector.Zero };
 }

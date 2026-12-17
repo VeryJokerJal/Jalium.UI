@@ -289,7 +289,8 @@ jobs:
       - name: Install Android workload and pinned NDK
         shell: pwsh
         run: |
-          dotnet workload install android --version 10.0.300.2
+          # Android 36.1.69 fixes Activity JNI references retained across recreation.
+          dotnet workload install android --version 10.0.302.1
           if ($LASTEXITCODE -ne 0) { throw 'Android workload installation failed' }
           $sdkmanager = Join-Path $env:ANDROID_HOME 'cmdline-tools/latest/bin/sdkmanager.bat'
           $packages = Join-Path $env:RUNNER_TEMP 'android-sdk-packages.txt'

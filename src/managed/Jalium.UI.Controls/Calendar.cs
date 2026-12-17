@@ -420,6 +420,15 @@ public class Calendar : Control
 
 #endregion
 #region Template
+    // A closed DatePicker still needs the Calendar part for selection,
+    // range coercion and blackout dates, but not its 42 day cells. Explicit
+    // templates and standalone calendars keep their usual eager behavior.
+    protected override bool ShouldDeferTemplateApplication() => IsClosedPickerCalendar;
+
+    private bool IsClosedPickerCalendar =>
+        !IsLoaded && TemplatedParent is DatePicker { IsDropDownOpen: false, CalendarStyle: null }
+        && Name == "PART_Calendar" && !HasLocalValue(TemplateProperty);
+
     public override void OnApplyTemplate()
     {
         ReleaseCalendarItem();
@@ -724,6 +733,10 @@ public class Calendar : Control
     internal void RefreshCalendarView()
     {
         SetValue(CalendarItemForegroundPropertyKey, ResolveItemForeground());
+        // GoToState applies the template. A closed picker can synchronize
+        // its dates before the grid exists. OnApplyTemplate replays the state.
+        if (TemplateRootInternal is null && IsClosedPickerCalendar)
+            return;
         _calendarItem?.Refresh();
         VisualStateManager.GoToState(this, DisplayMode.ToString(), false);
         VisualStateManager.GoToState(this, IsEnabled ? "Normal" : "Disabled", false);

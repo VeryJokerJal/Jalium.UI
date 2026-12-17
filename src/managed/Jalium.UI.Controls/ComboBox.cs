@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using Jalium.UI.Animation;
 using Jalium.UI.Styling;
 using Jalium.UI.Controls.Primitives;
 using Jalium.UI.Input;
@@ -1373,14 +1375,14 @@ public class ComboBox : Selector
             popupChild.Opacity = 0;
             popupChild.RenderOffset = new Point(0, PopupSlideOffsetY);
 
-            var startTick = Environment.TickCount64;
-            _popupAnimTimer = new Threading.DispatcherTimer
+            var startTick = AnimationManager.CurrentFrameTimestampOrNow;
+            _popupAnimTimer = new Threading.DispatcherTimer(Threading.DispatcherPriority.Render, Dispatcher)
             {
-                Interval = TimeSpan.FromMilliseconds(Math.Max(1, CompositionTarget.FrameIntervalMs))
+                Interval = TimeSpan.Zero
             };
             _popupAnimTimer.Tick += (_, _) =>
             {
-                var elapsed = Environment.TickCount64 - startTick;
+                var elapsed = Stopwatch.GetElapsedTime(startTick, AnimationManager.CurrentFrameTimestampOrNow).TotalMilliseconds;
                 var progress = Math.Clamp(elapsed / PopupOpenDurationMs, 0.0, 1.0);
                 var eased = s_popupOpenEase.Ease(progress);
 
@@ -1410,15 +1412,15 @@ public class ComboBox : Selector
         {
             var startOpacity = popupChild.Opacity;
             var startOffsetY = popupChild.RenderOffset.Y;
-            var startTick = Environment.TickCount64;
+            var startTick = AnimationManager.CurrentFrameTimestampOrNow;
 
-            _popupAnimTimer = new Threading.DispatcherTimer
+            _popupAnimTimer = new Threading.DispatcherTimer(Threading.DispatcherPriority.Render, Dispatcher)
             {
-                Interval = TimeSpan.FromMilliseconds(Math.Max(1, CompositionTarget.FrameIntervalMs))
+                Interval = TimeSpan.Zero
             };
             _popupAnimTimer.Tick += (_, _) =>
             {
-                var elapsed = Environment.TickCount64 - startTick;
+                var elapsed = Stopwatch.GetElapsedTime(startTick, AnimationManager.CurrentFrameTimestampOrNow).TotalMilliseconds;
                 var progress = Math.Clamp(elapsed / PopupCloseDurationMs, 0.0, 1.0);
                 var eased = s_popupCloseEase.Ease(progress);
 
@@ -1509,14 +1511,14 @@ public class ComboBox : Selector
             return;
         }
 
-        var startTick = Environment.TickCount64;
-        _arrowAnimTimer = new Threading.DispatcherTimer
+        var startTick = AnimationManager.CurrentFrameTimestampOrNow;
+        _arrowAnimTimer = new Threading.DispatcherTimer(Threading.DispatcherPriority.Render, Dispatcher)
         {
-            Interval = TimeSpan.FromMilliseconds(Math.Max(1, CompositionTarget.FrameIntervalMs))
+            Interval = TimeSpan.Zero
         };
         _arrowAnimTimer.Tick += (_, _) =>
         {
-            var elapsed = Environment.TickCount64 - startTick;
+            var elapsed = Stopwatch.GetElapsedTime(startTick, AnimationManager.CurrentFrameTimestampOrNow).TotalMilliseconds;
             var progress = Math.Clamp(elapsed / ArrowFlipDurationMs, 0.0, 1.0);
             var eased = s_arrowFlipEase.Ease(progress);
             ApplyArrowAngle(fromAngle + (toAngle - fromAngle) * eased);

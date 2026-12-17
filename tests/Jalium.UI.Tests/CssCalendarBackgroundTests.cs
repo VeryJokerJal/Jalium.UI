@@ -70,9 +70,12 @@ public class CssCalendarBackgroundTests
 
     private static Calendar CreateCalendar()
     {
-        Jalium.UI.Markup.ThemeLoader.Initialize(); using var stream = new MemoryStream();
+        Jalium.UI.Markup.ThemeLoader.Initialize();
+        using var stream = new MemoryStream();
         var themes = Jalium.UI.Controls.Themes.ThemeManager.XamlLoader!(stream, "Themes/Generic.jalxaml", typeof(Control).Assembly)!;
-        Jalium.UI.Controls.Themes.ThemeManager.RegisterControlThemes(themes);
+        // Register the calendar styles on this dispatcher. Publishing the entire
+        // deferred dictionary also binds unrelated controls in later tests to it.
+        DatePickerTemplateTestHelper.Register(themes);
         return new Calendar { Style = (Style)themes[typeof(Calendar)] };
     }
 

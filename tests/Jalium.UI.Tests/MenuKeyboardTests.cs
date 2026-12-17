@@ -1,6 +1,7 @@
 using System.Reflection;
 using Jalium.UI;
 using Jalium.UI.Controls;
+using Jalium.UI.Controls.Primitives;
 using Jalium.UI.Controls.Themes;
 using Jalium.UI.Input;
 using Jalium.UI.Media;
@@ -9,6 +10,42 @@ namespace Jalium.UI.Tests;
 [Collection("Application")]
 public class MenuKeyboardTests
 {
+    [Fact]
+    public void MenuItem_TouchThenDownAndEscape_ShouldStayInTheMenu()
+    {
+        ResetInputState();
+        const int pointerId = 271;
+        var menu = LegacyMenuTemplateTestHelper.Apply(new Menu());
+        var file = LegacyMenuTemplateTestHelper.Apply(new MenuItem { Header = "File" });
+        var open = new MenuItem { Header = "Open" };
+        file.Items.Add(open);
+        menu.Items.Add(file);
+        ArrangeRoot(menu);
+        try
+        {
+            var touch = Touch.RegisterTouchPoint(pointerId, new Point(5, 5), file);
+            file.RaiseEvent(new TouchEventArgs(touch, 0) { RoutedEvent = UIElement.TouchDownEvent, Source = file });
+            Assert.True(file.IsSubmenuOpen);
+            Assert.Same(file, Keyboard.FocusedElement);
+
+            // A headless popup has no window to attach its overlay. Supply the
+            // same bridge that keyboard routing follows back to the owner.
+            var popup = Assert.IsType<Popup>(file.GetTemplateChild("PART_Popup"));
+            _ = new PopupRoot(popup, Assert.IsAssignableFrom<UIElement>(popup.Child), isLightDismiss: true);
+            file.RaiseEvent(new KeyEventArgs(UIElement.KeyDownEvent, Key.Down, ModifierKeys.None, true, false, 1));
+            Assert.Same(open, Keyboard.FocusedElement);
+            open.RaiseEvent(new KeyEventArgs(UIElement.KeyDownEvent, Key.Escape, ModifierKeys.None, true, false, 2));
+            Assert.False(file.IsSubmenuOpen);
+            Assert.Same(file, Keyboard.FocusedElement);
+        }
+        finally
+        {
+            Touch.UnregisterTouchPoint(pointerId);
+            file.IsSubmenuOpen = false;
+            ResetInputState();
+        }
+    }
+
     [Fact]
     public void MenuBarItem_RightArrow_ShouldMoveFocusToSibling()
     {

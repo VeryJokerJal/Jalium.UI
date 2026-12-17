@@ -260,7 +260,7 @@ public class ToggleSwitch : Control
     private void StartSpringAnimation()
     {
         if (_springSubscribed) return;
-        _lastTickTime = Environment.TickCount64;
+        _lastTickTime = Jalium.UI.Animation.AnimationManager.CurrentFrameTimestampOrNow;
         _springSubscribed = true;
         CompositionTarget.Rendering += OnSpringTick;
         CompositionTarget.Subscribe();
@@ -276,11 +276,12 @@ public class ToggleSwitch : Control
 
     private void OnSpringTick(object? sender, EventArgs e)
     {
-        long now = Environment.TickCount64;
-        double dt = (now - _lastTickTime) / 1000.0;
+        long now = Jalium.UI.Animation.AnimationManager.CurrentFrameTimestampOrNow;
+        if (now <= _lastTickTime) return;
+        // A resumed window must not run thousands of 4ms physics substeps to
+        // replay time spent suspended. Preserve a bounded, smooth resume step.
+        double dt = Math.Min(0.1, System.Diagnostics.Stopwatch.GetElapsedTime(_lastTickTime, now).TotalSeconds);
         _lastTickTime = now;
-
-        if (dt <= 0) return;
 
         bool posSettled = _positionSpring.Step(dt, PositionStiffness, PositionDamping);
         bool wSettled = _thumbWidthSpring.Step(dt, SizeStiffness, SizeDamping);

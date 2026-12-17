@@ -42,6 +42,9 @@ internal sealed class TemplateBindingExpression : BindingExpressionBase
 
     private readonly TemplateBinding _binding;
     private FrameworkElement? _templatedParent;
+    private Action<DependencyProperty, object?, object?>? _parentChanged;
+    private bool _listensForRadius;
+    private bool _listensForBorder;
 
     public TemplateBindingExpression(TemplateBinding binding, DependencyObject target, DependencyProperty targetProperty)
         : base(binding, target, targetProperty)
@@ -67,10 +70,14 @@ internal sealed class TemplateBindingExpression : BindingExpressionBase
         AttachToBindingGroup();
 
         // Subscribe to property changes on the templated parent
-        _templatedParent.PropertyChangedInternal += OnTemplatedParentPropertyChanged;
-        if (Styling.CssBorderRadiusProperties.IsTemplateRadiusBinding(_binding.Property, TargetProperty))
+        _templatedParent.AddBindingPropertyChangedHandler(_parentChanged ??= OnTemplatedParentPropertyChanged);
+        // The public binding can change after activation. Remember which
+        // subscriptions to remove without creating delegates for unrelated DPs.
+        _listensForRadius = Styling.CssBorderRadiusProperties.IsTemplateRadiusBinding(_binding.Property, TargetProperty);
+        _listensForBorder = IsCssBorderBinding();
+        if (_listensForRadius)
             _templatedParent.CssCornerRadiusPresentationChanged += TransferCssRadius;
-        if (IsCssBorderBinding())
+        if (_listensForBorder)
             _templatedParent.CssBorderPresentationChanged += TransferCssBorder;
 
         // Initial value transfer
@@ -87,9 +94,11 @@ internal sealed class TemplateBindingExpression : BindingExpressionBase
 
         if (_templatedParent != null)
         {
-            _templatedParent.PropertyChangedInternal -= OnTemplatedParentPropertyChanged;
-            _templatedParent.CssCornerRadiusPresentationChanged -= TransferCssRadius;
-            _templatedParent.CssBorderPresentationChanged -= TransferCssBorder;
+            _templatedParent.PropertyChangedInternal -= _parentChanged;
+            if (_listensForRadius)
+                _templatedParent.CssCornerRadiusPresentationChanged -= TransferCssRadius;
+            if (_listensForBorder)
+                _templatedParent.CssBorderPresentationChanged -= TransferCssBorder;
             _templatedParent = null;
         }
 

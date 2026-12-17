@@ -57,7 +57,7 @@ public sealed class RenderContext : IDisposable
     private static bool _currentHasExplicitConfiguration;
     private nint _handle;
     private int _bitmapCacheCapacity = 192;
-    private long _bitmapCacheByteBudget = 256L * 1024 * 1024;
+    private long _bitmapCacheByteBudget = (OperatingSystem.IsAndroid() ? 24L : 256L) * 1024 * 1024;
     // 0 = usable, 1 = disposal requested.  A requested context can retain its
     // native handle while backend-bound resources are still pinned; the final
     // pin release performs the physical native teardown.
@@ -617,7 +617,8 @@ public sealed class RenderContext : IDisposable
     }
 
     /// <summary>
-    /// Estimated native bitmap byte budget per drawing context (default 256 MiB).
+    /// Estimated native bitmap byte budget per drawing context (default 24 MiB
+    /// on Android, 256 MiB on other platforms).
     /// Only entries not used by the current frame can be evicted to meet it.
     /// </summary>
     public long BitmapCacheByteBudget

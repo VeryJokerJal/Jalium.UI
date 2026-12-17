@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Reflection;
 using Jalium.UI.Controls;
 using Jalium.UI.Controls.Primitives;
+using Jalium.UI.Input;
 using Jalium.UI.Media;
 using Calendar = Jalium.UI.Controls.Calendar;
 
@@ -167,6 +168,47 @@ public sealed class CalendarDatePickerParityTests
         Assert.Equal(CultureInfo.CurrentCulture.DateTimeFormat.FirstDayOfWeek, new Calendar().FirstDayOfWeek);
         Assert.Equal(CultureInfo.CurrentCulture.DateTimeFormat.FirstDayOfWeek, new DatePicker().FirstDayOfWeek);
         Assert.Equal(RoutingStrategy.Direct, DatePicker.SelectedDateChangedEvent.RoutingStrategy);
+    }
+
+    [Fact]
+    public void DatePicker_ClosedPopupDefersTheDayGridUntilFirstKeyboardOpen()
+    {
+        var selected = new DateTime(2026, 7, 12);
+        var picker = new DatePicker { FirstDayOfWeek = DayOfWeek.Monday };
+        DatePickerTemplateTestHelper.Apply(picker);
+        var calendar = Assert.IsType<Calendar>(picker.FindName("PART_Calendar"));
+        picker.SelectedDate = selected;
+        picker.DisplayDate = selected;
+        picker.BlackoutDates.Add(new CalendarDateRange(selected.AddDays(1)));
+
+        Assert.Equal(selected, calendar.SelectedDate);
+        Assert.True(calendar.BlackoutDates.Contains(selected.AddDays(1)));
+        Assert.Null(calendar.FindName("PART_CalendarItem"));
+
+        var opened = 0;
+        picker.CalendarOpened += (_, _) =>
+        {
+            Assert.IsType<CalendarItem>(calendar.FindName("PART_CalendarItem"));
+            opened++;
+        };
+        void KeyDown(Key key, ModifierKeys modifiers = ModifierKeys.None) =>
+            picker.RaiseEvent(new KeyEventArgs(UIElement.KeyDownEvent, key, modifiers,
+                isDown: true, isRepeat: false, timestamp: 0));
+
+        KeyDown(Key.Down, ModifierKeys.Alt);
+        Assert.True(picker.IsDropDownOpen);
+        var item = Assert.IsType<CalendarItem>(calendar.FindName("PART_CalendarItem"));
+        Assert.Equal(42, item.DayItems.Count);
+        Assert.Contains(item.DayItems, d => d.Date == selected && d.IsSelected);
+        Assert.Contains(item.DayItems, d => d.Date == selected.AddDays(1) && d.IsBlackedOut && !d.IsEnabled);
+        KeyDown(Key.Escape);
+        Assert.False(picker.IsDropDownOpen);
+        picker.SelectedDate = selected.AddDays(2);
+        KeyDown(Key.Space);
+        Assert.Equal(2, opened);
+        Assert.Same(item, calendar.FindName("PART_CalendarItem"));
+        Assert.Contains(item.DayItems, d => d.Date == selected.AddDays(2) && d.IsSelected);
+        picker.IsDropDownOpen = false;
     }
 
     [Fact]

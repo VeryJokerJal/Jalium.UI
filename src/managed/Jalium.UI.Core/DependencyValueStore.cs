@@ -387,7 +387,16 @@ internal sealed class DependencyValueStore
     internal KeyValuePair<DependencyProperty, object?>[] SnapshotLayer(Layer layer)
     {
         var mask = ToMask(layer);
-        var result = new List<KeyValuePair<DependencyProperty, object?>>();
+        // Promotion can run user callbacks, so callers still need a stable
+        // snapshot. Count only this layer and allocate its final array once.
+        int count = 0;
+        for (int i = 0; i < _count; i++)
+            if ((GetEntry(i).Mask & mask) != 0)
+                count++;
+        if (count == 0) return [];
+
+        var result = new KeyValuePair<DependencyProperty, object?>[count];
+        int index = 0;
         for (var i = 0; i < _count; i++)
         {
             ref readonly var entry = ref GetEntry(i);
@@ -398,10 +407,10 @@ internal sealed class DependencyValueStore
             object? value = values is null
                 ? entry.EffectiveValue
                 : GetLayerValue(values, layer);
-            result.Add(new KeyValuePair<DependencyProperty, object?>(entry.Property, value));
+            result[index++] = new(entry.Property, value);
         }
 
-        return result.ToArray();
+        return result;
     }
 
     internal EffectivePropertySnapshot SnapshotEffectiveProperties()

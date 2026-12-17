@@ -537,12 +537,12 @@ public abstract class ButtonBase : ContentControl, ICommandSource
 
         if (e.OldValue is ICommand oldCommand)
         {
-            oldCommand.CanExecuteChanged -= button.OnCanExecuteChanged;
+            CanExecuteChangedEventManager.RemoveHandler(oldCommand, button.OnCanExecuteChanged);
         }
 
         if (e.NewValue is ICommand newCommand)
         {
-            newCommand.CanExecuteChanged += button.OnCanExecuteChanged;
+            CanExecuteChangedEventManager.AddHandler(newCommand, button.OnCanExecuteChanged);
         }
 
         button.UpdateCanExecute();

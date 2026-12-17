@@ -68,6 +68,7 @@ struct SelfHostedTextRunEntry {
     float   bitmapOffsetY = 0.0f;
     float   layoutOriginY = 0.0f;
     size_t  bytes = 0;
+    uint64_t lastFrame = 0;
     // The run produces nothing to draw (no quads / degenerate box); cached so
     // the shaping is not repeated every frame either.
     bool    empty = true;
@@ -89,6 +90,7 @@ public:
             return nullptr;   // hash collision: treat as a miss (the insert replaces it)
         }
         lru_.splice(lru_.begin(), lru_, e.lruIt);   // most-recently-used first
+        e.lastFrame = frame_;
         return &e;
     }
 
@@ -111,13 +113,22 @@ public:
         }
         entry.text.assign(text, text + key.textLength);
         entry.bytes = bytes;
+        entry.lastFrame = frame_;
         lru_.push_front(key);
         entry.lruIt = lru_.begin();
         bytes_ += entry.bytes;
         auto [it, inserted] = map_.emplace(key, std::move(entry));
         (void)inserted;
-        Trim();
+        Trim(kMaxBytes, 0);
         return &it->second;
+    }
+
+    // Keep the hard limit for unusually dense views. The smaller mobile
+    // budget may only drop runs unused in both this and the preceding frame.
+    void FinishFrame(size_t warmBytes)
+    {
+        Trim(warmBytes, 2);
+        ++frame_;
     }
 
     void Clear()
@@ -125,15 +136,19 @@ public:
         map_.clear();
         lru_.clear();
         bytes_ = 0;
+        frame_ = 0;
     }
 
 private:
-    void Trim()
+    void Trim(size_t byteLimit, uint64_t minimumAge)
     {
-        while (!lru_.empty() && (map_.size() > kMaxEntries || bytes_ > kMaxBytes)) {
+        while (!lru_.empty() && (map_.size() > kMaxEntries || bytes_ > byteLimit)) {
             const SelfHostedTextRunKey& victim = lru_.back();
             auto it = map_.find(victim);
             if (it != map_.end()) {
+                // Entries are in recency order. All remaining entries are at
+                // least as recent as the oldest one we are protecting here.
+                if (frame_ - it->second.lastFrame < minimumAge) break;
                 bytes_ -= it->second.bytes;
                 map_.erase(it);
             }
@@ -144,6 +159,7 @@ private:
     std::unordered_map<SelfHostedTextRunKey, SelfHostedTextRunEntry, SelfHostedTextRunKeyHash> map_;
     std::list<SelfHostedTextRunKey> lru_;
     size_t bytes_ = 0;
+    uint64_t frame_ = 0;
 };
 
 } // namespace jalium::vulkan_text_cache

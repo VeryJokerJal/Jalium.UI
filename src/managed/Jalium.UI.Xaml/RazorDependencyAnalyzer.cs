@@ -50,6 +50,15 @@ internal static class RazorExpressionAnalyzer
 
         if (RazorScriptingFeature.IsSupported)
         {
+            // A generated @virtualize loop typically binds @(Rows) or
+            // @(TileCount). These have exactly one dependency. Avoid loading
+            // Roslyn and building a syntax tree just to rediscover that path.
+            if (RazorDependencyPath.IsSimplePropertyPath(expression))
+            {
+                return new RazorExpressionPlan(
+                    expression, [expression], [RazorDependencyPath.GetRootIdentifier(expression)]);
+            }
+
             try
             {
                 var analysis = RazorCSharpDependencyAnalyzer.AnalyzeExpression(expression);

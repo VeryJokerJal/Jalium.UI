@@ -7,6 +7,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.Serialization;
 using System.Text;
 using System.Xml;
+using System.Xml.Linq;
 using Jalium.UI;
 using Jalium.UI.Controls;
 using Jalium.UI.Controls.Primitives;
@@ -128,12 +129,45 @@ public partial class XamlReader
     /// instance being patched — so a grafted new element's Click/KeyDown/etc. handlers work without a
     /// full restart. Used by <c>HotReloadRuntime.ApplyPatch</c>.
     /// </summary>
-    internal static object ParseForHotReload(string xaml, object? codeBehindForEvents)
+    internal static object ParseForHotReload(string xaml, object codeBehindForEvents)
     {
         ArgumentNullException.ThrowIfNull(xaml);
 
-        using var xmlReader = JalxamlParser.CreateReader(xaml);
-        return LoadInternal(xmlReader, null, null, null, codeBehindForEvents: codeBehindForEvents);
+        var (baseUri, assembly) = HotReloadRuntime.GetComponentOrigin(codeBehindForEvents);
+        using var xmlReader = JalxamlParser.CreateReader(xaml, CreateLoadTimeRazorResolver(codeBehindForEvents));
+        return LoadInternal(xmlReader, null, baseUri, assembly, codeBehindForEvents: codeBehindForEvents);
+    }
+
+    // Application is a singleton. Parse only its resources into an unmounted
+    // dictionary, retaining inherited namespaces and the owning assembly for Source.
+    internal static (ResourceDictionary Resources, XAttribute[] Attributes) ParseApplicationResources(Application app, string filePath, string content)
+    {
+        using var xml = XmlReader.Create(new StringReader(content), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit });
+        var root = XElement.Load(xml, LoadOptions.PreserveWhitespace);
+        var ns = root.Name.Namespace;
+        if (root.Name.LocalName != "Application" || root.Elements().Any(item => item.Name != ns + "Application.Resources") ||
+            root.Nodes().OfType<XText>().Any(text => !string.IsNullOrWhiteSpace(text.Value)))
+            throw new XamlParseException("Unexpected content in application patch.");
+
+        var attributes = root.Attributes().Where(a => !a.IsNamespaceDeclaration).ToArray();
+        var resources = root.Elements().SingleOrDefault();
+        if (resources == null) return (new ResourceDictionary(), attributes);
+        if (resources.Attributes().Any(a => !a.IsNamespaceDeclaration) ||
+            resources.Nodes().OfType<XText>().Any(text => !string.IsNullOrWhiteSpace(text.Value)))
+            throw new XamlParseException("Invalid Application.Resources declaration.");
+        var dictionaryName = ns + "ResourceDictionary";
+        var entries = resources.Elements().ToArray();
+        var dictionary = entries.Length == 1 && entries[0].Name == dictionaryName
+            ? new XElement(entries[0]) : new XElement(dictionaryName, entries);
+        foreach (var scope in new[] { resources, root })
+            foreach (var attr in scope.Attributes().Where(a => a.IsNamespaceDeclaration))
+                if (dictionary.Attribute(attr.Name) == null)
+                    dictionary.Add(new XAttribute(attr));
+
+        var (origin, assembly) = HotReloadRuntime.GetComponentOrigin(app);
+        var baseUri = origin ?? new Uri($"resource:///{assembly.GetName().Name}/{System.IO.Path.GetFileName(filePath)}", UriKind.Absolute);
+        using var reader = JalxamlParser.CreateReader(dictionary.ToString(SaveOptions.DisableFormatting));
+        return ((ResourceDictionary)LoadInternal(reader, null, baseUri, assembly, codeBehindForEvents: app), attributes);
     }
 
 
@@ -537,7 +571,7 @@ public partial class XamlReader
         // itself — matches how every other Razor path resolves a name.
         using var xmlReader = JalxamlParser.CreateReader(xaml, CreateLoadTimeRazorResolver(component));
         LoadInternal(xmlReader, component, baseUri, sourceAssembly, namedElementsOut: namedElementsOut);
-        HotReloadRuntime.RegisterComponent(component);
+        HotReloadRuntime.RegisterComponent(component, baseUri, sourceAssembly);
     }
 
     /// <summary>
@@ -607,9 +641,8 @@ public partial class XamlReader
 
             using var xmlReader = JalxamlParser.CreateReader(content);
             LoadInternal(xmlReader, component, baseUri, assembly, namedElementsOut: namedElements);
+            HotReloadRuntime.RegisterComponent(component, baseUri, assembly);
         }
-
-        HotReloadRuntime.RegisterComponent(component);
     }
 
     // Per-assembly cache of manifest resource names for O(1) case-insensitive lookup.
@@ -723,7 +756,7 @@ public partial class XamlReader
 
     private static object LoadInternal(XmlReader reader, object? existingInstance, Uri? baseUri, Assembly? sourceAssembly,
         ResourceDictionary? parentResourceDictionary = null, Dictionary<string, object>? namedElementsOut = null,
-        object? codeBehindForEvents = null, bool restrictive = false, XamlDesignerOptions? designerOptions = null)
+        object? codeBehindForEvents = null, bool restrictive = false, XamlDesignerOptions? designerOptions = null, bool hotReload = false)
     {
         using var cssResourceScope = Jalium.UI.Styling.Css.PushDesignerResourceBaseUri(
             designerOptions is { EnableCss: true } ? designerOptions.CssResourceBaseUri : null);
@@ -738,6 +771,7 @@ public partial class XamlReader
             // inline event handlers (Click=…) to bind to the LIVE instance's code-behind so grafted new
             // elements stay interactive. codeBehindForEvents carries that target and affects ONLY event
             // wiring — the root is still built fresh because existingInstance remains null.
+            IsHotReloadPatch = hotReload || codeBehindForEvents != null,
             CodeBehindInstance = codeBehindForEvents ?? existingInstance
         };
         AddInheritedAmbientResources(context);
@@ -1680,7 +1714,10 @@ public partial class XamlReader
                     else
                     {
                         existing.MergeResourcesFrom(dictionaryValue);
+                        HotReloadRuntime.TrackDictionaryCopy(existing, dictionaryValue, instance);
                     }
+                    if (context.CodeBehindInstance != null && property.Name == nameof(FrameworkElement.Resources) && instance is FrameworkElement or Application)
+                        HotReloadRuntime.RecordMarkupDictionary(instance, dictionaryValue);
                 }
                 else if (isCollection && propertyValue != null)
                 {
@@ -1695,6 +1732,8 @@ public partial class XamlReader
                         if (key != null)
                         {
                             dictionary[key] = childValue;
+                            if (context.CodeBehindInstance != null && property.Name == nameof(FrameworkElement.Resources) && instance is FrameworkElement or Application)
+                                HotReloadRuntime.RecordMarkupResource(instance, key, childValue);
                         }
                     }
                     else
@@ -2415,22 +2454,29 @@ public partial class XamlReader
         // This matches WPF behavior where MergedDictionary failures are non-fatal.
         try
         {
-            if (ResourceDictionary.SourceLoader != null)
+            var assembly = context.SourceAssembly;
+            var saved = HotReloadRuntime.GetDictionaryPatch(sourceUri, ref assembly);
+            if (ResourceDictionary.SourceLoader != null || saved != null)
             {
                 // Source callbacks start a new parser/builder. Preserve the declaring
                 // dictionary chain so sibling resources remain available to BasedOn.
                 var ambient = context.SnapshotAmbientResourceDictionaries()?.Where(dictionary =>
                     !ReferenceEquals(dictionary, resourceDict)).ToArray();
                 using var ambientScope = TemplateAmbientResourceContext.Push(ambient);
-                var loadedDict = ResourceDictionary.SourceLoader(resourceDict, sourceUri, context.SourceAssembly);
+                var loadedDict = saved == null
+                    ? ResourceDictionary.SourceLoader!(resourceDict, sourceUri, context.SourceAssembly)
+                    : ParseDictionaryPatch(sourceUri, assembly, context.CodeBehindInstance, saved);
                 if (loadedDict != null)
                 {
                     loadedDict.Source = sourceUri;
                     loadedDict.BaseUri = sourceUri;
-                    loadedDict.SourceAssembly = context.SourceAssembly;
+                    loadedDict.SourceAssembly ??= assembly;
+                    HotReloadRuntime.TrackDictionary(loadedDict, context.CodeBehindInstance, ambient, saved);
                     return loadedDict;
                 }
 
+                if (context.IsHotReloadPatch)
+                    throw new XamlParseException($"Cannot load resource dictionary '{sourceUri}' during hot reload.");
                 LogMergedDictionaryFailure(sourceUri,
                     $"SourceLoader returned null for '{sourceUri}'. SourceAssembly={context.SourceAssembly?.GetName().Name ?? "<null>"}.");
             }
@@ -2440,12 +2486,12 @@ public partial class XamlReader
                 return LoadResourceDictionaryFromUri(resourceDict, sourceUri, context, parentDict);
             }
         }
-        catch (XamlParseException ex)
+        catch (XamlParseException ex) when (!context.IsHotReloadPatch)
         {
             // 静默吞匹配 WPF 行为，但开发期需要诊断信息；写入 trace + 文件日志。
             LogMergedDictionaryFailure(sourceUri, ex.ToString());
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!context.IsHotReloadPatch)
         {
             // 兜住意料之外的异常类型，避免一处出错让整个字典链崩塌而无任何提示。
             LogMergedDictionaryFailure(sourceUri, ex.ToString());
@@ -2683,6 +2729,7 @@ public partial class XamlReader
             loadedDict.Source = sourceUri;
             loadedDict.BaseUri = sourceUri;
             loadedDict.SourceAssembly = assembly;
+            HotReloadRuntime.TrackDictionary(loadedDict, context.CodeBehindInstance, parentDict == null ? null : [parentDict], null);
             return loadedDict;
         }
     }
@@ -2729,6 +2776,8 @@ public partial class XamlReader
     private static object SetProperty(object instance, string propertyName, object? value, XamlParserContext context, XmlReader? reader = null)
     {
         var type = instance.GetType();
+        if (instance is Application app && ReferenceEquals(context.CodeBehindInstance, app))
+            HotReloadRuntime.BeforeApplicationAttribute(app, propertyName);
         // The built-in Source property has a dedicated loader below. Avoid
         // constructing reflection metadata just to rediscover that property for
         // every generated merged dictionary. Derived dictionaries may hide Source
@@ -3141,14 +3190,17 @@ public partial class XamlReader
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public |
             System.Reflection.BindingFlags.NonPublic);
 
-        if (method == null)
-            return false;
-
-        var handler = Delegate.CreateDelegate(handlerType, codeBehind, method, throwOnBindFailure: false);
+        var handler = method == null ? null : Delegate.CreateDelegate(handlerType, codeBehind, method, throwOnBindFailure: false);
         if (handler == null)
+        {
+            // Silently dropping a missing handler would disconnect a working button on the live tree.
+            if (context.IsHotReloadPatch)
+                throw new InvalidOperationException($"Cannot bind {eventName} to {codeBehindType.Name}.{handlerName}.");
             return false;
+        }
 
         eventInfo.AddEventHandler(instance, handler);
+        HotReloadRuntime.RecordMarkupEvent(instance, eventInfo, handler);
         return true;
     }
 
@@ -3975,7 +4027,10 @@ public partial class XamlReader
             else
             {
                 existing.MergeResourcesFrom(dictionaryValue);
+                HotReloadRuntime.TrackDictionaryCopy(existing, dictionaryValue, instance);
             }
+            if (context.CodeBehindInstance != null && property.Name == nameof(FrameworkElement.Resources) && instance is FrameworkElement or Application)
+                HotReloadRuntime.RecordMarkupDictionary(instance, dictionaryValue);
             return;
         }
 
@@ -3992,6 +4047,8 @@ public partial class XamlReader
                 if (key != null)
                 {
                     dictionary[key] = childValue;
+                    if (context.CodeBehindInstance != null && property.Name == nameof(FrameworkElement.Resources) && instance is FrameworkElement or Application)
+                        HotReloadRuntime.RecordMarkupResource(instance, key, childValue);
                 }
             }
             else
@@ -4401,6 +4458,7 @@ internal sealed class XamlParserContext : IAmbientResourceProvider
     /// Gets or sets the code-behind instance for event handler wiring.
     /// </summary>
     public object? CodeBehindInstance { get; set; }
+    internal bool IsHotReloadPatch { get; init; }
 
     /// <summary>
     /// Gets or sets whether this parse must reject active content and

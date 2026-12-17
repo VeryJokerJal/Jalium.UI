@@ -1,0 +1,10 @@
+<Project>
+  <!-- The final app supplies Mono.Android. Updating the library alone cannot
+       fix the double JNI reference observed on Activity activation in 36.1.53. -->
+  <Target Name="JaliumCheckAndroidActivityLifetime"
+          BeforeTargets="PrepareForBuild"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(TargetPlatformIdentifier)' == 'Android' and '$(AndroidNETSdkVersion)' == '36.1.53'">
+    <Warning Code="JALANDROID001"
+             Text=".NET for Android 36.1.53 can retain destroyed Activities across configuration changes. Rebuild the APK with Android workload 36.1.69 or later. See https://github.com/dotnet/android/pull/11112" />
+  </Target>
+</Project>

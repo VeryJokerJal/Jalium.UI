@@ -9,7 +9,7 @@ namespace Jalium.UI.Controls;
 public class FontIcon : IconElement
 {
     // Prefer MDL2 as a compatibility baseline; callers can still set FontFamily explicitly.
-    private static readonly FontFamily DefaultFontFamily = new("Segoe MDL2 Assets");
+    private static readonly FontFamily DefaultFontFamily = new(SymbolIcon.SymbolFontFamily);
 #region Dependency Properties
     /// <summary>
     /// Identifies the Glyph dependency property.
@@ -66,12 +66,15 @@ public class FontIcon : IconElement
     protected override void OnRender(DrawingContext drawingContext)
     {
         var dc = drawingContext;
-        if (string.IsNullOrEmpty(Glyph) || !double.IsFinite(FontSize) || FontSize <= 0)
+        string glyph = Glyph;
+        double fontSize = FontSize;
+        if (string.IsNullOrEmpty(glyph) || !double.IsFinite(fontSize) || fontSize <= 0)
             return;
         var foreground = GetEffectiveForeground();
         var fontFamily = FontFamily ?? DefaultFontFamily;
-        double fontSize = FontSize;
-        var ft = new FormattedText(Glyph, fontFamily.GetRenderingSource(this), fontSize)
+        if (IconRendering.TryDrawAndroidSymbol(dc, glyph, fontFamily, fontSize, new Rect(RenderSize), foreground))
+            return;
+        var ft = new FormattedText(glyph, fontFamily.GetRenderingSource(this), fontSize)
         {
             Foreground = foreground,
             MaxTextWidth = RenderSize.Width,

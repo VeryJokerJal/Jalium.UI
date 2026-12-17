@@ -182,23 +182,7 @@ public sealed class RealTimeStylus : IDisposable
         }
 
         bool sessionEnded = rawStylusInput.IsCanceled || (!preserveRangeAfterUp && action == StylusInputAction.Up) || !inRange;
-        lock (_sessionsGate)
-        {
-            if (_sessions.TryGetValue(pointerId, out var active) &&
-                ReferenceEquals(active, session) && session.Revision == revision)
-            {
-                if (sessionEnded) _sessions.Remove(pointerId);
-                else
-                {
-                    session.Target = target;
-                    session.InRange = inRange;
-                    session.InAir = inAir;
-                    session.BarrelButtonPressed = barrelButtonPressed;
-                    session.Inverted = inverted;
-                    session.EraserPressed = eraserPressed;
-                }
-            }
-        }
+        CommitPacket(session, revision, rawStylusInput, sessionEnded);
 
         return new RealTimeStylusProcessResult(
             rawStylusInput,
@@ -242,6 +226,7 @@ public sealed class RealTimeStylus : IDisposable
         // calling (UI) thread because UIElement.GetStylusPlugIns walks the
         // visual tree.
         StylusSession session;
+        long revision;
         UIElement? previousTarget;
         bool enteredRange, exitedRange, targetChanged, enteredElement, leftElement, barrelButtonDown, barrelButtonUp;
         lock (_sessionsGate)
@@ -251,6 +236,7 @@ public sealed class RealTimeStylus : IDisposable
                 session = new StylusSession();
                 _sessions[pointerId] = session;
             }
+            revision = ++session.Revision;
             previousTarget = session.Target;
             enteredRange = !session.InRange && inRange;
             exitedRange = session.InRange && !inRange;
@@ -283,22 +269,7 @@ public sealed class RealTimeStylus : IDisposable
             }
 
             bool sessionEnded = rawStylusInput.IsCanceled || action == StylusInputAction.Up || !inRange;
-            lock (_sessionsGate)
-            {
-                if (sessionEnded)
-                {
-                    _sessions.Remove(pointerId);
-                }
-                else
-                {
-                    session.Target = target;
-                    session.InRange = inRange;
-                    session.InAir = inAir;
-                    session.BarrelButtonPressed = barrelButtonPressed;
-                    session.Inverted = inverted;
-                    session.EraserPressed = eraserPressed;
-                }
-            }
+            CommitPacket(session, revision, rawStylusInput, sessionEnded);
 
             var result = new RealTimeStylusProcessResult(
                 rawStylusInput, previousTarget,
@@ -327,6 +298,31 @@ public sealed class RealTimeStylus : IDisposable
             // Disposal may have completed the queue before we could enqueue.
             ExecutePlugInList(rawStylusInput, rtsPlugIns);
             RunUiContinuation();
+        }
+    }
+
+    private void CommitPacket(StylusSession session, long revision, RawStylusInput input, bool ended)
+    {
+        lock (_sessionsGate)
+        {
+            // A plug-in can reenter input or finish after the OS reused the id.
+            // Still deliver the result to its caller, but only the latest packet
+            // of the original session may publish state or retire the session.
+            if (!_sessions.TryGetValue(input.PointerId, out var active) ||
+                !ReferenceEquals(active, session) || session.Revision != revision)
+                return;
+
+            if (ended)
+            {
+                _sessions.Remove(input.PointerId);
+                return;
+            }
+            session.Target = input.Target;
+            session.InRange = input.InRange;
+            session.InAir = input.InAir;
+            session.BarrelButtonPressed = input.IsBarrelButtonPressed;
+            session.Inverted = input.Inverted;
+            session.EraserPressed = input.IsEraserPressed;
         }
     }
 

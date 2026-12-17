@@ -113,6 +113,8 @@ public sealed class AppBuilder : IHostApplicationBuilder
         };
         using (StartupDiagnostics.Begin("AppBuilder.HostDefaults", blocksUiThread: true))
         {
+            if (OperatingSystem.IsAndroid())
+                ApplyAndroidHostDefaults(hostSettings);
             _hostBuilder = new HostApplicationBuilder(hostSettings);
         }
         Args = settings?.Args;
@@ -137,6 +139,24 @@ public sealed class AppBuilder : IHostApplicationBuilder
             _hostBuilder.Services.AddOptions<JaliumRuntimeOptions>()
                 .Bind(_hostBuilder.Configuration.GetSection(JaliumRuntimeOptions.SectionName));
         }
+    }
+
+    internal static void ApplyAndroidHostDefaults(HostApplicationBuilderSettings settings)
+    {
+        // On Android the implicit content root can be "/" and packaged JSON
+        // cannot change. Watching it leaves an inotify thread per hosted app
+        // even after the Activity finishes. Keep initial JSON loading and
+        // leave explicitly configured roots and reload policies alone.
+        const string reload = "hostBuilder:reloadConfigOnChange";
+        if (settings.DisableDefaults || settings.ContentRootPath != null ||
+            settings.Configuration?[HostDefaults.ContentRootKey] != null ||
+            settings.Configuration?[reload] != null)
+            return;
+
+        // An indexer assignment can disappear when the generic host rebuilds
+        // its providers. Use a source, before DOTNET_ and command-line args.
+        var config = settings.Configuration ??= new ConfigurationManager();
+        config.AddInMemoryCollection([new(reload, bool.FalseString)]);
     }
 
     /// <summary>

@@ -733,6 +733,8 @@ public partial class ScrollViewer : ContentControl
     private long _scrollBarAutoHideDeadlineTick;
     private double _smoothTargetX;
     private double _smoothTargetY;
+    private double _smoothRemainderX;
+    private double _smoothRemainderY;
     private bool _isSmoothScrolling;
     private bool _isApplyingSmoothScrollStep;
     private bool _smoothVerticalEndAnchorPending;
@@ -753,7 +755,7 @@ public partial class ScrollViewer : ContentControl
     private const double DefaultPanningDeceleration = 0.001;
     private const double DefaultPanningRatio = 1.0;
     private const double MaxPanningVelocityDipsPerMs = 4.0;
-    private const double PointerPanningLockThreshold = 8.0;
+    internal const double PointerPanningLockThreshold = 8.0;
 
     // Deferred scrolling fields
     private bool _isDeferredScrolling;
@@ -1027,6 +1029,7 @@ public partial class ScrollViewer : ContentControl
         anchorHorizontalEnd &= IsAtScrollEnd(isVertical: false);
         _smoothScrollTimer?.Stop();
         _isSmoothScrolling = false;
+        _smoothRemainderX = _smoothRemainderY = 0;
         _smoothVerticalEndAnchorPending = false;
         _smoothHorizontalEndAnchorPending = false;
 
@@ -1039,6 +1042,7 @@ public partial class ScrollViewer : ContentControl
     private void ResetLifecycleTransitionState()
     {
         _isSmoothScrolling = false;
+        _smoothRemainderX = _smoothRemainderY = 0;
         _isApplyingSmoothScrollStep = false;
         _smoothVerticalEndAnchorPending = false;
         _smoothHorizontalEndAnchorPending = false;
@@ -1549,6 +1553,12 @@ public partial class ScrollViewer : ContentControl
             e.Handled = true;
         }
     }
+
+    // Pointer routing runs before touch-to-mouse promotion. Let the latter
+    // observe the viewer's decision without starting a second pan recognizer.
+    internal bool TracksPointerPan(uint pointerId, bool requireMovement)
+        => _isPointerPanningActive && _activePanningPointerId == pointerId &&
+           (!requireMovement || _hasPointerPanningMoved);
 
     private bool CanStartPointerPanning(PointerPoint pointer)
     {
@@ -4056,6 +4066,7 @@ public partial class ScrollViewer : ContentControl
     {
         _smoothScrollTimer?.Stop();
         _isSmoothScrolling = false;
+        _smoothRemainderX = _smoothRemainderY = 0;
         _smoothVerticalEndAnchorPending = false;
         _smoothHorizontalEndAnchorPending = false;
         if (IsScrollBarAutoHideEnabled)
@@ -4080,7 +4091,7 @@ public partial class ScrollViewer : ContentControl
 
     private void AdvanceSmoothScrollByMilliseconds(double elapsedMs)
     {
-        if (!_isSmoothScrolling)
+        if (!_isSmoothScrolling || !(elapsedMs > 0) || !double.IsFinite(elapsedMs))
             return;
 
         if (Jalium.UI.Diagnostics.ScrollDiagnostics.Enabled)
@@ -4094,42 +4105,43 @@ public partial class ScrollViewer : ContentControl
         _smoothTargetX = _smoothHorizontalEndAnchorPending
             ? ScrollableWidth
             : Math.Clamp(_smoothTargetX, 0, ScrollableWidth);
-        if (elapsedMs <= 0)
-            elapsedMs = CompositionTarget.FrameIntervalMs;
-
         double dtSeconds = Math.Min(elapsedMs / 1000.0, SmoothScrollMaxDeltaTimeSeconds);
-        double alpha = ComputeSmoothAlpha(dtSeconds);
+        double decay = GetSmoothScrollDecay();
         var dpiScale = GetScrollDpiScale();
-        var oneDevicePixel = dpiScale > 0 && double.IsFinite(dpiScale)
-            ? 1.0 / dpiScale
-            : 1.0;
-        // Every committed scroll offset is device-pixel snapped. At high refresh rates the
-        // time-based minimum can be less than half a device pixel, so a legitimate 10px+ tail
-        // repeatedly rounds back to the current offset and is mistaken for completion. One
-        // physical pixel is the smallest step that can always make observable progress in both
-        // directions after snapping.
-        double minStep = Math.Max(
-            SmoothScrollMinSpeedPixelsPerSecond * dtSeconds,
-            oneDevicePixel);
 
         bool moved = false;
+        bool verticalPending = false, horizontalPending = false;
         var offsetXBefore = _horizontalOffset;
         var offsetYBefore = _verticalOffset;
 
         _isApplyingSmoothScrollStep = true;
         try
         {
-            if (TryGetSmoothAxisOffset(_smoothTargetY, _verticalOffset, ScrollableHeight,
-                alpha, minStep, dpiScale, out var nextY))
+            verticalPending = TryGetSmoothAxisOffset(_smoothTargetY, _verticalOffset, ScrollableHeight,
+                dtSeconds, decay, dpiScale, ref _smoothRemainderY, out var nextY);
+            if (nextY != _verticalOffset)
             {
                 ScrollToVerticalOffset(nextY);
                 moved = true;
+                if (_verticalOffset != nextY)
+                {
+                    // Rebase after provider coercion instead of accumulating motion
+                    // against an offset the content refused to commit.
+                    _smoothRemainderY = 0;
+                    verticalPending &= _verticalOffset != offsetYBefore;
+                }
             }
-            if (TryGetSmoothAxisOffset(_smoothTargetX, _horizontalOffset, ScrollableWidth,
-                alpha, minStep, dpiScale, out var nextX))
+            horizontalPending = TryGetSmoothAxisOffset(_smoothTargetX, _horizontalOffset, ScrollableWidth,
+                dtSeconds, decay, dpiScale, ref _smoothRemainderX, out var nextX);
+            if (nextX != _horizontalOffset)
             {
                 ScrollToHorizontalOffset(nextX);
                 moved = true;
+                if (_horizontalOffset != nextX)
+                {
+                    _smoothRemainderX = 0;
+                    horizontalPending &= _horizontalOffset != offsetXBefore;
+                }
             }
             RecordRelativeScrollDirection(offsetXBefore, offsetYBefore);
         }
@@ -4158,10 +4170,10 @@ public partial class ScrollViewer : ContentControl
                 "smooth-tick-commit",
                 $"elapsedMs={elapsedMs:F3} moved={moved} endTargetExpanded={endTargetExpanded}");
 
-        // A provider can coerce a proposed step. Check the committed offsets
-        // so a rejected step cannot keep the animation running.
-        if (!endTargetExpanded &&
-            (!moved || (_horizontalOffset == offsetXBefore && _verticalOffset == offsetYBefore)))
+        // A sub-pixel step is still real progress in the continuous scroll curve.
+        // Keep its remainder for the next frame; a rejected provider step above
+        // must still be allowed to finish instead of spinning indefinitely.
+        if (!endTargetExpanded && !verticalPending && !horizontalPending)
         {
             var anchorVerticalEnd = _smoothVerticalEndAnchorPending && IsAtScrollEnd(isVertical: true);
             var anchorHorizontalEnd = _smoothHorizontalEndAnchorPending && IsAtScrollEnd(isVertical: false);
@@ -5002,35 +5014,54 @@ public partial class ScrollViewer : ContentControl
             ApplyEndAnchorOffset(isVertical: false);
     }
 
-    private double ComputeSmoothAlpha(double dtSeconds)
+    private double GetSmoothScrollDecay()
     {
         var durationMs = GetEffectiveScrollInertiaDurationMs();
-        if (durationMs <= 0 || dtSeconds <= 0)
-            return 1.0;
-
-        var durationSeconds = durationMs / 1000.0;
-        var decay = -Math.Log(SmoothScrollDurationTailRatio) / durationSeconds;
-        var alpha = 1.0 - Math.Exp(-decay * dtSeconds);
-        return Math.Clamp(alpha, 0.0, 1.0);
+        return durationMs > 0
+            ? -Math.Log(SmoothScrollDurationTailRatio) / (durationMs / 1000.0)
+            : double.PositiveInfinity;
     }
 
     private static bool TryGetSmoothAxisOffset(double target, double current, double maximum,
-        double alpha, double minStep, double dpiScale, out double nextOffset)
+        double dtSeconds, double decay, double dpiScale, ref double remainder, out double nextOffset)
     {
-        var remaining = target - current;
-        nextOffset = target;
-
-        if (Math.Abs(remaining) <= 0.01)
-            return false;
-
-        if (Math.Abs(remaining) > SmoothScrollSnapThreshold)
+        nextOffset = current;
+        if (Math.Abs(target - current) <= 0.01)
         {
-            double distance = Math.Min(Math.Max(minStep, Math.Abs(remaining * alpha)), Math.Abs(remaining));
-            nextOffset = current + Math.CopySign(distance, remaining);
+            remainder = 0;
+            return false;
         }
 
-        nextOffset = SnapScrollOffsetToDevicePixels(nextOffset, maximum, dpiScale);
-        return !(remaining > 0 ? nextOffset <= current : nextOffset >= current);
+        double position = Math.Clamp(current + remainder, 0, maximum);
+        double remaining = target - position;
+        double distance = Math.Abs(remaining);
+
+        if (distance > SmoothScrollSnapThreshold && double.IsFinite(decay))
+        {
+            // Integrate the exponential approach and its minimum-speed tail
+            // continuously. A minimum of one pixel per frame speeds up the tail
+            // as refresh rate rises; retaining the fractional position avoids that.
+            double linearThreshold = SmoothScrollMinSpeedPixelsPerSecond / decay;
+            double linearTime = dtSeconds;
+            if (distance > linearThreshold)
+            {
+                double exponentialTime = Math.Min(dtSeconds, Math.Log(distance / linearThreshold) / decay);
+                distance *= Math.Exp(-decay * exponentialTime);
+                linearTime -= exponentialTime;
+            }
+            distance = Math.Max(0, distance - SmoothScrollMinSpeedPixelsPerSecond * linearTime);
+            position = distance <= SmoothScrollSnapThreshold
+                ? target
+                : target - Math.CopySign(distance, remaining);
+        }
+        else
+        {
+            position = target;
+        }
+
+        nextOffset = SnapScrollOffsetToDevicePixels(position, maximum, dpiScale);
+        remainder = position - nextOffset;
+        return Math.Abs(target - position) > 0.01;
     }
 
     private static bool AreClose(double left, double right)

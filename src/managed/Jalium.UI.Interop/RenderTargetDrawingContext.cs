@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Buffers;
 using System.Diagnostics;
 using System.Linq;
@@ -16,7 +17,7 @@ namespace Jalium.UI.Interop;
 /// <summary>
 /// A DrawingContext implementation that renders to a RenderTarget.
 /// </summary>
-public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetDrawingContext, IClipBoundsDrawingContext, IOpacityDrawingContext, IEffectDrawingContext, ITransformDrawingContext, ICacheableDrawingContext, ILayerCompositingDrawingContext, IAlphaMaskDrawingContext, IBlendDrawingContext
+public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetDrawingContext, IClipBoundsDrawingContext, IOpacityDrawingContext, IEffectDrawingContext, ITransformDrawingContext, ICacheableDrawingContext, ILayerCompositingDrawingContext, ITargetLayerLifetime, IAlphaMaskDrawingContext, IBlendDrawingContext
 {
     private static readonly ConditionalWeakTable<PathGeometry, FrozenPathGeometryInfo>
         s_frozenPathGeometryInfo = new();
@@ -876,6 +877,9 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
 
     // ── ILayerCompositingDrawingContext (retained GPU layer fast path) ──
 
+    ConcurrentQueue<nint>? ITargetLayerLifetime.PendingLayerReleases =>
+        _renderTarget.PendingLayerReleases;
+
     /// <inheritdoc />
     public DpiScale RetainedLayerRasterScale => new(
         _renderTarget?.DpiScaleX ?? 1, _renderTarget?.DpiScaleY ?? 1);
@@ -1070,7 +1074,7 @@ public sealed class RenderTargetDrawingContext : DrawingContextAdapter, IOffsetD
         Array.Clear(_suppressedTransitionSlots);
         _effectCaptureSuppressions.Clear();
         if (_renderTarget == null || _renderTarget.Handle == nint.Zero) return;
-        while (Visual.TryDequeuePendingLayerDestroy(out nint h))
+        while (Visual.TryDequeuePendingLayerDestroy(_renderTarget.PendingLayerReleases, out nint h))
         {
             if (h != 0) _renderTarget.DestroyRetainedLayer(h);
         }

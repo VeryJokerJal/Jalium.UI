@@ -275,6 +275,10 @@ internal static partial class NativeMethods
     [LibraryImport(VulkanLib, EntryPoint = "jalium_vulkan_init")]
     private static partial void VulkanInit();
 
+    [LibraryImport(VulkanLib, EntryPoint = "jalium_vulkan_set_android_surface")]
+    internal static unsafe partial int VulkanSetAndroidSurface(
+        nint target, NativeSurfaceDescriptor* surface, int width, int height);
+
     [LibraryImport(MetalLib, EntryPoint = "jalium_metal_init")]
     private static partial void MetalInit();
 
@@ -1870,6 +1874,9 @@ internal static partial class NativeMethods
 
     [LibraryImport(CoreLib, EntryPoint = "jalium_font_resource_register", StringMarshalling = StringMarshalling.Utf16)]
     internal static partial nint FontResourceRegister(string family, nint data, uint size);
+
+    [LibraryImport(CoreLib, EntryPoint = "jalium_font_resource_acquire", StringMarshalling = StringMarshalling.Utf16)]
+    internal static partial nint FontResourceAcquire(string family);
 
     [LibraryImport(CoreLib, EntryPoint = "jalium_font_resource_release")]
     internal static partial void FontResourceRelease(nint resource);

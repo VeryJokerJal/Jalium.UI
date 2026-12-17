@@ -28,10 +28,10 @@ public sealed class AndroidNotificationBackend : INotificationBackend
         _appId = appId;
         _appName = appName;
 
-        if (!AndroidNotify.IsAvailable) return;
-
-        // Create default notification channel (required on Android 8+)
-        AndroidNotify.jalium_notification_init(appId, appName, DefaultChannelId);
+        // An Android build may omit the optional JNI notification helper.
+        // Keep the same inert handle semantics as NullNotificationBackend.
+        if (IsSupported)
+            AndroidNotify.jalium_notification_init(appId, appName, DefaultChannelId);
         _initialized = true;
     }
 
@@ -40,6 +40,8 @@ public sealed class AndroidNotificationBackend : INotificationBackend
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (!_initialized)
             throw new InvalidOperationException("Android notification backend not initialized.");
+        if (!IsSupported)
+            return new NotificationHandle { Tag = content.Tag, Group = content.Group };
 
         int priority = content.Priority switch
         {
@@ -89,6 +91,7 @@ public sealed class AndroidNotificationBackend : INotificationBackend
     public void Hide(NotificationHandle handle)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (!IsSupported) return;
         AndroidNotify.jalium_notification_cancel((int)handle.PlatformId, handle.Tag ?? string.Empty);
         _activeNotifications.Remove(handle.PlatformId);
     }
@@ -96,13 +99,15 @@ public sealed class AndroidNotificationBackend : INotificationBackend
     public void ClearAll()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        AndroidNotify.jalium_notification_cancel_all();
+        if (IsSupported)
+            AndroidNotify.jalium_notification_cancel_all();
         _activeNotifications.Clear();
     }
 
     public void Remove(string tag, string? group = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_activeNotifications.Count == 0) return;
 
         var toRemove = new List<uint>();
         foreach (var kv in _activeNotifications)
@@ -137,8 +142,7 @@ internal static partial class AndroidNotify
     {
         try
         {
-            jalium_notification_is_available();
-            return true;
+            return jalium_notification_is_available() > 0;
         }
         catch (DllNotFoundException)
         {

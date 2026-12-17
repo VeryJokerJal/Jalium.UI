@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Jalium.UI.Controls;
 
 namespace Jalium.UI.Markup;
@@ -20,27 +21,39 @@ public sealed class RazorSectionHost : ContentControl
         set => SetValue(SectionNameProperty, value);
     }
 
-    public RazorSectionHost()
+    // A host can receive registrations even before its first Loaded event.
+    // Keep the global callbacks independent of any particular visual tree.
+    private static readonly ConditionalWeakTable<RazorSectionHost, object> s_hosts = new();
+
+    static RazorSectionHost()
     {
         RazorExpressionRegistry.SectionRegistered += OnGlobalSectionRegistered;
         RazorExpressionRegistry.SectionUnregistered += OnGlobalSectionUnregistered;
     }
+
+    public RazorSectionHost() => s_hosts.Add(this, new object());
 
     private static void OnSectionNameChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         ((RazorSectionHost)d).TryLoadSection();
     }
 
-    private void OnGlobalSectionRegistered(string name)
+    private static void OnGlobalSectionRegistered(string name)
     {
-        if (string.Equals(name, SectionName, StringComparison.Ordinal))
-            TryLoadSection();
+        foreach (var (host, _) in s_hosts)
+        {
+            if (string.Equals(name, host.SectionName, StringComparison.Ordinal))
+                host.TryLoadSection();
+        }
     }
 
-    private void OnGlobalSectionUnregistered(string name)
+    private static void OnGlobalSectionUnregistered(string name)
     {
-        if (string.Equals(name, SectionName, StringComparison.Ordinal))
-            Content = null;
+        foreach (var (host, _) in s_hosts)
+        {
+            if (string.Equals(name, host.SectionName, StringComparison.Ordinal))
+                host.Content = null;
+        }
     }
 
     [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2026:RequiresUnreferencedCode",

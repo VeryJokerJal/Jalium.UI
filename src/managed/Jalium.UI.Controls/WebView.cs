@@ -545,7 +545,7 @@ public partial class WebView : FrameworkElement, IDisposable
             return;
 
         _positionSyncTimer = new DispatcherTimer(
-            TimeSpan.FromMilliseconds(16),
+            TimeSpan.Zero,
             DispatcherPriority.Render,
             OnPositionSyncTick,
             _dispatcher);

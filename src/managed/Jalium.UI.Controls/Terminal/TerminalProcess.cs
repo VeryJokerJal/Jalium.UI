@@ -3,13 +3,15 @@ using System.Text;
 namespace Jalium.UI.Controls.TerminalEmulator;
 
 /// <summary>
-/// Manages a shell child process using Windows ConPTY (Pseudo Console),
-/// providing a real terminal environment with proper handling of arrow keys,
-/// command history, cursor positioning, and ANSI escape sequences.
-/// Falls back to simple pipe redirection on non-Windows platforms.
+/// Manages a shell child process using Windows ConPTY or a POSIX pty.
 /// </summary>
 internal class TerminalProcess : IDisposable
 {
+    private static bool SupportsUnixPty =>
+        OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD();
+
+    internal static bool IsSupported => OperatingSystem.IsWindows() || SupportsUnixPty;
+
     #region Fields
 
     /// <summary>
@@ -46,12 +48,6 @@ internal class TerminalProcess : IDisposable
     /// Character encoding for shell I/O. Defaults to UTF-8.
     /// </summary>
     private Encoding _encoding = Encoding.UTF8;
-
-    /// <summary>
-    /// Stateful decoder for shell output — carries a multi-byte sequence that
-    /// straddles two ConPTY reads over to the next chunk instead of corrupting it.
-    /// </summary>
-    private Decoder _decoder = Encoding.UTF8.GetDecoder();
 
     #endregion
 
@@ -99,12 +95,23 @@ internal class TerminalProcess : IDisposable
     /// <param name="shell">The shell executable path.</param>
     /// <param name="arguments">Optional command-line arguments.</param>
     /// <param name="workingDirectory">The initial working directory.</param>
-    /// <param name="environment">Optional additional environment variables (not used with ConPTY).</param>
+    /// <param name="environment">Optional per-process environment overrides.</param>
     /// <param name="columns">Terminal width in columns.</param>
     /// <param name="rows">Terminal height in rows.</param>
+    /// <param name="argumentList">Explicit arguments without shell quoting, including empty strings.</param>
     public void Start(string shell, string? arguments = null, string? workingDirectory = null,
-                      Dictionary<string, string>? environment = null, int columns = 80, int rows = 24)
+        IReadOnlyDictionary<string, string>? environment = null, int columns = 80, int rows = 24,
+        IReadOnlyList<string>? argumentList = null)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(shell);
+        if (shell.Contains('\0') || workingDirectory?.Contains('\0') == true || arguments?.Contains('\0') == true ||
+            argumentList?.Any(value => value == null || value.Contains('\0')) == true)
+            throw new ArgumentException("Terminal paths and arguments must not contain a null character.");
+        if (environment != null)
+            foreach (var (key, value) in environment)
+                if (string.IsNullOrEmpty(key) || key.Contains('=') || key.Contains('\0') || value == null || value.Contains('\0'))
+                    throw new ArgumentException("Invalid terminal environment variable.", nameof(environment));
+
         Stop();
 
         string? workDir = workingDirectory;
@@ -114,19 +121,24 @@ internal class TerminalProcess : IDisposable
         if (OperatingSystem.IsWindows())
         {
             // Build command line
-            string commandLine = string.IsNullOrEmpty(arguments)
-                ? shell
-                : $"\"{shell}\" {arguments}";
+            string commandLine = Window.QuoteCommandLineArgument(shell);
+            if (argumentList != null)
+            {
+                foreach (var argument in argumentList)
+                    commandLine += " " + Window.QuoteCommandLineArgument(argument);
+            }
+            else if (!string.IsNullOrEmpty(arguments))
+                commandLine += " " + arguments;
 
-            var conPty = ConPty.Create(commandLine, workDir, (short)columns, (short)rows);
+            var conPty = ConPty.Create(commandLine, workDir, (short)columns, (short)rows, environment);
             if (conPty == null)
                 throw new InvalidOperationException("Failed to create ConPTY pseudo console. Ensure Windows 10 1809 or later.");
 
             _session = new ConPtySessionAdapter(conPty);
         }
-        else if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsFreeBSD())
+        else if (SupportsUnixPty)
         {
-            _session = UnixPty.Create(shell, arguments, workDir!, environment, columns, rows)
+            _session = UnixPty.Create(shell, arguments, workDir!, environment, columns, rows, argumentList)
                 ?? throw new InvalidOperationException(
                     $"Failed to create a POSIX pseudo terminal for '{shell}'. " +
                     "Verify the shell exists and /dev/pts is mounted.");
@@ -142,20 +154,22 @@ internal class TerminalProcess : IDisposable
 
         // Fresh decoder per session so leftover bytes from a previous shell can
         // never bleed into the new one.
-        _decoder = _encoding.GetDecoder();
+        var decoder = _encoding.GetDecoder();
+        var session = _session;
 
         // A pty read blocks until output arrives or the session is closed. Keep
         // that wait off the shared ThreadPool so output delivery cannot stall
         // behind unrelated blocking work in the host process.
         var readCancellationToken = _cts.Token;
         _readTask = Task.Factory.StartNew(
-            () => ReadOutputLoop(readCancellationToken),
+            () => ReadOutputLoop(session, decoder, readCancellationToken),
             CancellationToken.None,
             TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach,
             TaskScheduler.Default);
 
         // Monitor process exit
-        _exitMonitorTask = Task.Run(() => MonitorProcessExit(readCancellationToken));
+        var reader = _readTask;
+        _exitMonitorTask = Task.Run(() => MonitorProcessExit(session, reader, readCancellationToken));
     }
 
     /// <summary>
@@ -245,26 +259,21 @@ internal class TerminalProcess : IDisposable
 
     #region Output Reading
 
-    private void ReadOutputLoop(CancellationToken ct)
+    private void ReadOutputLoop(IPtySession session, Decoder decoder, CancellationToken ct)
     {
-        // Capture the session decoder locally; this loop is its only consumer.
-        var decoder = _decoder;
+        var chars = new char[4096];
         try
         {
-            while (!ct.IsCancellationRequested && _session != null)
+            while (!ct.IsCancellationRequested)
             {
-                byte[]? data = _session.Read();
-                if (data == null) break; // Pipe closed
-                if (data.Length == 0) continue;
-
-                // Stateful decode: a multi-byte character split across two reads
-                // is held by the decoder and completed when the next chunk arrives,
-                // so no encoding (UTF-8, GBK, Shift-JIS, …) is ever corrupted.
+                byte[]? data = session.Read();
+                if (data == null) break;
+                if (data.Length == 0 || ct.IsCancellationRequested) continue;
                 int charCount = decoder.GetCharCount(data, 0, data.Length, flush: false);
-                if (charCount == 0) continue;
-                char[] chars = new char[charCount];
-                decoder.GetChars(data, 0, data.Length, chars, 0, flush: false);
-                OutputReceived?.Invoke(new string(chars, 0, charCount));
+                if (chars.Length < charCount) chars = new char[charCount];
+                // Even an incomplete UTF-8 prefix yielding zero chars must enter the decoder.
+                var written = decoder.GetChars(data, 0, data.Length, chars, 0, flush: false);
+                if (written != 0) OutputReceived?.Invoke(new string(chars, 0, written));
             }
         }
         catch when (ct.IsCancellationRequested)
@@ -281,22 +290,26 @@ internal class TerminalProcess : IDisposable
 
     #region Process Exit Monitoring
 
-    private async Task MonitorProcessExit(CancellationToken ct)
+    private async Task MonitorProcessExit(IPtySession session, Task reader, CancellationToken ct)
     {
         try
         {
-            while (!ct.IsCancellationRequested && _session != null && !_session.HasExited)
+            while (!ct.IsCancellationRequested && !session.HasExited)
             {
-                await Task.Delay(200, ct);
+                await Task.Delay(100, ct).ConfigureAwait(false);
             }
+            // Schedule the last chunk before announcing exit. A descendant may retain the slave PTY.
+            if (!reader.IsCompleted && !OperatingSystem.IsWindows())
+                await Task.WhenAny(reader, Task.Delay(250, ct)).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
             return;
         }
 
+        if (ct.IsCancellationRequested || !ReferenceEquals(_session, session)) return;
         _isRunning = false;
-        int exitCode = _session?.GetExitCode() ?? -1;
+        int exitCode = session.GetExitCode();
         ProcessExited?.Invoke(exitCode);
     }
 

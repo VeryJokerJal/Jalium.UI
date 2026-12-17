@@ -2,6 +2,7 @@ using System.Collections;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 
 namespace Jalium.UI.Tests;
 
@@ -220,6 +221,87 @@ public sealed class ResourceDictionaryParityTests
         Assert.True(
             allocatedBytes < 32 * 1024,
             $"Warm resource lookup allocated {allocatedBytes:N0} bytes.");
+    }
+
+    [Fact]
+    public void SharedMergedSourceDoesNotRetainDiscardedLocalResources()
+    {
+        var shared = new ResourceDictionary();
+        var discarded = AddTransientOwner(shared);
+        var live = new ResourceDictionary();
+        live.MergedDictionaries.Add(shared);
+        ResourceDictionary.ResourcesChangedEventArgs? change = null;
+        live.ChangedWithKeys += (_, args) => change = args;
+
+        CollectGarbage();
+
+        Assert.False(discarded.Owner.IsAlive);
+        Assert.False(discarded.Resource.IsAlive);
+        shared["Accent"] = "indigo";
+        Assert.Equal("indigo", live["Accent"]);
+        Assert.NotNull(change?.ChangedKeys);
+        Assert.Equal("Accent", Assert.Single(change!.ChangedKeys!));
+        GC.KeepAlive(shared);
+        GC.KeepAlive(live);
+    }
+
+    [Fact]
+    public void MergedChangesKeepKeysAndRespectDuplicateRemovalReplacementAndClear()
+    {
+        var first = new ResourceDictionary();
+        var second = new ResourceDictionary();
+        var middle = new ResourceDictionary();
+        middle.MergedDictionaries.Add(first);
+        middle.MergedDictionaries.Add(first);
+        var owner = new ResourceDictionary();
+        owner.MergedDictionaries.Add(middle);
+        var changes = new List<ResourceDictionary.ResourcesChangedEventArgs>();
+        owner.ChangedWithKeys += (_, args) => changes.Add(args);
+
+        middle.MergedDictionaries.RemoveAt(1);
+        changes.Clear();
+        CollectGarbage();
+        first.BeginInit();
+        first["Accent"] = "teal";
+        first["Text"] = "white";
+        first.EndInit();
+        var keys = Assert.Single(changes).ChangedKeys;
+        Assert.NotNull(keys);
+        Assert.Equal(2, keys!.Count);
+        Assert.Contains("Accent", keys);
+        Assert.Contains("Text", keys);
+        Assert.Equal("teal", owner["Accent"]);
+
+        middle.MergedDictionaries[0] = second;
+        changes.Clear();
+        first["Accent"] = "red";
+        Assert.Empty(changes);
+        second["Accent"] = "green";
+        Assert.Equal("Accent", Assert.Single(Assert.Single(changes).ChangedKeys!));
+        Assert.Equal("green", owner["Accent"]);
+
+        middle.MergedDictionaries.Clear();
+        changes.Clear();
+        second["Accent"] = "orange";
+        Assert.Empty(changes);
+        GC.KeepAlive(owner);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (WeakReference Owner, WeakReference Resource) AddTransientOwner(ResourceDictionary shared)
+    {
+        var owner = new ResourceDictionary();
+        owner.MergedDictionaries.Add(shared);
+        var resource = new object();
+        owner["Local"] = resource;
+        return (new WeakReference(owner), new WeakReference(resource));
+    }
+
+    private static void CollectGarbage()
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
     }
 
     private sealed class TransformingResourceDictionary : ResourceDictionary

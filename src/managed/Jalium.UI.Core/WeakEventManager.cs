@@ -32,7 +32,7 @@ public abstract class WeakEventManager : Jalium.UI.Threading.DispatcherObject
     private readonly ConditionalWeakTable<object, object> _sourceToData = new();
     private readonly List<WeakReference<object>> _knownSources = new();
     private readonly ReaderWriterLockSlim _tableLock = new(LockRecursionPolicy.SupportsRecursion);
-    private int _cleanupRequests;
+    private Threading.Dispatcher? _cleanupDispatcher;
 
     /// <summary>
     /// Initializes a new weak event manager associated with the current dispatcher.
@@ -206,18 +206,30 @@ public abstract class WeakEventManager : Jalium.UI.Threading.DispatcherObject
     /// </summary>
     protected void ScheduleCleanup()
     {
-        if (Interlocked.Increment(ref _cleanupRequests) != 1)
-        {
+        var pending = Volatile.Read(ref _cleanupDispatcher);
+        if (pending is { HasShutdownStarted: false })
             return;
+
+        // Managers can span successive Android UI threads. A queued operation
+        // aborted by dispatcher shutdown will never clear its pending flag.
+        var dispatcher = Dispatcher;
+        if (dispatcher.HasShutdownStarted)
+        {
+            dispatcher = Threading.Dispatcher.FromThread(Thread.CurrentThread)
+                ?? Threading.Dispatcher.MainDispatcher;
+            if (dispatcher == null || dispatcher.HasShutdownStarted)
+                return;
         }
 
+        if (Interlocked.CompareExchange(ref _cleanupDispatcher, dispatcher, pending) != pending)
+            return;
         try
         {
-            Dispatcher.BeginInvoke(Threading.DispatcherPriority.ContextIdle, CleanupOperation);
+            dispatcher.BeginInvoke(Threading.DispatcherPriority.ContextIdle, CleanupOperation);
         }
         catch
         {
-            Interlocked.Exchange(ref _cleanupRequests, 0);
+            Interlocked.CompareExchange(ref _cleanupDispatcher, null, dispatcher);
             throw;
         }
     }
@@ -351,7 +363,7 @@ public abstract class WeakEventManager : Jalium.UI.Threading.DispatcherObject
 
     private void CleanupOperation()
     {
-        Interlocked.Exchange(ref _cleanupRequests, 0);
+        Interlocked.CompareExchange(ref _cleanupDispatcher, null, Threading.Dispatcher.FromThread(Thread.CurrentThread));
         PurgeStaleEntries();
     }
 
@@ -600,20 +612,23 @@ public abstract class WeakEventManager : Jalium.UI.Threading.DispatcherObject
             EnsureNotInUse();
 
             object target = handler.Target ?? s_staticSource;
-            for (int i = _listeners.Count - 1; i >= 0; i--)
-            {
-                if (_listeners[i].Matches(target, handler))
-                {
-                    _listeners.RemoveAt(i);
-                    break;
-                }
-            }
+            int index = _listeners.Count - 1;
+            while (index >= 0 && !_listeners[index].Matches(target, handler))
+                index--;
+            if (index < 0)
+                return;
+            _listeners.RemoveAt(index);
 
             if (_handlerTable.TryGetValue(target, out object? value))
             {
                 if (value is List<Delegate> handlers)
                 {
-                    handlers.Remove(handler);
+                    // Remove the same (last) registration in both lists. Two
+                    // method-group conversions can be equal but distinct, and
+                    // the remaining listener stores its delegate only weakly.
+                    int last = handlers.LastIndexOf(handler);
+                    if (last >= 0)
+                        handlers.RemoveAt(last);
                     if (handlers.Count == 0)
                     {
                         _handlerTable.Remove(target);

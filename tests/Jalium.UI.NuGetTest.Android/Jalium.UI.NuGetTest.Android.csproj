@@ -14,6 +14,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Remove="ActivityLifetimeProbe.cs" Condition="'$(JaliumAndroidLifetimeProbe)' != 'true'" />
     <PackageReference Include="Jalium.UI.Android" Version="$(JaliumPackageVersion)" />
   </ItemGroup>
 

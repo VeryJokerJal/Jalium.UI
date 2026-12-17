@@ -13,6 +13,37 @@ public sealed class DependencyValueStoreMemoryTests(ITestOutputHelper output)
             new PropertyMetadata(null)))
         .ToArray();
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    [InlineData(12)]
+    public void SnapshotLayer_PreservesOnlyRequestedValuesAcrossSubsequentWrites(int count)
+    {
+        var store = new DependencyValueStore();
+        var firstValue = new object();
+        for (int i = 0; i < count; i++)
+        {
+            store.SetLayer(Properties[i], Layer.StyleSetter, new object());
+            if (i % 2 == 0)
+                store.SetLayer(Properties[i], Layer.Local, i == 0 ? firstValue : null);
+        }
+
+        var captured = store.SnapshotLayer(Layer.Local);
+        for (int i = 0; i < count; i++)
+        {
+            store.RemoveLayer(Properties[i], Layer.Local);
+            store.SetLayer(Properties[i], Layer.StyleSetter, new object());
+        }
+
+        Assert.Empty(store.SnapshotLayer(Layer.Local));
+        Assert.Equal((count + 1) / 2, captured.Length);
+        for (int i = 0; i < captured.Length; i++)
+        {
+            Assert.Same(Properties[i * 2], captured[i].Key);
+            Assert.Same(i == 0 ? firstValue : null, captured[i].Value);
+        }
+    }
+
     [Fact]
     public void FirstRegisteredProperty_DoesNotAppearInEmptyOrClearedStore()
     {

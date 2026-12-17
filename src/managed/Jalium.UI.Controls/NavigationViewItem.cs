@@ -1,4 +1,6 @@
-﻿using Jalium.UI.Input;
+﻿using System.Diagnostics;
+using Jalium.UI.Animation;
+using Jalium.UI.Input;
 using Jalium.UI.Interop;
 using Jalium.UI.Media;
 using Jalium.UI.Media.Animation;
@@ -423,7 +425,7 @@ public class NavigationViewItem : ContentControl
         StopExpandAnimation();
 
         _expandAnimationTargetExpanded = expanded;
-        _expandAnimationStartTick = Environment.TickCount64;
+        _expandAnimationStartTick = AnimationManager.CurrentFrameTimestampOrNow;
         _expandAnimationFromHeight = startHeight;
         _expandAnimationToHeight = targetHeight;
         _expandAnimationFromAngle = startAngle;
@@ -436,9 +438,9 @@ public class NavigationViewItem : ContentControl
         _childrenPanel.ClipToBounds = true;
         _childrenPanel.MaxHeight = Math.Max(0, startHeight);
 
-        _expandAnimTimer = new Threading.DispatcherTimer
+        _expandAnimTimer = new Threading.DispatcherTimer(Threading.DispatcherPriority.Render, Dispatcher)
         {
-            Interval = TimeSpan.FromMilliseconds(Math.Max(1, CompositionTarget.FrameIntervalMs))
+            Interval = TimeSpan.Zero
         };
         _expandAnimTimer.Tick += OnExpandAnimationTick;
         _expandAnimTimer.Start();
@@ -451,7 +453,7 @@ public class NavigationViewItem : ContentControl
         var durationMs = _expandAnimationTargetExpanded
             ? ExpandAnimationDurationMs
             : CollapseAnimationDurationMs;
-        var elapsedMs = Math.Max(0, Environment.TickCount64 - _expandAnimationStartTick);
+        var elapsedMs = Stopwatch.GetElapsedTime(_expandAnimationStartTick, AnimationManager.CurrentFrameTimestampOrNow).TotalMilliseconds;
         var progress = durationMs <= 0
             ? 1.0
             : Math.Clamp(elapsedMs / durationMs, 0.0, 1.0);

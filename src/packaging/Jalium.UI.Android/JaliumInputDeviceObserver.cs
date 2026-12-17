@@ -18,7 +18,7 @@ internal sealed class JaliumInputDeviceObserver : Java.Lang.Object, InputManager
 
     internal JaliumInputDeviceObserver(Activity activity, long activityGeneration)
     {
-        _inputManager = activity.GetSystemService(Context.InputService) as InputManager;
+        _inputManager = activity.ApplicationContext?.GetSystemService(Context.InputService) as InputManager;
         _activityGeneration = activityGeneration;
     }
 

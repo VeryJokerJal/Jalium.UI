@@ -114,6 +114,7 @@ internal static class CssCustomProperties
     internal static HashSet<string> CyclicNames(IReadOnlyDictionary<string, HashSet<string>> edges)
     {
         var cyclic = new HashSet<string>(StringComparer.Ordinal);
+        if (edges.Count == 0 || !edges.Values.Any(static set => set.Count != 0)) return cyclic;
         var index = new Dictionary<string, int>(StringComparer.Ordinal);
         var low = new Dictionary<string, int>(StringComparer.Ordinal);
         var stack = new Stack<string>(); var active = new HashSet<string>(StringComparer.Ordinal);
@@ -130,10 +131,16 @@ internal static class CssCustomProperties
                 else if (active.Contains(dependency)) low[name] = Math.Min(low[name], index[dependency]);
             }
             if (low[name] != index[name]) return;
-            var component = new List<string>();
+            // At a component root the stack contains the whole component. Most
+            // properties are singletons, so avoid a temporary list per property.
+            bool isCycle = stack.Peek() != name || edges[name].Contains(name);
             string member;
-            do { member = stack.Pop(); active.Remove(member); component.Add(member); } while (member != name);
-            if (component.Count > 1 || edges[name].Contains(name)) cyclic.UnionWith(component);
+            do
+            {
+                member = stack.Pop();
+                active.Remove(member);
+                if (isCycle) cyclic.Add(member);
+            } while (member != name);
         }
         foreach (var name in edges.Keys) if (!index.ContainsKey(name)) Visit(name, 0);
         return cyclic;

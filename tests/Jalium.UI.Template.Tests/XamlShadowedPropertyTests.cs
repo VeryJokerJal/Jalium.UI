@@ -3,6 +3,8 @@ using Jalium.UI.Markup;
 
 namespace Jalium.UI.Tests;
 
+// Applying the template resolves dispatcher-owned resources from the shared theme.
+[Collection("macOS Window globals")]
 public sealed class XamlShadowedPropertyTests
 {
     [Fact]

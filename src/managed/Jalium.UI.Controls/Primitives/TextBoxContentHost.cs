@@ -42,6 +42,35 @@ internal sealed class TextBoxContentHost : FrameworkElement
     /// </summary>
     public TextBoxBase Owner => _owner;
 
+    // The stock TextBox publishes caret rectangles in this renderer's coordinates.
+    // A custom text control can draw its own caret in a different coordinate space.
+    internal bool UsesLocalCaret => _owner.GetType() == typeof(TextBox);
+
+    internal bool CanLimitCaretDamage(Rect beforeLayout, Rect lastPainted)
+    {
+        if (!UsesLocalCaret || !_owner.IsKeyboardFocused ||
+            beforeLayout.IsEmpty || beforeLayout.Width <= 0 || beforeLayout.Height <= 0 ||
+            beforeLayout != lastPainted || beforeLayout != GetDirtyRenderBounds() ||
+            Styling.CssTransform3D.ChainHas3DTransform(this))
+        {
+            return false;
+        }
+
+        // Equal bounding boxes alone cannot rule out a changed transform, or
+        // an effect that samples the caret outside its local rectangle.
+        for (Visual? visual = this; visual != null; visual = visual.VisualParent)
+        {
+            if (visual is UIElement ancestor &&
+                (ancestor.RenderTransform != null || ancestor.Effect is { HasEffect: true } ||
+                 ancestor.BackdropEffect is { HasEffect: true } || ancestor.GetExtraDirtyPadding() > 0))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     /// <inheritdoc />
     protected override Size MeasureOverride(Size availableSize)
     {

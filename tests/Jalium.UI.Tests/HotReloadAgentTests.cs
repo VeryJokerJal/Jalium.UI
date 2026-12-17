@@ -8,6 +8,7 @@ namespace Jalium.UI.Tests;
 /// HotReloadAgent 传输层端到端（进程内）：环境变量激活 → 组件注册惰性起 agent →
 /// 客户端按协议发帧 → ApplyPatch 真实改到已注册实例 → 回包可解析；二连验证 accept 循环。
 /// 测试线程即"UI 线程"（Dispatcher.MainDispatcher 为 null 时 agent 在管道线程内联 ApplyPatch）。
+[Collection("Application")]
 public class HotReloadAgentTests
 {
     private const string Pres = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
@@ -15,7 +16,16 @@ public class HotReloadAgentTests
     [Fact]
     public void Agent_EndToEnd_PatchesRegisteredInstanceOverPipe()
     {
-        var pipeName = "jalium.hotreload.test." + Guid.NewGuid().ToString("N");
+        var id = Guid.NewGuid().ToString("N");
+        var pipeName = "jalium.hotreload.test." + id;
+        if (OperatingSystem.IsMacOS())
+        {
+            // Match the IDE's absolute paths. A prefixed TMPDIR socket may exceed 103 bytes.
+            var path = Path.Combine(Path.GetTempPath(), "jhr-" + id);
+            pipeName = Encoding.UTF8.GetByteCount(path) <= 103 ? path : Path.Combine("/tmp", "jhr-" + id);
+        }
+        var previousPipe = Environment.GetEnvironmentVariable(HotReloadAgent.PipeEnvironmentVariable);
+        var previousInline = HotReloadAgent.ApplyInlineForTests;
         Environment.SetEnvironmentVariable(HotReloadAgent.PipeEnvironmentVariable, pipeName);
         // 测试进程的 MainDispatcher 被捕获但不泵浦，BeginInvoke 永不执行——切内联应用（生产不设）。
         HotReloadAgent.ApplyInlineForTests = true;
@@ -62,7 +72,8 @@ public class HotReloadAgentTests
         }
         finally
         {
-            Environment.SetEnvironmentVariable(HotReloadAgent.PipeEnvironmentVariable, null);
+            HotReloadAgent.ApplyInlineForTests = previousInline;
+            Environment.SetEnvironmentVariable(HotReloadAgent.PipeEnvironmentVariable, previousPipe);
         }
     }
 

@@ -1,3 +1,4 @@
+using Jalium.UI.Controls.Editor;
 using Jalium.UI.Media;
 
 namespace Jalium.UI.Controls;
@@ -390,6 +391,10 @@ public class MarkdownCodePresenter : MarkdownBlockPresenter
         DependencyProperty.Register(nameof(CodeLanguage), typeof(string), typeof(MarkdownCodePresenter),
             new PropertyMetadata(null));
 
+    /// <summary>Optional highlighter factory forwarded to the text part by the code block template.</summary>
+    public static readonly DependencyProperty HighlighterFactoryProperty =
+        MarkdownCodeTextPresenter.HighlighterFactoryProperty.AddOwner(typeof(MarkdownCodePresenter), new PropertyMetadata(null));
+
     /// <summary>
     /// Identifies the <see cref="ShowLineNumbers"/> dependency property.
     /// </summary>
@@ -447,6 +452,13 @@ public class MarkdownCodePresenter : MarkdownBlockPresenter
     {
         get => (string?)GetValue(CodeLanguageProperty);
         set => SetValue(CodeLanguageProperty, value);
+    }
+
+    /// <summary>Creates a highlighter for the code language.</summary>
+    public Func<string?, ISyntaxHighlighter?>? HighlighterFactory
+    {
+        get => (Func<string?, ISyntaxHighlighter?>?)GetValue(HighlighterFactoryProperty);
+        set => SetValue(HighlighterFactoryProperty, value);
     }
 
     /// <summary>是否显示行号栏。</summary>

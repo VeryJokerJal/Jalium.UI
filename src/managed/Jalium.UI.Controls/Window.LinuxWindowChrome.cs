@@ -10,7 +10,6 @@ namespace Jalium.UI;
 public partial class Window
 {
     private PlatformWindowDecorationMode _linuxDecorationMode;
-    private bool _linuxFocusVisibilityPending;
     private bool _linuxRenderingSuspended;
     private PlatformWindowResizeEdges _linuxResizableEdges = PlatformWindowResizeEdges.All;
     private bool _linuxIsTiled;
@@ -133,18 +132,7 @@ public partial class Window
         ApplyTitleBarPresentation();
         InvalidateMeasure();
         RequestFullInvalidation();
-        if (changesTitleBar) _linuxFocusVisibilityPending = true;
-    }
-
-    private bool RestoreLinuxFocusedElementVisibilityAfterLayout()
-    {
-        if (!_linuxFocusVisibilityPending) return false;
-        _linuxFocusVisibilityPending = false;
-        if (_isClosing || _managedTeardownStarted ||
-            Keyboard.FocusedElement is not FrameworkElement focused ||
-            !focused.IsVisible || !IsDescendantOf(focused, this)) return false;
-        focused.BringIntoView();
-        return !_isClosing && !_managedTeardownStarted && (!IsMeasureValid || !IsArrangeValid);
+        if (changesTitleBar) _focusVisibilityPending = true;
     }
 
     private bool IsLinuxInputTargetValid(UIElement element) => IsEnabled &&

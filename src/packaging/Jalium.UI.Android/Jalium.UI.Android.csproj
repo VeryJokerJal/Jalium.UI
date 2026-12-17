@@ -13,9 +13,16 @@
     <IncludeSymbols>false</IncludeSymbols>
     <SuppressDependenciesWhenPacking>false</SuppressDependenciesWhenPacking>
 
-    <!-- Path to Android native libs (override with JaliumAndroidNativeRoot for custom locations) -->
-    <JaliumAndroidNativeRoot Condition="'$(JaliumAndroidNativeRoot)' == ''">$(MSBuildProjectDirectory)\..\..\..\samples\Jalium.UI.AndroidDemo\libs</JaliumAndroidNativeRoot>
+    <!-- Never fall back to the tracked sample .so files. Their old stamps do
+         not guarantee compatibility with the current managed ABI. -->
+    <JaliumAndroidNativeRoot Condition="'$(JaliumAndroidNativeRoot)' == ''">$(MSBuildProjectDirectory)\..\..\native\out\android-package</JaliumAndroidNativeRoot>
   </PropertyGroup>
+
+  <!-- Check the host workload for both project references and NuGet consumers. -->
+  <Import Project="buildTransitive/Jalium.UI.Android.targets" />
+  <ItemGroup>
+    <None Include="buildTransitive/Jalium.UI.Android.targets" Pack="true" PackagePath="buildTransitive/" />
+  </ItemGroup>
 
   <!-- Reference all Jalium.UI runtime packages (force net10.0 build for cross-platform core libs) -->
   <ItemGroup>

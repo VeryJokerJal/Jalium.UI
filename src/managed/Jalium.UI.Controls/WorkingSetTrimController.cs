@@ -5,7 +5,7 @@ using Jalium.UI.Media;
 namespace Jalium.UI;
 
 /// <summary>
-/// Optional working-set pressure controller.
+/// Optional Windows working-set pressure controller.
 /// Keeps memory in check without fighting frame pacing.
 /// </summary>
 internal sealed class WorkingSetTrimController : IDisposable
@@ -70,6 +70,14 @@ internal sealed class WorkingSetTrimController : IDisposable
 
     public static WorkingSetTrimController? TryCreateFromEnvironment()
     {
+        // Both trimming APIs below are Win32-only. On Android a failed
+        // EmptyWorkingSet would skip the cooldown after GC.Collect and
+        // force another collection on every timer tick, even in background.
+        if (!OperatingSystem.IsWindows())
+        {
+            return null;
+        }
+
         var envValue = Environment.GetEnvironmentVariable("JALIUM_WORKING_SET_TRIM");
         var isGallery = IsGalleryProcess();
 

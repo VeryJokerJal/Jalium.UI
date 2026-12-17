@@ -1,6 +1,7 @@
 #pragma once
 
 #include "jalium_types.h"
+#include "jalium_backend_rtti.h"
 #include "jalium_gradient_transform.h"
 #include "jalium_radial_geometry.h"
 #include "jalium_api.h"  // JALIUM_API export/import decorator for TextFormat helpers
@@ -89,14 +90,14 @@ class DevicePrewarmBackend {
 public:
     virtual JaliumResult PrewarmDevice() = 0;
 protected:
-    ~DevicePrewarmBackend() = default;
+    JALIUM_CAPABILITY_DTOR(DevicePrewarmBackend);
 };
 
 /// Abstract interface for rendering backends.
 /// Each rendering backend (D3D12, Vulkan, etc.) implements this interface.
 class IRenderBackend {
 public:
-    virtual ~IRenderBackend() = default;
+    JALIUM_BACKEND_DTOR(IRenderBackend);
 
     /// Gets the backend type.
     virtual JaliumBackend GetType() const = 0;
@@ -301,7 +302,7 @@ public:
 /// Abstract base class for render targets.
 class RenderTarget {
 public:
-    virtual ~RenderTarget() = default;
+    JALIUM_BACKEND_DTOR(RenderTarget);
 
     /// Creates a composition visual node that can host embedded content (e.g. WebView).
     /// The returned pointer is backend-specific (IUnknown* on Windows) and reference-counted.
@@ -1256,7 +1257,7 @@ class EllipticalClipProvider {
 public:
     virtual JaliumResult PushEllipticalRectClip(const JaliumEllipticalRectClip& clip) = 0;
 protected:
-    ~EllipticalClipProvider() = default;
+    JALIUM_CAPABILITY_DTOR(EllipticalClipProvider);
 };
 
 /// Optional path clip extension. Command encoding matches RenderTarget::FillPath.
@@ -1266,7 +1267,7 @@ public:
     virtual JaliumResult PushPathClip(float startX, float startY,
         const float* commands, uint32_t commandLength, int32_t fillRule) = 0;
 protected:
-    ~PathClipProvider() = default;
+    JALIUM_CAPABILITY_DTOR(PathClipProvider);
 };
 
 class StrokePathClipProvider {
@@ -1276,7 +1277,7 @@ public:
         int32_t join, float miter, int32_t cap, const float* dash, uint32_t dashCount,
         float phase, int32_t edgeMode) = 0;
 protected:
-    ~StrokePathClipProvider() = default;
+    JALIUM_CAPABILITY_DTOR(StrokePathClipProvider);
 };
 
 /// Optional element blur kernel extension. 0 is Gaussian, 1 is Box.
@@ -1286,7 +1287,7 @@ public:
     virtual JaliumResult DrawBlurEffectWithKernel(float x, float y, float w, float h,
         float radius, int32_t kernelType, float uvOffsetX, float uvOffsetY) = 0;
 protected:
-    ~BlurKernelProvider() = default;
+    JALIUM_CAPABILITY_DTOR(BlurKernelProvider);
 };
 
 /// Optional effect-contour extension. Keeping it outside RenderTarget preserves the
@@ -1306,7 +1307,7 @@ public:
         float uvOffsetX, float uvOffsetY,
         const JaliumEllipticalRectClip& contour) = 0;
 protected:
-    ~EllipticalEffectProvider() = default;
+    JALIUM_CAPABILITY_DTOR(EllipticalEffectProvider);
 };
 
 /// Optional outer-shadow extension. The supplied contour already includes CSS spread;
@@ -1321,7 +1322,7 @@ public:
         float uvOffsetX, float uvOffsetY,
         const JaliumEllipticalRectClip& spreadContour) = 0;
 protected:
-    ~SpreadShadowProvider() = default;
+    JALIUM_CAPABILITY_DTOR(SpreadShadowProvider);
 };
 
 /// CSS outer box-shadow uses the spread contour for Gaussian coverage and
@@ -1336,7 +1337,7 @@ public:
         const JaliumEllipticalRectClip& originalContour,
         const JaliumEllipticalRectClip& spreadContour) = 0;
 protected:
-    ~CssBoxShadowProvider() = default;
+    JALIUM_CAPABILITY_DTOR(CssBoxShadowProvider);
 };
 
 /// Paint CSS shadow geometry directly into the active filter capture.
@@ -1355,7 +1356,7 @@ public:
         float r, float g, float b, float a,
         const JaliumEllipticalRectClip& contour) = 0;
 protected:
-    ~CssShadowLayerProvider() = default;
+    JALIUM_CAPABILITY_DTOR(CssShadowLayerProvider);
 };
 
 /// Optional CSS filter shadow path. It blurs the captured input alpha mask;
@@ -1369,7 +1370,7 @@ public:
         float blurRadius, float offsetX, float offsetY,
         float r, float g, float b, float a) = 0;
 protected:
-    ~FilterDropShadowProvider() = default;
+    JALIUM_CAPABILITY_DTOR(FilterDropShadowProvider);
 };
 
 /// Paints a CSS text-shadow list from one isolated text-and-decoration alpha
@@ -1384,7 +1385,7 @@ public:
         const float* layers, uint32_t layerCount,
         bool compositeSource) = 0;
 protected:
-    ~CssTextShadowProvider() = default;
+    JALIUM_CAPABILITY_DTOR(CssTextShadowProvider);
 };
 
 /// Optional diagnostic for the most recent custom pixel-shader draw.
@@ -1392,7 +1393,7 @@ class ShaderEffectStatusProvider {
 public:
     virtual JaliumResult GetLastShaderEffectResult() const = 0;
 protected:
-    ~ShaderEffectStatusProvider() = default;
+    JALIUM_CAPABILITY_DTOR(ShaderEffectStatusProvider);
 };
 
 /// Optional CSS blend compositor. The source is the last completed effect
@@ -1402,7 +1403,7 @@ public:
     virtual bool SupportsBlendModes() const = 0;
     virtual JaliumResult DrawBlendEffect(uint32_t mode, float x, float y, float w, float h) = 0;
 protected:
-    ~BlendEffectProvider() = default;
+    JALIUM_CAPABILITY_DTOR(BlendEffectProvider);
 };
 
 /// Optional group mask compositor; alpha bytes are borrowed only for this call.
@@ -1414,7 +1415,7 @@ public:
         uint32_t width,uint32_t height,uint32_t stride,float maskX,float maskY,float maskW,float maskH,
         float captureX,float captureY,float captureW,float captureH)=0;
 protected:
-    ~AlphaMaskEffectProvider()=default;
+    JALIUM_CAPABILITY_DTOR(AlphaMaskEffectProvider);
 };
 
 /// Optional ordered color-matrix filter chain. Each stage receives the prior
@@ -1426,7 +1427,7 @@ public:
         float x, float y, float w, float h,
         const float* matrices, uint32_t matrixCount) = 0;
 protected:
-    ~ColorMatrixChainProvider() = default;
+    JALIUM_CAPABILITY_DTOR(ColorMatrixChainProvider);
 };
 
 /// Optional CSS inset-shadow layer. The captured original content has already
@@ -1440,7 +1441,7 @@ public:
         float uvOffsetX, float uvOffsetY,
         const JaliumEllipticalRectClip& contour) = 0;
 protected:
-    ~InsetShadowLayerProvider() = default;
+    JALIUM_CAPABILITY_DTOR(InsetShadowLayerProvider);
 };
 
 /// Optional side interface for CPU render targets that own a persistent main
@@ -1453,13 +1454,13 @@ public:
     virtual JaliumResult CompactIdleFramebufferStorage() = 0;
     virtual JaliumResult QueryMainFramebufferOwnedBytes(uint64_t* outBytes) const = 0;
 protected:
-    ~CpuFramebufferStorageProvider() = default;
+    JALIUM_CAPABILITY_DTOR(CpuFramebufferStorageProvider);
 };
 
 /// Abstract base class for brushes.
 class Brush {
 public:
-    virtual ~Brush() = default;
+    JALIUM_BACKEND_DTOR(Brush);
     virtual JaliumBrushType GetType() const = 0;
 };
 
@@ -1468,7 +1469,7 @@ class GradientColorInterpolationProvider {
 public:
     virtual JaliumResult SetColorInterpolationMode(uint32_t mode) = 0;
 protected:
-    ~GradientColorInterpolationProvider() = default;
+    JALIUM_CAPABILITY_DTOR(GradientColorInterpolationProvider);
 };
 
 class GradientColorInterpolationState : public GradientColorInterpolationProvider, public GradientPaintTransformState {
@@ -1487,14 +1488,14 @@ class FontUnitMetricsProvider {
 public:
     virtual JaliumResult GetFontUnitMetrics(JaliumFontUnitMetrics* metrics) = 0;
 protected:
-    ~FontUnitMetricsProvider() = default;
+    JALIUM_CAPABILITY_DTOR(FontUnitMetricsProvider);
 };
 
 class FontMathConstantsProvider {
 public:
     virtual JaliumResult GetFontMathConstants(JaliumFontMathConstants* constants) = 0;
 protected:
-    ~FontMathConstantsProvider() = default;
+    JALIUM_CAPABILITY_DTOR(FontMathConstantsProvider);
 };
 
 // Optional capability: existing TextFormat implementations keep their ABI.
@@ -1504,7 +1505,7 @@ public:
         float maxWidth, float maxHeight, uint32_t textPosition, uint32_t length,
         JaliumTextRangeMetrics* result) = 0;
 protected:
-    ~TextRangeMetricsProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextRangeMetricsProvider);
 };
 
 class TextLineMetricsProvider {
@@ -1513,7 +1514,7 @@ public:
         float maxWidth, float maxHeight, uint32_t textPosition, int32_t backwardAffinity,
         JaliumTextLineMetrics* result) = 0;
 protected:
-    ~TextLineMetricsProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextLineMetricsProvider);
 };
 
 // Ordered font fallback is an optional capability, independent of TextFormat's ABI.
@@ -1521,7 +1522,7 @@ class TextFontFallbackProvider {
 public:
     virtual JaliumResult SetFontFallbacks(TextFormat* const* formats, uint32_t count) = 0;
 protected:
-    ~TextFontFallbackProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextFontFallbackProvider);
 };
 
 // Optional paragraph direction leaves the legacy TextFormat vtable intact.
@@ -1530,7 +1531,7 @@ public:
     // 0 = explicit LTR, 1 = explicit RTL, 2 = first-strong (default LTR).
     virtual JaliumResult SetTextDirection(int32_t direction) = 0;
 protected:
-    ~TextDirectionProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextDirectionProvider);
 };
 
 // Optional feature capability leaves the legacy TextFormat vtable intact.
@@ -1538,7 +1539,7 @@ class TextFontFeatureProvider {
 public:
     virtual JaliumResult SetFontFeatures(const JaliumFontFeature* features, uint32_t count) = 0;
 protected:
-    ~TextFontFeatureProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextFontFeatureProvider);
 };
 
 // Separate query capability preserves existing backend and feature vtables.
@@ -1547,7 +1548,7 @@ public:
     virtual JaliumResult GetFontFeatureSupport(uint32_t tables, const uint32_t* tags, uint32_t count,
         uint8_t* supported) const = 0;
 protected:
-    ~TextFontFeatureQueryProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextFontFeatureQueryProvider);
 };
 
 // Semantic caps requests are separate from raw OpenType feature switches.
@@ -1557,7 +1558,7 @@ public:
     virtual JaliumResult SetFontCaps(uint32_t variant, uint32_t flags,
         const char* language, uint32_t languageLength) = 0;
 protected:
-    ~TextFontCapsProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextFontCapsProvider);
 };
 
 // Optional fragment context keeps every pre-existing text-format vtable intact.
@@ -1565,7 +1566,7 @@ class TextFontCapsContextProvider {
 public:
     virtual JaliumResult SetFontCapsContext(uint32_t boundaries) = 0;
 protected:
-    ~TextFontCapsContextProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextFontCapsContextProvider);
 };
 
 class TextFontCapsContinuationProvider {
@@ -1573,7 +1574,7 @@ public:
     // 0=none, 1=uppercase at synthesized size, 2=lowercase with native smcp.
     virtual JaliumResult SetFontCapsContinuation(uint32_t operation) = 0;
 protected:
-    ~TextFontCapsContinuationProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextFontCapsContinuationProvider);
 };
 
 class TextFontFaceMetricsProvider {
@@ -1581,7 +1582,7 @@ public:
     virtual JaliumResult SetFontFaceMetrics(const JaliumFontFaceMetrics* metrics, float* usedSize) = 0;
     virtual JaliumResult GetFontInkBounds(const wchar_t* text, uint32_t length, JaliumTextRangeMetrics* bounds) = 0;
 protected:
-    ~TextFontFaceMetricsProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextFontFaceMetricsProvider);
 };
 
 // Ink bounds are useful even on formats without font-face metric overrides.
@@ -1590,7 +1591,7 @@ class TextFontInkBoundsProvider {
 public:
     virtual JaliumResult GetFontInkBounds(const wchar_t* text, uint32_t length, JaliumTextRangeMetrics* bounds) = 0;
 protected:
-    ~TextFontInkBoundsProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextFontInkBoundsProvider);
 };
 
 // Independent optional capability preserves pre-existing text-format vtables.
@@ -1600,42 +1601,42 @@ public:
         const JaliumFontVariation* axes, uint32_t count, float* usedSize) = 0;
     virtual JaliumResult GetFontAspectMetric(uint32_t metric, double* aspect) = 0;
 protected:
-    ~TextFontSizeAdjustProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextFontSizeAdjustProvider);
 };
 
 class TextFontOpticalVariationProvider {
 public:
     virtual JaliumResult SetFontOpticalVariations(const JaliumFontVariation* axes, uint32_t count, uint32_t mode) = 0;
 protected:
-    ~TextFontOpticalVariationProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextFontOpticalVariationProvider);
 };
 
 class TextFontVariationProvider {
 public:
     virtual JaliumResult SetFontVariations(const JaliumFontVariation* axes, uint32_t count) = 0;
 protected:
-    ~TextFontVariationProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextFontVariationProvider);
 };
 
 class TextFontEmojiProvider {
 public:
     virtual JaliumResult SetFontEmoji(uint32_t variant, uint32_t after) = 0;
 protected:
-    ~TextFontEmojiProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextFontEmojiProvider);
 };
 
 class TextFontPositionProvider {
 public:
     virtual JaliumResult SetFontPosition(uint32_t variant, uint32_t flags, uint32_t runMode) = 0;
 protected:
-    ~TextFontPositionProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextFontPositionProvider);
 };
 
 class TextParagraphPositionProvider {
 public:
     virtual JaliumResult GetPositionModes(uint8_t* modes, uint32_t length) const = 0;
 protected:
-    ~TextParagraphPositionProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextParagraphPositionProvider);
 };
 
 class TextFontCharacterProvider {
@@ -1644,7 +1645,7 @@ public:
     virtual JaliumResult GetCharacterCoverage(const uint32_t* characters, uint32_t count, uint8_t* supported) const = 0;
     virtual JaliumResult SetFontDisplay(const JaliumFontDisplayEntry* entries, uint32_t count) = 0;
 protected:
-    ~TextFontCharacterProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextFontCharacterProvider);
 };
 
 // Width-aware creation is additive; legacy backend and text-format vtables stay intact.
@@ -1653,13 +1654,13 @@ public:
     virtual TextFormat* CreateTextFormatWithWidth(const wchar_t* family, float size,
         int32_t weight, int32_t style, float widthPercentage) = 0;
 protected:
-    ~TextFormatWidthFactory() = default;
+    JALIUM_CAPABILITY_DTOR(TextFormatWidthFactory);
 };
 
 // Separate capabilities keep legacy TextFormat and RenderTarget vtables intact.
 class TextParagraph {
 public:
-    virtual ~TextParagraph() = default;
+    JALIUM_BACKEND_DTOR(TextParagraph);
     virtual uint32_t LineCount() const = 0;
     virtual JaliumResult GetLine(uint32_t index, JaliumParagraphLineMetrics* result) const = 0;
     virtual JaliumResult GetFragments(uint32_t line, JaliumTextFragmentMetrics* results,
@@ -1675,7 +1676,7 @@ class TextParagraphCapsOperationsProvider {
 public:
     virtual JaliumResult GetCapsOperations(uint8_t* operations, uint32_t length) const = 0;
 protected:
-    ~TextParagraphCapsOperationsProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextParagraphCapsOperationsProvider);
 };
 
 class TextParagraphSourceBoundsProvider {
@@ -1683,7 +1684,7 @@ public:
     virtual JaliumResult GetSourceBounds(uint32_t line, uint32_t start, uint32_t length,
         JaliumTextRangeMetrics* result) const = 0;
 protected:
-    ~TextParagraphSourceBoundsProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextParagraphSourceBoundsProvider);
 };
 
 // Optional per-source typography, without changing TextFormat or span ABI.
@@ -1691,7 +1692,7 @@ class TextOrientationProvider {
 public:
     virtual JaliumResult SetTextOrientation(int32_t orientation, int32_t baseline) = 0;
 protected:
-    ~TextOrientationProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextOrientationProvider);
 };
 
 class TextParagraphProvider {
@@ -1700,7 +1701,7 @@ public:
         const JaliumTextSpan* spans, uint32_t spanCount, float width, float minLineHeight,
         int32_t alignment, int32_t direction) = 0;
 protected:
-    ~TextParagraphProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextParagraphProvider);
 };
 
 // Optional creation capability: leave the original provider vtable unchanged.
@@ -1711,7 +1712,7 @@ public:
         const JaliumTextSpacingUnit* units, uint32_t unitCount,
         float width, float minLineHeight, int32_t direction) = 0;
 protected:
-    ~TextParagraphSpacingProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextParagraphSpacingProvider);
 };
 
 // Paint is supplied per source slice after shaping, so paint-only source
@@ -1723,7 +1724,7 @@ public:
         const JaliumTextSpacingUnit* units, uint32_t unitCount,
         float width, float minLineHeight, int32_t direction) = 0;
 protected:
-    ~TextParagraphContextProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextParagraphContextProvider);
 };
 
 class TextParagraphAdvanceProvider {
@@ -1733,7 +1734,7 @@ public:
         const JaliumTextAdvanceUnit* units, uint32_t unitCount,
         float width, float minLineHeight, int32_t direction, bool contextPaint) = 0;
 protected:
-    ~TextParagraphAdvanceProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextParagraphAdvanceProvider);
 };
 
 class TextParagraphWrappingProvider {
@@ -1742,7 +1743,7 @@ public:
         const JaliumTextSpan* spans, uint32_t spanCount, float width, float minLineHeight,
         int32_t alignment, int32_t direction, int32_t wrapping) = 0;
 protected:
-    ~TextParagraphWrappingProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextParagraphWrappingProvider);
 };
 
 // Glyphs are shaped for vertical typography, while paragraph metrics retain
@@ -1754,7 +1755,7 @@ public:
         const JaliumTextSpan* spans, uint32_t spanCount, float inlineSize, float minColumnWidth,
         int32_t alignment, int32_t direction, int32_t wrapping) = 0;
 protected:
-    ~TextParagraphVerticalProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextParagraphVerticalProvider);
 };
 
 class TextParagraphVerticalAdvanceProvider {
@@ -1764,7 +1765,7 @@ public:
         const JaliumTextAdvanceUnit* units, uint32_t unitCount,
         float inlineSize, float minColumnWidth, int32_t direction, bool contextPaint) = 0;
 protected:
-    ~TextParagraphVerticalAdvanceProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextParagraphVerticalAdvanceProvider);
 };
 
 // Optional capability: keep the existing paragraph vtable ABI unchanged.
@@ -1775,7 +1776,7 @@ public:
         uint32_t selectionStart, uint32_t selectionLength, int32_t direction,
         bool backwardAffinity, JaliumParagraphCaret* result) const = 0;
 protected:
-    ~TextParagraphNavigationProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextParagraphNavigationProvider);
 };
 
 // Upright character units and used LTR direction. This optional capability
@@ -1790,7 +1791,7 @@ public:
         const JaliumTextAdvanceUnit* units, uint32_t unitCount,
         float inlineSize, float minColumnWidth, int32_t direction, bool contextPaint) = 0;
 protected:
-    ~TextParagraphUprightProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextParagraphUprightProvider);
 };
 
 class TextParagraphCombineProvider {
@@ -1802,7 +1803,7 @@ public:
         float inlineSize, float minColumnWidth, int32_t alignment, int32_t direction,
         int32_t wrapping, int32_t orientation, bool contextPaint) = 0;
 protected:
-    ~TextParagraphCombineProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextParagraphCombineProvider);
 };
 
 // Optional render-target capability. Ranges address UTF-16 source positions;
@@ -1811,7 +1812,7 @@ class TextGlyphRangeRenderProvider {
 public:
     virtual JaliumResult SetTextGlyphRanges(const uint32_t* pairs, uint32_t count, int32_t mode) = 0;
 protected:
-    ~TextGlyphRangeRenderProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextGlyphRangeRenderProvider);
 };
 
 class TextParagraphRenderProvider {
@@ -1819,7 +1820,7 @@ public:
     virtual void RenderParagraphLine(TextParagraph* paragraph, uint32_t line,
         float x, float y, float opacity) = 0;
 protected:
-    ~TextParagraphRenderProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextParagraphRenderProvider);
 };
 
 class TextParagraphSliceRenderProvider {
@@ -1827,7 +1828,7 @@ public:
     virtual JaliumResult RenderParagraphSlice(TextParagraph* paragraph, uint32_t line,
         float x, float y, uint32_t start, uint32_t length, const float* rgba) = 0;
 protected:
-    ~TextParagraphSliceRenderProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextParagraphSliceRenderProvider);
 };
 
 // Paint retained paragraph glyphs with a caller-supplied brush. Keep this an
@@ -1837,12 +1838,12 @@ public:
     virtual JaliumResult RenderParagraphBrush(TextParagraph* paragraph, uint32_t line,
         float x, float y, uint32_t start, uint32_t length, Brush* brush) = 0;
 protected:
-    ~TextParagraphBrushRenderProvider() = default;
+    JALIUM_CAPABILITY_DTOR(TextParagraphBrushRenderProvider);
 };
 
 class TextFormat {
 public:
-    virtual ~TextFormat() = default;
+    JALIUM_BACKEND_DTOR(TextFormat);
     virtual void SetAlignment(int32_t alignment) = 0;
     virtual void SetParagraphAlignment(int32_t alignment) = 0;
     virtual void SetTrimming(int32_t trimming) = 0;
@@ -1943,7 +1944,7 @@ protected:
 /// Abstract base class for bitmaps.
 class Bitmap {
 public:
-    virtual ~Bitmap() = default;
+    JALIUM_BACKEND_DTOR(Bitmap);
     virtual uint32_t GetWidth() const = 0;
     virtual uint32_t GetHeight() const = 0;
 
@@ -1966,7 +1967,7 @@ public:
 /// Vulkan).
 class VideoSurface {
 public:
-    virtual ~VideoSurface() = default;
+    JALIUM_BACKEND_DTOR(VideoSurface);
     /// Releases the caller-owned reference. Most surfaces are exclusively
     /// owned and delete immediately; externally imported surfaces may retain
     /// themselves until render-fence references have completed.

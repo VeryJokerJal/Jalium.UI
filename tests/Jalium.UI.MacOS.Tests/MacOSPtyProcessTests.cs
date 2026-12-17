@@ -64,6 +64,49 @@ public sealed class MacOSPtyProcessTests
         Assert.True(session.HasExited);
     }
 
+    [Fact]
+    public async Task ExplicitArgumentsAndUnicodeSurviveARealProcessExit()
+    {
+        using var process = new TerminalProcess();
+        var done = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var output = new StringBuilder();
+        process.OutputReceived += text => output.Append(text);
+        process.ProcessExited += code => done.TrySetResult(code);
+        // The first read contains only a leading byte. The second ends part-way through an emoji.
+        const string run = "printf '\\344'; sleep .1; printf '\\270\\255\\360\\237'; sleep .1; " +
+            "printf '\\231\\202'; printf '<%s>' \"$ONE_TEST_LABEL\" \"$@\"; exit 7";
+        string[] arguments = ["-c", run, "probe", "", "two words", @"a\b\", "q\"uote", "测试", ""];
+        var before = Environment.GetEnvironmentVariable("ONE_TEST_LABEL");
+        process.Start("/bin/sh", workingDirectory: PhysicalTempDirectory(), argumentList: arguments,
+            environment: new Dictionary<string, string> { ["ONE_TEST_LABEL"] = "本地会话" });
+        Assert.Equal(7, await done.Task.WaitAsync(TimeSpan.FromSeconds(6)));
+        Assert.Equal("中🙂<本地会话><><two words><a\\b\\><q\"uote><测试><>", output.ToString());
+        Assert.Equal(before, Environment.GetEnvironmentVariable("ONE_TEST_LABEL"));
+    }
+
+    [Fact]
+    public void EnvironmentOverridesArePrivateAndInvalidEntriesAreRejectedBeforeStarting()
+    {
+        using var process = new TerminalProcess();
+        Assert.Throws<ArgumentException>(() => process.Start("/bin/sh", argumentList: ["a\0b"]));
+        Assert.Throws<ArgumentException>(() => process.Start("/bin/sh",
+            environment: new Dictionary<string, string> { ["a=b"] = "C" }));
+        Assert.Throws<ArgumentException>(() => process.Start("/bin/sh",
+            environment: new Dictionary<string, string> { ["NAME"] = "C\0D" }));
+        Assert.False(process.IsRunning);
+        Assert.Null(ConPty.BuildEnvironmentBlock(null));
+        var block = ConPty.BuildEnvironmentBlock(new Dictionary<string, string>
+        {
+            ["ONE_PTY_PROBE"] = "original", ["one_pty_probe"] = "中文=A", ["ONE_PTY_EMPTY"] = ""
+        });
+        Assert.NotNull(block);
+        Assert.True(block.EndsWith("\0\0", StringComparison.Ordinal));
+        var entries = block.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal("ONE_PTY_PROBE=中文=A", Assert.Single(entries,
+            e => e.StartsWith("ONE_PTY_PROBE=", StringComparison.OrdinalIgnoreCase)));
+        Assert.Contains("ONE_PTY_EMPTY=", entries);
+    }
+
     private static string PhysicalTempDirectory()
     {
         var temp = Path.GetTempPath();

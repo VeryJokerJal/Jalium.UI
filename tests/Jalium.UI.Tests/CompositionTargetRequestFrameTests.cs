@@ -77,8 +77,18 @@ public sealed class CompositionTargetRequestFrameTests
     public void MacOSDisplayTickRendersInTheFrameTurnWhenTheQueueDrains(
         bool hasPendingWork, bool processingDisabled, bool backgroundThread, bool enqueuesDuringFrame)
     {
-        var dispatcher = Dispatcher.GetForCurrentThread();
-        dispatcher.ProcessQueue();
+        // Other window tests can leave timers targeting the runner's dispatcher.
+        // Leave their queues alone. Here only the test may enqueue work between
+        // FrameStarting and FrameReady, which determines whether render is inline.
+        using var frameScope = new CompositionTargetTestScope();
+        var worker = new CompositionTargetDispatcherLifetimeTests.DispatcherWorker(dispatcher =>
+            VerifyDisplayTick(dispatcher, hasPendingWork, processingDisabled, backgroundThread, enqueuesDuringFrame));
+        worker.Finish();
+    }
+
+    private static void VerifyDisplayTick(Dispatcher dispatcher, bool hasPendingWork,
+        bool processingDisabled, bool backgroundThread, bool enqueuesDuringFrame)
+    {
         var compositionType = typeof(CompositionTarget);
         var mainDispatcherField = GetStaticField(dispatcher.CoreDispatcher.GetType(), "_mainDispatcher");
         var previousMainDispatcher = mainDispatcherField.GetValue(null);

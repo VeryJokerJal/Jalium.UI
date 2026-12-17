@@ -41,6 +41,9 @@ public:
     JaliumResult PushPathClip(float startX, float startY, const float* commands,
         uint32_t commandLength, int32_t fillRule) override;
     bool IsInitialized() const;
+#ifdef __ANDROID__
+    JaliumResult SetAndroidSurface(const JaliumSurfaceDescriptor* next, int32_t width, int32_t height);
+#endif
     JaliumResult Resize(int32_t width, int32_t height) override;
     JaliumResult BeginDraw() override;
     JaliumResult EndDraw() override;
@@ -459,6 +462,11 @@ private:
     };
 
     struct GpuLiquidGlassCommand {
+        bool captureLiveScene = false;
+        int32_t sourceX = 0;
+        int32_t sourceY = 0;
+        int32_t sourceW = 0;
+        int32_t sourceH = 0;
         uint32_t pixelWidth = 0;
         uint32_t pixelHeight = 0;
         std::vector<uint8_t> pixels;

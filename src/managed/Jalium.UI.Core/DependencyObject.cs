@@ -169,6 +169,7 @@ public class DependencyObject : DispatcherObject
     private sealed class PropertyChangedHandlers(OptionalState owner) : List<PropertyChangedHandler>
     {
         public volatile PropertyChangedHandler[]? Snapshot;
+        private int _addsSinceSweep;
 
         public void Notify(DependencyProperty property, object? oldValue, object? newValue)
         {
@@ -187,6 +188,14 @@ public class DependencyObject : DispatcherObject
 
         public void Append(PropertyChangedHandler handler)
         {
+            // A stable source (for example a page hosting a repeatedly rebuilt
+            // template) may never raise a change to detach dead bindings. Scan
+            // on growth, spacing sweeps proportionally to the live fan-out.
+            if (++_addsSinceSweep >= Math.Max(16, Count / 2))
+            {
+                _addsSinceSweep = 0;
+                RemoveAll(BindingExpression.PruneDeadSourceHandler);
+            }
             foreach (var callback in Delegate.EnumerateInvocationList(handler))
                 Add(callback);
         }
@@ -1484,14 +1493,7 @@ public class DependencyObject : DispatcherObject
     internal bool SetCssAnimatedValue(DependencyProperty dp, object? value)
     {
         ArgumentNullException.ThrowIfNull(dp);
-        try
-        {
-            if (!dp.IsValidType(value) || !dp.IsValidValue(value)) return false;
-        }
-        catch (Exception)
-        {
-            return false;
-        }
+        if (!IsValidAnimatedValue(dp, value)) return false;
 
         var oldValue = GetValue(dp);
         bool firstAnimatedValue = _optionalState?.CssAnimatedValues?.ContainsKey(dp) != true;
@@ -1551,6 +1553,20 @@ public class DependencyObject : DispatcherObject
         return true;
     }
 
+    private static bool IsValidAnimatedValue(DependencyProperty property, object? value)
+    {
+        try
+        {
+            return !ReferenceEquals(value, DependencyProperty.UnsetValue) &&
+                property.IsValidType(value) && property.IsValidValue(value);
+        }
+        catch (Exception)
+        {
+            // A failed validation leaves the last valid value on screen.
+            return false;
+        }
+    }
+
     /// <summary>
     /// Sets an animated value for a dependency property. Called by the animation system.
     /// </summary>
@@ -1567,6 +1583,7 @@ public class DependencyObject : DispatcherObject
     internal bool SetAnimatedValue(DependencyProperty dp, object? value, bool holdEndValue)
     {
         ArgumentNullException.ThrowIfNull(dp);
+        if (!IsValidAnimatedValue(dp, value)) return false;
 
         var oldValue = GetValue(dp);
 
@@ -1815,7 +1832,11 @@ public class DependencyObject : DispatcherObject
             return;
         }
 
-        SetLayerValue(property, value, LayerValueSource.ParentTemplate);
+        // A template child can be attached before its bindings transfer. Until
+        // it paints, there is no displayed value to transition from. Starting
+        // a clock here hides the first frame of every themed text field.
+        SetLayerValue(property, value, LayerValueSource.ParentTemplate,
+            allowAutoTransition: this is not Visual { LastRenderedTickMs: 0 });
     }
 
     internal void SetLayerValue(DependencyProperty dp, object? value, LayerValueSource source)

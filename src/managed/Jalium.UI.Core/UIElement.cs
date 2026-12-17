@@ -1904,6 +1904,9 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     /// </summary>
     private void InvalidateHostCachesCore()
     {
+        // The subtree may have cached misses or values from a different ancestor
+        // before attachment (for example, while instantiating a template).
+        ResourceScopeVersion = unchecked(ResourceScopeVersion + 1);
         _cachedWindowHost = null;
         _cachedLayoutManager = null;
         _lastLayoutViewportDamage = null;
@@ -3057,12 +3060,12 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     {
         if (oldValue is BackdropEffect oldEffect)
         {
-            oldEffect.EffectChanged -= OnBackdropEffectPropertyChanged;
+            EffectChangedEventManager.RemoveHandler(oldEffect, OnBackdropEffectPropertyChanged);
         }
 
         if (newValue is BackdropEffect newEffect)
         {
-            newEffect.EffectChanged += OnBackdropEffectPropertyChanged;
+            EffectChangedEventManager.AddHandler(newEffect, OnBackdropEffectPropertyChanged);
         }
 
         InvalidateVisual();
@@ -3093,13 +3096,13 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         // Unsubscribe from old effect changes
         if (oldValue is IEffect oldEffect)
         {
-            oldEffect.EffectChanged -= OnEffectPropertyChanged;
+            EffectChangedEventManager.RemoveHandler(oldEffect, OnEffectPropertyChanged);
         }
 
         // Subscribe to new effect changes
         if (newValue is IEffect newEffect)
         {
-            newEffect.EffectChanged += OnEffectPropertyChanged;
+            EffectChangedEventManager.AddHandler(newEffect, OnEffectPropertyChanged);
         }
 
         InvalidateVisual();
@@ -3108,6 +3111,36 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     private void OnEffectPropertyChanged(object? sender, EventArgs e)
     {
         InvalidateVisual();
+    }
+
+    // Styles and compiled CSS declarations can share an effect for the entire
+    // application lifetime. The effect must not keep its former visual trees alive.
+    private sealed class EffectChangedEventManager : WeakEventManager
+    {
+        private static readonly EffectChangedEventManager Current = new();
+
+        internal static void AddHandler(object source, EventHandler handler) =>
+            Current.ProtectedAddHandler(source, handler);
+
+        internal static void RemoveHandler(object source, EventHandler handler) =>
+            Current.ProtectedRemoveHandler(source, handler);
+
+        protected override void StartListening(object source)
+        {
+            if (source is IEffect effect) effect.EffectChanged += OnChanged;
+            else ((BackdropEffect)source).EffectChanged += OnChanged;
+        }
+
+        protected override void StopListening(object source)
+        {
+            if (source is IEffect effect) effect.EffectChanged -= OnChanged;
+            else ((BackdropEffect)source).EffectChanged -= OnChanged;
+        }
+
+        private void OnChanged(object? sender, EventArgs e)
+        {
+            if (sender != null) DeliverEvent(sender, e);
+        }
     }
 
     private static void OnCacheModeChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
@@ -3212,12 +3245,12 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
 
         if (e.OldValue is Transform oldTransform)
         {
-            oldTransform.Changed -= element.OnRenderTransformSubPropertyChanged;
+            oldTransform.RemoveRenderOwner(element);
         }
 
         if (e.NewValue is Transform newTransform)
         {
-            newTransform.Changed += element.OnRenderTransformSubPropertyChanged;
+            newTransform.AddRenderOwner(element);
         }
 
         element.InvalidateComposition();
@@ -3262,7 +3295,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         return true;
     }
 
-    private void OnRenderTransformSubPropertyChanged(object? sender, EventArgs e)
+    internal void OnRenderTransformSubPropertyChanged(object? sender, EventArgs e)
     {
         InvalidateComposition();
     }
@@ -5388,8 +5421,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         VerifyAccess();
         if (dp.ReadOnly || dp.GetMetadata(GetType()) is UIPropertyMetadata { IsAnimationProhibited: true })
             throw new ArgumentException("This property cannot be animated.", nameof(dp));
-        Type propertyType = Nullable.GetUnderlyingType(dp.PropertyType) ?? dp.PropertyType;
-        if (animation != null && !propertyType.IsAssignableFrom(animation.TargetPropertyType))
+        if (animation != null && !dp.IsAnimationTypeCompatible(animation.TargetPropertyType))
             throw new ArgumentException($"The animation type does not match '{dp.Name}'.", nameof(animation));
         if (animation == null && handoffBehavior == Media.Animation.HandoffBehavior.Compose) return true;
 
@@ -5834,7 +5866,9 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
 
         try
         {
-            var baseValue = GetAnimationBaseValue(dp) ?? dp.GetMetadata(GetType()).DefaultValue ?? GetDefaultAnimationValue(dp);
+            var baseValue = GetAnimationBaseValue(dp);
+            if (baseValue is null && !dp.IsValidType(null))
+                baseValue = dp.GetMetadata(GetType()).DefaultValue;
             var currentValue = EvaluateAnimationChain(anim, baseValue);
 
             var holdEnd = anim.Animation.AnimationFillBehavior == AnimationFillBehavior.HoldEnd;
@@ -5847,30 +5881,14 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         }
     }
 
-    private static object EvaluateAnimationChain(ElementAnimation animation, object baseValue)
+    private static object? EvaluateAnimationChain(ElementAnimation animation, object? baseValue)
     {
         bool snapshotVisible = animation.HasHandoffSnapshot &&
             animation.Clock is not Media.Animation.AnimationClock { IsStoppedAfterCompletion: true };
-        object origin = animation.Previous != null ? EvaluateAnimationChain(animation.Previous, baseValue) :
-            snapshotVisible ? animation.HandoffSnapshot ?? baseValue : baseValue;
+        object? origin = animation.Previous != null ? EvaluateAnimationChain(animation.Previous, baseValue) :
+            snapshotVisible ? animation.HandoffSnapshot : baseValue;
         if (animation.Clock is Media.Animation.Clock { CurrentState: Media.Animation.ClockState.Stopped }) return origin;
-        return animation.Animation.GetCurrentValue(origin, baseValue, animation.Clock);
-    }
-
-    [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2072:RequiresUnreferencedCode",
-        Justification = "Activator.CreateInstance is reached only when type.IsValueType is true. A value type always has an intrinsic parameterless (default) constructor that performs zero-initialization; the trimmer never removes a struct's default construction, so the PublicParameterlessConstructor requirement is structurally satisfied here even though DependencyProperty.PropertyType does not flow the DAM annotation.")]
-    private static object GetDefaultAnimationValue(DependencyProperty dp)
-    {
-        var type = dp.PropertyType;
-
-        if (type == typeof(double))
-            return 0.0;
-        if (type == typeof(float))
-            return 0f;
-        if (type == typeof(int))
-            return 0;
-
-        return type.IsValueType ? Activator.CreateInstance(type)! : null!;
+        return animation.Animation.GetCurrentValue(origin!, baseValue!, animation.Clock);
     }
 
     /// <summary>
@@ -7040,8 +7058,13 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     public static readonly RoutedEvent QueryCursorEvent =
         EventManager.RegisterRoutedEvent(nameof(QueryCursor), RoutingStrategy.Bubble, typeof(QueryCursorEventHandler), typeof(UIElement));
 
-    private static int s_nextPersistId;
-    private readonly int _persistId = Interlocked.Increment(ref s_nextPersistId);
+    private static long s_nextPersistId;
+    private readonly long _persistId = Interlocked.Increment(ref s_nextPersistId);
+
+    // A cache can identify this element without retaining it or relying on
+    // a possibly shared identity hash. Keep the full counter internally.
+    internal long ResourceLookupId => _persistId;
+    internal int ResourceScopeVersion { get; private set; }
 
     public bool IsVisible => (bool)(GetValue(IsVisibleProperty) ?? true);
 
@@ -7075,7 +7098,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     }
 
     [Obsolete("PersistId is retained for WPF compatibility only.")]
-    public int PersistId => _persistId;
+    public int PersistId => unchecked((int)_persistId);
 
     public bool HasAnimatedProperties => _activeAnimations is { Count: > 0 };
 

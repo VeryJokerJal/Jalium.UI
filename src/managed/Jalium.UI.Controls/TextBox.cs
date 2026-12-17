@@ -1997,6 +1997,11 @@ public partial class TextBox : TextBoxBase, IImeSupport, IAddChild
                 MacOSWritingToolsPresentation.ApplyGlyphRanges(this, formattedText, line.StartIndex);
                 var emphasis = InputEmphasis;
                 Action<DrawingContext, FormattedText, Point>? draw = aligned is { UsesManagedLayout: true } ? aligned.Draw : null;
+                if (GetLineForegroundSpans(line.StartIndex, line.Length) is { Count: > 0 } foregroundSpans)
+                {
+                    var drawLine = draw ?? DrawPlainText;
+                    draw = (context, text, point) => DrawLineForegrounds(context, text, point, foregroundSpans, drawLine, aligned, lineWidth, lineBlockHeight);
+                }
                 if (!emphasis.Draw(dc, formattedText, new Point(x, y),
                     aligned is null ? null : aligned.Row, aligned is null ? null : aligned.Range, drawText: draw))
                 {

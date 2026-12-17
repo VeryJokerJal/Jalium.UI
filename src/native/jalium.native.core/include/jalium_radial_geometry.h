@@ -1,5 +1,6 @@
 #pragma once
 #include "jalium_types.h"
+#include "jalium_backend_rtti.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -11,7 +12,7 @@ class RadialGradientGeometryProvider {
 public:
     virtual JaliumResult SetRadialGeometry(float focalRadius, uint32_t flags) = 0;
 protected:
-    ~RadialGradientGeometryProvider() = default;
+    JALIUM_CAPABILITY_DTOR(RadialGradientGeometryProvider);
 };
 
 class RadialGradientGeometryState : public RadialGradientGeometryProvider {

@@ -9,6 +9,145 @@ namespace Jalium.UI.Tests;
 public sealed class CompositionTargetDispatcherLifetimeTests
 {
     [Fact]
+    public void RestartOnThemeOwnerThread_ResolvesDeferredResourcesWithAFreshQueue()
+    {
+        using var scope = new CompositionTargetTestScope();
+        var worker = new DispatcherWorker(old =>
+        {
+            Dispatcher.SetAsMainThread();
+            var resources = new ResourceDictionary();
+            resources.AddDeferredResource("style", static (_, _) => new Style());
+            int staleCalls = 0;
+            var pending = old.InvokeAsync(() => { staleCalls++; });
+            Dispatcher? duringShutdown = null;
+            old.ShutdownFinished += (_, _) => duringShutdown = Dispatcher.CurrentDispatcher;
+
+            old.CoreDispatcher.DisposeForHostRestart();
+            Assert.Same(old, duringShutdown);
+            Assert.Equal(DispatcherOperationStatus.Aborted, pending.Status);
+            Assert.Null(Dispatcher.FromThread(Thread.CurrentThread));
+            Assert.Null(Dispatcher.MainDispatcher);
+
+            Dispatcher.SetAsMainThread();
+            var next = Dispatcher.CurrentDispatcher;
+            try
+            {
+                Assert.NotSame(old, next);
+                Assert.Same(next, Dispatcher.MainDispatcher);
+                Assert.Same(next, Assert.IsType<Style>(resources["style"]).Dispatcher);
+                var late = old.InvokeAsync(() => { staleCalls++; });
+                int handled = 0;
+                next.BeginInvoke(() => handled++);
+                next.ProcessQueue();
+                Assert.Equal(DispatcherOperationStatus.Aborted, late.Status);
+                Assert.Equal(0, staleCalls);
+                Assert.Equal(1, handled);
+            }
+            finally
+            {
+                next.CoreDispatcher.DisposeForHostRestart();
+            }
+        });
+        worker.Finish();
+    }
+
+    [Fact]
+    public void RestartReleasesThreadSlotEvenWhenShutdownObserverThrows()
+    {
+        using var scope = new CompositionTargetTestScope();
+        var worker = new DispatcherWorker(old =>
+        {
+            Dispatcher.SetAsMainThread();
+            old.ShutdownFinished += (_, _) => throw new InvalidOperationException("test shutdown");
+            var error = Assert.Throws<InvalidOperationException>(old.CoreDispatcher.DisposeForHostRestart);
+            Assert.Equal("test shutdown", error.Message);
+            Assert.Null(Dispatcher.FromThread(Thread.CurrentThread));
+            Assert.Null(Dispatcher.MainDispatcher);
+            var next = Dispatcher.CurrentDispatcher;
+            try
+            {
+                Assert.NotSame(old, next);
+                Assert.False(next.HasShutdownStarted);
+            }
+            finally
+            {
+                next.CoreDispatcher.DisposeForHostRestart();
+            }
+        });
+        worker.Finish();
+    }
+
+    [Fact]
+    public void PauseDropsAlreadyPostedFramesAndResumePreservesDamage()
+    {
+        using var scope = new CompositionTargetTestScope();
+        var dispatcher = Dispatcher.CurrentDispatcher;
+        Dispatcher.SetAsMainThread();
+        int frames = 0;
+        Action onFrame = () => frames++;
+        CompositionTarget.FrameStarting += onFrame;
+        try
+        {
+            CompositionTarget.RequestImmediateFrame();
+            Assert.Equal(1, PostedFrame());
+            CompositionTarget.SuspendRendering();
+            dispatcher.ProcessQueue();
+            Assert.Equal(0, frames);
+            Assert.Equal(0, PostedFrame());
+
+            var deadline = CompositionTargetTestScope.Field("_keepAliveUntilTick");
+            deadline.SetValue(null, 0L);
+            CompositionTarget.RequestImmediateFrame();
+            Assert.Equal(0, PostedFrame());
+            Assert.Equal(1, (int)CompositionTargetTestScope.Field("_frameRequested").GetValue(null)!);
+
+            CompositionTarget.ResumeRendering();
+            typeof(CompositionTarget).GetMethod("OnFrameTick", BindingFlags.NonPublic | BindingFlags.Static)!
+                .CreateDelegate<Action<object?>>()(null);
+            dispatcher.ProcessQueue();
+            Assert.Equal(1, frames);
+            Assert.Equal(0, PostedFrame());
+        }
+        finally
+        {
+            CompositionTarget.FrameStarting -= onFrame;
+        }
+    }
+
+    [Fact]
+    public void PauseStopsTheClockEvenWithAnActiveSubscriberAndAVisibleWindow()
+    {
+        using var scope = new CompositionTargetTestScope();
+        var running = CompositionTargetTestScope.Field("_timerRunning");
+        int before = RenderableWindows();
+        EventHandler rendering = static (_, _) => { };
+        CompositionTarget.Rendering += rendering;
+        CompositionTarget.Subscribe();
+        CompositionTarget.NotifyRenderableWindowAdded();
+        try
+        {
+            Assert.True((bool)running.GetValue(null)!);
+            for (int i = 0; i < 5; i++)
+            {
+                CompositionTarget.SuspendRendering();
+                CompositionTarget.SuspendRendering();
+                Assert.False((bool)running.GetValue(null)!);
+                Assert.True(CompositionTarget.IsActive);
+                Assert.Equal(before + 1, RenderableWindows());
+                CompositionTarget.ResumeRendering();
+                CompositionTarget.ResumeRendering();
+                Assert.True((bool)running.GetValue(null)!);
+            }
+        }
+        finally
+        {
+            CompositionTarget.NotifyRenderableWindowRemoved();
+            CompositionTarget.Rendering -= rendering;
+            CompositionTarget.Unsubscribe();
+        }
+    }
+
+    [Fact]
     public void DisposingADispatcherAfterPostingAFrameReleasesTheAbortedRequest()
     {
         using var scope = new CompositionTargetTestScope();
@@ -163,7 +302,7 @@ public sealed class CompositionTargetDispatcherLifetimeTests
     private static int PostedFrame() => (int)CompositionTargetTestScope.Field("_framePosted").GetValue(null)!;
     private static int RenderableWindows() => (int)CompositionTargetTestScope.Field("_renderableWindowCount").GetValue(null)!;
 
-    private sealed class DispatcherWorker
+    internal sealed class DispatcherWorker
     {
         private readonly Thread _thread;
         private ExceptionDispatchInfo? _failure;

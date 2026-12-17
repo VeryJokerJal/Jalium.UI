@@ -20,12 +20,19 @@ namespace Jalium.UI;
 [SupportedOSPlatform("android24.0")]
 internal sealed class JaliumTextInputView : View
 {
+    private readonly long _activityGeneration;
     private JaliumInputConnection? _connection;
 
-    public JaliumTextInputView(Context context) : base(context)
+    public JaliumTextInputView(Context context, long activityGeneration) : base(context)
     {
+        _activityGeneration = activityGeneration;
         Focusable = true;
         FocusableInTouchMode = true;
+        // This transparent IME anchor fills the window. The platform's default
+        // focus drawable can still outline it in keyboard navigation mode even
+        // with WillNotDraw. The focused Jalium control draws its own indicator.
+        if (OperatingSystem.IsAndroidVersionAtLeast(26))
+            DefaultFocusHighlightEnabled = false;
         SetWillNotDraw(true);
     }
 
@@ -44,12 +51,28 @@ internal sealed class JaliumTextInputView : View
     public void ApplyState(AndroidImeState state)
     {
         CurrentState = state;
+        if (!state.Enabled)
+        {
+            _connection = null;
+            return;
+        }
         _connection?.SetSurroundingText(state.SurroundingText, state.SelectionStart, state.SelectionEnd);
+    }
+
+    // An IME can finish work asynchronously after a restart, focus loss or
+    // Activity replacement. Edits from that connection must not reach the next editor.
+    internal bool IsCurrent(JaliumInputConnection connection) =>
+        ReferenceEquals(_connection, connection) && AndroidActivityBridge.IsCurrentActivity(_activityGeneration);
+
+    internal void Release(JaliumInputConnection connection)
+    {
+        if (ReferenceEquals(_connection, connection))
+            _connection = null;
     }
 
     public override IInputConnection? OnCreateInputConnection(EditorInfo? outAttrs)
     {
-        if (outAttrs == null || !CurrentState.Enabled)
+        if (outAttrs == null || !CurrentState.Enabled || !AndroidActivityBridge.IsCurrentActivity(_activityGeneration))
             return null;
 
         ConfigureEditorInfo(outAttrs, CurrentState);

@@ -63,16 +63,6 @@ public partial class RichTextBox : TextBoxBase, IImeSupport
     private new DateTime _lastCaretBlink;
 
     /// <summary>
-    /// The caret blink interval in milliseconds.
-    /// </summary>
-    private new const int CaretBlinkInterval = 530;
-
-    /// <summary>
-    /// The duration of the fade animation in milliseconds.
-    /// </summary>
-    private new const int CaretFadeDuration = 150;
-
-    /// <summary>
     /// Timer for caret animation.
     /// </summary>
     private DispatcherTimer? _caretTimer;
@@ -85,11 +75,6 @@ public partial class RichTextBox : TextBoxBase, IImeSupport
 
     /// <summary>边框画笔。BorderBrush/厚度不变时跨帧复用，光标闪烁的重绘不再每帧建 Pen。</summary>
     private Border? _cssBorderPainter;
-
-    /// <summary>
-    /// Tick interval during fade phases (ms). Hold phases use longer dynamic intervals.
-    /// </summary>
-    private const int CaretAnimationTickMs = 33;
 
     /// <summary>
     /// Caret rect in local coordinates, published by <see cref="RenderCaret"/> so
@@ -2138,61 +2123,17 @@ public partial class RichTextBox : TextBoxBase, IImeSupport
 
     private double UpdateRichCaretAnimation()
     {
-        if (CssCaretAnimationProperties.IsManual(this))
+        if (CssCaretAnimationProperties.SuppressBlinking(this))
         {
             _caretOpacity = 1.0;
             _caretVisible = true;
             return 1.0;
         }
 
-        var now = DateTime.Now;
-        var elapsed = (now - _lastCaretBlink).TotalMilliseconds;
-
-        var fullCycleTime = (CaretBlinkInterval + CaretFadeDuration) * 2.0;
-        var timeInCycle = elapsed % fullCycleTime;
-
-        double targetOpacity;
-
-        double visibleEnd = CaretBlinkInterval;
-        double fadeOutEnd = CaretBlinkInterval + CaretFadeDuration;
-        double hiddenEnd = CaretBlinkInterval * 2 + CaretFadeDuration;
-
-        if (timeInCycle < visibleEnd)
-        {
-            targetOpacity = 1.0;
-        }
-        else if (timeInCycle < fadeOutEnd)
-        {
-            double progress = (timeInCycle - visibleEnd) / CaretFadeDuration;
-            targetOpacity = 1.0 - EaseInOutQuad(progress);
-        }
-        else if (timeInCycle < hiddenEnd)
-        {
-            targetOpacity = 0.0;
-        }
-        else
-        {
-            double progress = (timeInCycle - hiddenEnd) / CaretFadeDuration;
-            targetOpacity = EaseInOutQuad(progress);
-        }
-
-        _caretOpacity = targetOpacity;
+        _caretOpacity = CaretBlinkTiming.Sample((DateTime.Now - _lastCaretBlink).TotalMilliseconds).Opacity;
         _caretVisible = _caretOpacity > 0.01;
 
         return _caretOpacity;
-    }
-
-    private static double EaseInOutQuad(double t)
-    {
-        t = Math.Clamp(t, 0.0, 1.0);
-        if (t < 0.5)
-        {
-            return 2.0 * t * t;
-        }
-        else
-        {
-            return 1.0 - Math.Pow(-2.0 * t + 2.0, 2) / 2.0;
-        }
     }
 
     private Brush ResolveDocumentForegroundBrush() => ResolveTextForegroundBrush();
@@ -3078,7 +3019,7 @@ public partial class RichTextBox : TextBoxBase, IImeSupport
 
     private void StartCaretTimer()
     {
-        if (IsReadOnly || CssCaretAnimationProperties.IsManual(this))
+        if (IsReadOnly || CssCaretAnimationProperties.SuppressBlinking(this))
             return;
 
         if (_caretTimer == null)
@@ -3098,19 +3039,22 @@ public partial class RichTextBox : TextBoxBase, IImeSupport
 
     private void OnCaretTimerTick(object? sender, EventArgs e)
     {
-        if (!IsKeyboardFocused || IsReadOnly || CssCaretAnimationProperties.IsManual(this))
+        if (!IsKeyboardFocused || IsReadOnly || CssCaretAnimationProperties.SuppressBlinking(this))
         {
             StopCaretTimer();
             return;
         }
 
-        if (!_lastRenderedCaretRect.IsEmpty)
+        if (CaretBlinkTiming.ShouldRepaint(this))
         {
-            InvalidateVisual(_lastRenderedCaretRect);
-        }
-        else
-        {
-            InvalidateVisual();
+            if (!_lastRenderedCaretRect.IsEmpty)
+            {
+                InvalidateVisual(_lastRenderedCaretRect);
+            }
+            else
+            {
+                InvalidateVisual();
+            }
         }
         ScheduleNextCaretTick(DateTime.Now);
     }
@@ -3118,7 +3062,7 @@ public partial class RichTextBox : TextBoxBase, IImeSupport
     protected override void OnCssCaretAnimationChanged()
     {
         base.OnCssCaretAnimationChanged();
-        if (CssCaretAnimationProperties.IsManual(this))
+        if (CssCaretAnimationProperties.SuppressBlinking(this))
         {
             StopCaretTimer();
             _caretOpacity = 1.0;
@@ -3144,37 +3088,7 @@ public partial class RichTextBox : TextBoxBase, IImeSupport
             return;
         }
 
-        var elapsed = (now - _lastCaretBlink).TotalMilliseconds;
-        var fullCycleTime = (CaretBlinkInterval + CaretFadeDuration) * 2.0;
-        var timeInCycle = elapsed % fullCycleTime;
-
-        double visibleEnd = CaretBlinkInterval;
-        double fadeOutEnd = CaretBlinkInterval + CaretFadeDuration;
-        double hiddenEnd = fadeOutEnd + CaretBlinkInterval;
-
-        double intervalMs;
-        if (timeInCycle < visibleEnd)
-        {
-            // Fully visible hold phase.
-            intervalMs = visibleEnd - timeInCycle;
-        }
-        else if (timeInCycle < fadeOutEnd)
-        {
-            // Fade-out phase.
-            intervalMs = Math.Min(CaretAnimationTickMs, fadeOutEnd - timeInCycle);
-        }
-        else if (timeInCycle < hiddenEnd)
-        {
-            // Fully hidden hold phase.
-            intervalMs = hiddenEnd - timeInCycle;
-        }
-        else
-        {
-            // Fade-in phase.
-            intervalMs = Math.Min(CaretAnimationTickMs, fullCycleTime - timeInCycle);
-        }
-
-        _caretTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(1, Math.Ceiling(intervalMs)));
+        _caretTimer.Interval = CaretBlinkTiming.TimerInterval((now - _lastCaretBlink).TotalMilliseconds);
     }
 
     #endregion

@@ -1037,6 +1037,7 @@ public static class RazorExpressionRegistry
         if (!string.IsNullOrWhiteSpace(name))
         {
             GlobalSections.TryRemove(name, out _);
+            SectionFactories.TryRemove(name, out _);
             SectionUnregistered?.Invoke(name);
         }
     }

@@ -176,8 +176,7 @@ public abstract class Animatable : Freezable, IAnimatable, IFrameAnimatable
         if (dp.ReadOnly) throw new ArgumentException("A read-only property cannot be animated.", nameof(dp));
         if (dp.GetMetadata(GetType()) is UIPropertyMetadata { IsAnimationProhibited: true })
             throw new ArgumentException("Animation is prohibited by this property's metadata.", nameof(dp));
-        Type propertyType = Nullable.GetUnderlyingType(dp.PropertyType) ?? dp.PropertyType;
-        if (animation != null && !propertyType.IsAssignableFrom(animation.TargetPropertyType))
+        if (animation != null && !dp.IsAnimationTypeCompatible(animation.TargetPropertyType))
             throw new ArgumentException($"{animation.GetType().Name} cannot animate {dp.Name}.", nameof(animation));
     }
 

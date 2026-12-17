@@ -29,6 +29,8 @@ class CffFontProgram;
 
 namespace jalium {
 
+struct FontFileBytes;
+
 // A font is attacker-controlled binary input. Bound both direct parser entry
 // points and provider disk reads before any allocation proportional to the
 // file size. The limit is deliberately well above known system CJK collections.
@@ -62,11 +64,11 @@ public:
     // selection.
     static std::unique_ptr<FontFace> Parse(std::vector<uint8_t> bytes, int faceIndex);
 
-    // Same, but shares an immutable byte buffer: every face over one font file
-    // (fallback faces of many text formats, TTC members) references a single
-    // copy of the bytes. The provider's process-wide cache feeds this overload.
+    // Registered fonts share an immutable vector. Platform fonts and clones
+    // also share the owner of the file storage across formats and TTC members.
     static std::unique_ptr<FontFace> Parse(std::shared_ptr<const std::vector<uint8_t>> bytes, int faceIndex);
-    std::unique_ptr<FontFace> Clone() const { return Parse(bytes_, faceIndex_); }
+    static std::unique_ptr<FontFace> ParseShared(std::shared_ptr<const FontFileBytes> bytes, int faceIndex);
+    std::unique_ptr<FontFace> Clone() const { return ParseShared(bytes_, faceIndex_); }
 
     ~FontFace();
     FontFace(const FontFace&) = delete;
@@ -105,8 +107,8 @@ public:
         return (tables_.Has(font::kTag_COLR) && tables_.Has(font::kTag_CPAL)) ||
                (tables_.Has(font::kTag_CBDT) && tables_.Has(font::kTag_CBLC));
     }
-    const uint8_t* RawData() const noexcept { return bytes_ ? bytes_->data() : nullptr; }
-    size_t RawSize() const noexcept { return bytes_ ? bytes_->size() : 0; }
+    const uint8_t* RawData() const noexcept;
+    size_t RawSize() const noexcept;
     int FaceIndex() const noexcept { return faceIndex_; }
 
 private:
@@ -117,7 +119,7 @@ private:
     // Immutable file bytes, possibly shared with other faces (never written
     // after Parse, so concurrent readers need no synchronization); all spans
     // view into this buffer.
-    std::shared_ptr<const std::vector<uint8_t>> bytes_;
+    std::shared_ptr<const FontFileBytes> bytes_;
     font::SfntTables tables_;
 
     uint16_t    unitsPerEm_       = 0;
@@ -134,7 +136,7 @@ private:
     // Internal outline/lookup engines (constructed lazily as stages are wired).
     std::unique_ptr<font::Cmap>             cmap_;
     std::unique_ptr<font::GlyfOutlineSource> glyf_;
-    std::unique_ptr<font::CffFontProgram>    cff_;
+    std::shared_ptr<const font::CffFontProgram> cff_;
 };
 
 } // namespace jalium

@@ -47,15 +47,7 @@ internal static class CssRegisteredProperties
                 }
             }
         }
-        if (CssEngine.ApplicationStyleSheetsProvider?.Invoke() is { } application) Add(application);
-        var pending = new Stack<CssNode>(); pending.Push(root);
-        var seen = new HashSet<CssNode>();
-        while (pending.TryPop(out var current))
-        {
-            if (!seen.Add(current)) continue;
-            if (current.CssRuntimeState?.ScopedStyleSheets is { } sheets) Add(sheets);
-            foreach (var child in current.EnumerateChildren().Reverse()) pending.Push(child);
-        }
+        CssEvaluationScheduler.VisitStyleSheets(root, Add);
         var changed = properties.Count != document.Properties.Count || properties.Any(pair =>
             !document.Properties.TryGetValue(pair.Key, out var previous) || !ReferenceEquals(previous, pair.Value));
         document.Dirty = false; document.Version = CssEngine.CascadeVersion; document.Viewport = viewport;

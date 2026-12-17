@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Jalium.UI;
@@ -96,7 +97,13 @@ public sealed class RenderTarget : IDisposable
 
     internal int OwnerContextGeneration => _ownerContext?.Generation ?? 0;
     private readonly RenderBackend _backend;
-    private readonly NativeSurfaceDescriptor _surface;
+
+    // The software and Vulkan backends own their layers in per-target tables.
+    // A handle passed to another window is ignored there (or can alias a new
+    // layer after a surface is recreated). Other backends use the legacy drain.
+    internal ConcurrentQueue<nint>? PendingLayerReleases { get; }
+    private NativeSurfaceDescriptor _surface;
+    private bool _androidSurfaceDetached;
     private readonly nint _hwnd;
     private nint _handle;
     private long _softwareFramebufferRetainedPressureBytes;
@@ -126,6 +133,7 @@ public sealed class RenderTarget : IDisposable
     /// </summary>
     public bool IsValid =>
         _handle != nint.Zero &&
+        !_androidSurfaceDetached &&
         !_disposed &&
         (_ownerContext == null || _ownerContext.IsValid);
 
@@ -149,6 +157,45 @@ public sealed class RenderTarget : IDisposable
     /// </summary>
     internal bool IsCompositionTarget =>
         _surface.Kind == NativeSurfaceKind.CompositionTarget;
+
+    internal unsafe bool TryDetachAndroidSurface()
+    {
+        if (!OperatingSystem.IsAndroid() || _backend != RenderBackend.Vulkan ||
+            _surface.Platform != NativePlatform.Android || _surface.Kind != NativeSurfaceKind.NativeWindow ||
+            !IsValid || IsDrawing) return false;
+
+        try
+        {
+            if (NativeMethods.VulkanSetAndroidSurface(_handle, null, 0, 0) != (int)JaliumResult.Ok)
+                return false;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            // Older native payloads require full target disposal.
+            return false;
+        }
+
+        _androidSurfaceDetached = true;
+        _surface = default;
+        return true;
+    }
+
+    internal unsafe bool TryAttachAndroidSurface(
+        RenderContext context, NativeSurfaceDescriptor surface, int width, int height)
+    {
+        if (!OperatingSystem.IsAndroid() || !_androidSurfaceDetached || _disposed ||
+            _handle == nint.Zero || !ReferenceEquals(context, _ownerContext) || !context.IsValid ||
+            surface.Platform != NativePlatform.Android || surface.Kind != NativeSurfaceKind.NativeWindow ||
+            surface.Handle0 == nint.Zero || width <= 0 || height <= 0) return false;
+        if (NativeMethods.VulkanSetAndroidSurface(_handle, &surface, width, height) != (int)JaliumResult.Ok)
+            return false;
+
+        _surface = surface;
+        Width = width;
+        Height = height;
+        _androidSurfaceDetached = false;
+        return true;
+    }
 
     /// <summary>
     /// Gets or sets the width.
@@ -340,6 +387,8 @@ public sealed class RenderTarget : IDisposable
         _native = native ?? DefaultRenderTargetNative.Instance;
         _ownerContext = ownerContext;
         _backend = backend;
+        if (backend is RenderBackend.Software or RenderBackend.Vulkan)
+            PendingLayerReleases = new();
         _surface = surface;
         _hwnd = surface.Platform == NativePlatform.Windows ? surface.Handle0 : nint.Zero;
         Width = width;

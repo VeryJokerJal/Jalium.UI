@@ -22,6 +22,11 @@ internal static class CssCaretAnimationProperties
     internal static bool IsManual(DependencyObject target)
         => (bool)target.GetValue(ManualProperty)!;
 
+    // Slow caret timers use the dispatcher independently of the frame clock.
+    // Pause them as well while Android keeps focus on a background editor.
+    internal static bool SuppressBlinking(DependencyObject target)
+        => CompositionTarget.IsRenderingSuspended || IsManual(target);
+
     private static void NotifyVisualTree(Visual visual)
     {
         if (visual is ICssCaretAnimationHost host)

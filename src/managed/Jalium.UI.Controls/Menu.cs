@@ -441,6 +441,9 @@ public class MenuItem : HeaderedItemsControl
         try
         {
             OnMouseDownHandler(this, synthetic);
+            // Keep direction keys and Android Back on the menu after a tap.
+            if (IsSubmenuOpen)
+                Focus();
         }
         finally
         {
@@ -649,8 +652,7 @@ public class MenuItem : HeaderedItemsControl
         else if (e.Key == Key.Down)
         {
             // If top-level, open submenu; otherwise navigate to next sibling
-            var isTopLevel = VisualParent is Panel p && p.VisualParent is Menu;
-            if (isTopLevel && HasItems)
+            if (IsTopLevelMenuItem && HasItems)
             {
                 IsSubmenuOpen = true;
                 FocusFirstSubmenuItem();
@@ -666,7 +668,12 @@ public class MenuItem : HeaderedItemsControl
         {
             if (IsSubmenuOpen)
             {
-                IsSubmenuOpen = false;
+                SetCurrentValue(IsSubmenuOpenProperty, false);
+            }
+            else if (FindParentMenuItem() is { } parent)
+            {
+                parent.SetCurrentValue(IsSubmenuOpenProperty, false);
+                parent.Focus();
             }
             else
             {
@@ -1316,7 +1323,7 @@ public class MenuItem : HeaderedItemsControl
             return;
         if (e.OldValue is ICommand oldCommand)
         {
-            oldCommand.CanExecuteChanged -= menuItem.OnCanExecuteChanged;
+            CanExecuteChangedEventManager.RemoveHandler(oldCommand, menuItem.OnCanExecuteChanged);
         }
 
         if (e.OldValue is null && e.NewValue is ICommand)
@@ -1326,7 +1333,7 @@ public class MenuItem : HeaderedItemsControl
 
         if (e.NewValue is ICommand newCommand)
         {
-            newCommand.CanExecuteChanged += menuItem.OnCanExecuteChanged;
+            CanExecuteChangedEventManager.AddHandler(newCommand, menuItem.OnCanExecuteChanged);
             menuItem.UpdateCanExecute();
         }
         else
@@ -1408,6 +1415,18 @@ public class MenuItem : HeaderedItemsControl
         }
     }
 
+    private void OnSubmenuOwnerUnloaded(object sender, RoutedEventArgs e)
+    {
+        if (!IsLoaded && IsSubmenuOpen)
+            SetCurrentValue(IsSubmenuOpenProperty, false);
+    }
+
+    private void OnSubmenuOwnerVisibilityChanged(object? sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (e.NewValue is false && IsSubmenuOpen)
+            SetCurrentValue(IsSubmenuOpenProperty, false);
+    }
+
     private static void OnIsSubmenuOpenChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         if (d is MenuItem menuItem && !menuItem._isUpdatingSubmenuOpen)
@@ -1441,10 +1460,15 @@ public class MenuItem : HeaderedItemsControl
                     if (menuItem._submenuPopup != null)
                         menuItem._submenuPopup.IsOpen = true;
                     menuItem._submenuScrollHost?.PrepareForOpen();
-                    menuItem.OnSubmenuOpened(new RoutedEventArgs(SubmenuOpenedEvent, menuItem));
+                    // An overlay outlives its anchor when a whole page is
+                    // detached or cached under a collapsed ancestor.
+                    menuItem.Unloaded += menuItem.OnSubmenuOwnerUnloaded;
+                    menuItem.IsVisibleChanged += menuItem.OnSubmenuOwnerVisibilityChanged;
                 }
                 else
                 {
+                    menuItem.Unloaded -= menuItem.OnSubmenuOwnerUnloaded;
+                    menuItem.IsVisibleChanged -= menuItem.OnSubmenuOwnerVisibilityChanged;
                     menuItem.CloseDescendantSubmenus();
                     if (menuItem._submenuPopup != null)
                     {
@@ -1464,6 +1488,11 @@ public class MenuItem : HeaderedItemsControl
             {
                 menuItem._isUpdatingSubmenuOpen = false;
             }
+
+            // Navigation from an Opened handler may immediately unload the
+            // owner. Allow that close to release the popup and its items.
+            if (e.NewValue is true && menuItem.IsSubmenuOpen)
+                menuItem.OnSubmenuOpened(new RoutedEventArgs(SubmenuOpenedEvent, menuItem));
         }
     }
 

@@ -7,35 +7,37 @@ namespace Jalium.UI.Styling;
 internal sealed record CssTypedValue(string Type, string Text, double Number = double.NaN, CssTypedValue[]? Items = null);
 
 internal sealed class CssPropertyValueContext(
-    CssLengthContext lengths, Func<double>? fontSize = null, bool isRoot = false, bool initial = false, Uri? baseUri = null,
-    Func<double>? lineHeight = null, Func<CssFontInfo>? font = null)
+    CssLengthContext lengths, CssRegisteredComputation? computation = null, bool isRoot = false,
+    bool initial = false, Uri? baseUri = null)
 {
     internal readonly CssLengthContext Lengths = lengths;
     internal readonly bool Initial = initial;
     internal readonly Uri? BaseUri = baseUri;
-    internal Func<Color>? CurrentColor;
+    internal Func<Color>? CurrentColor { private get; init; }
+
+    internal Color ResolveCurrentColor() => computation?.Foreground() ?? CurrentColor?.Invoke() ?? Colors.Black;
 
     internal bool Resolve(CssLength length, out double value)
     {
         value = 0;
         if (Initial && (length.IsFontRelative || length.Unit is >= CssUnit.Cqw and <= CssUnit.Cqmax)) return false;
         var context = Lengths;
-        if (length.Unit is CssUnit.Em or CssUnit.Ex or CssUnit.Cap or CssUnit.Ch or CssUnit.Ic or CssUnit.Lh && fontSize is not null)
-            context = context.WithElementFontSize(fontSize());
-        if (length.Unit is CssUnit.Rem or CssUnit.Rex or CssUnit.Rcap or CssUnit.Rch or CssUnit.Ric or CssUnit.Rlh && isRoot && fontSize is not null)
-            context = context.WithRootFontSize(fontSize());
+        if (length.Unit is CssUnit.Em or CssUnit.Ex or CssUnit.Cap or CssUnit.Ch or CssUnit.Ic or CssUnit.Lh && computation is not null)
+            context = context.WithElementFontSize(computation.FontSize());
+        if (length.Unit is CssUnit.Rem or CssUnit.Rex or CssUnit.Rcap or CssUnit.Rch or CssUnit.Ric or CssUnit.Rlh && isRoot && computation is not null)
+            context = context.WithRootFontSize(computation.FontSize());
         if ((length.Unit is CssUnit.Ex or CssUnit.Cap or CssUnit.Ch or CssUnit.Ic ||
-             isRoot && length.Unit is CssUnit.Rex or CssUnit.Rcap or CssUnit.Rch or CssUnit.Ric) && font is not null)
+             isRoot && length.Unit is CssUnit.Rex or CssUnit.Rcap or CssUnit.Rch or CssUnit.Ric) && computation is not null)
         {
             var fonts = context.Fonts ?? CssFontContext.Initial;
-            var computed = font();
+            var computed = computation.Font();
             fonts = fonts with { Element = computed, Root = isRoot ? computed : fonts.Root };
             context = context.WithFonts(fonts);
         }
-        if ((length.Unit == CssUnit.Lh || isRoot && length.Unit == CssUnit.Rlh) && lineHeight is not null)
+        if ((length.Unit == CssUnit.Lh || isRoot && length.Unit == CssUnit.Rlh) && computation is not null)
         {
             var fonts = context.Fonts ?? CssFontContext.Initial;
-            var computed = new CssLineHeight(CssLineHeightKind.Pixels, lineHeight());
+            var computed = new CssLineHeight(CssLineHeightKind.Pixels, computation.LineHeight());
             context = context.WithFonts(fonts with { ElementLine = computed, RootLine = isRoot ? computed : fonts.RootLine });
         }
         return length.TryResolve(context, CssPercentBasis.NotSupported, out value) && double.IsFinite(value);
@@ -190,7 +192,7 @@ internal sealed class CssPropertySyntax
             if (current)
             {
                 if (context.Initial) return false;
-                color = context.CurrentColor?.Invoke() ?? Colors.Black;
+                color = context.ResolveCurrentColor();
             }
             value = new("color", ColorText(color));
             return true;
@@ -384,7 +386,7 @@ internal sealed class CssPropertySyntax
                 if (ident.Equals("currentcolor", StringComparison.OrdinalIgnoreCase))
                 {
                     if (context.Initial) return false;
-                    output.Append(ColorText(context.CurrentColor?.Invoke() ?? Colors.Black)).Append(' ');
+                    output.Append(ColorText(context.ResolveCurrentColor())).Append(' ');
                 }
                 else output.Append(CssDeclarationValue.Identifier(ident.ToString())).Append(' ');
                 continue;

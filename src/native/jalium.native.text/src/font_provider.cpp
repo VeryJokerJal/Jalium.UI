@@ -1,5 +1,6 @@
 #include "font_provider.h"
 #include "font_face.h"
+#include "font_file_bytes.h"
 #include "jalium_font_resource.h"
 
 #include <array>
@@ -21,7 +22,7 @@ namespace jalium {
 
 namespace {
 
-using FontBytes = std::shared_ptr<const std::vector<uint8_t>>;
+using FontBytes = std::shared_ptr<const FontFileBytes>;
 
 // Symlinked spellings of one file (common under /system/fonts) must share a
 // cache entry; an unresolvable path falls back to its literal spelling. The
@@ -35,7 +36,29 @@ std::string CanonicalFontPath(const std::string& path)
         return result;
     }
 #endif
-    return path;
+    return {};
+}
+
+FontBytes ReadFontFile(const std::string& key)
+{
+    std::ifstream file(key, std::ios::binary | std::ios::ate);
+    if (!file) return nullptr;
+    const std::streamoff fileSize = file.tellg();
+    if (fileSize < 12 ||
+        static_cast<uint64_t>(fileSize) >
+            static_cast<uint64_t>(kMaxFontFileBytes)) {
+        return nullptr;
+    }
+    file.seekg(0, std::ios::beg);
+    if (!file) return nullptr;
+
+    auto loaded = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(fileSize));
+    if (!file.read(
+            reinterpret_cast<char*>(loaded->data()),
+            static_cast<std::streamsize>(fileSize))) {
+        return nullptr;
+    }
+    return std::make_shared<FontFileBytes>(loaded);
 }
 
 // Process-wide font byte cache. Each JaliumTextFormat used to re-read and
@@ -48,7 +71,7 @@ FontBytes AcquireFontBytes(const std::string& path)
 {
     struct Cache {
         std::mutex mutex;
-        std::unordered_map<std::string, std::weak_ptr<const std::vector<uint8_t>>> map;
+        std::unordered_map<std::string, std::weak_ptr<const FontFileBytes>> map;
         std::array<std::pair<std::string, FontBytes>, 4> pinned;
         size_t pinnedNext = 0;
 
@@ -61,7 +84,8 @@ FontBytes AcquireFontBytes(const std::string& path)
     };
     static Cache cache;
 
-    const std::string key = CanonicalFontPath(path);
+    const std::string canonical = CanonicalFontPath(path);
+    const std::string& key = canonical.empty() ? path : canonical;
     {
         std::lock_guard<std::mutex> lock(cache.mutex);
         auto it = cache.map.find(key);
@@ -76,30 +100,16 @@ FontBytes AcquireFontBytes(const std::string& path)
     // Disk I/O runs outside the lock so concurrent loads of different fonts do
     // not serialize; a same-file race is resolved below in favor of the buffer
     // registered first.
-    std::ifstream file(key, std::ios::binary | std::ios::ate);
-    if (!file) return nullptr;
-    const std::streamoff fileSize = file.tellg();
-    if (fileSize < 12 ||
-        static_cast<uint64_t>(fileSize) >
-            static_cast<uint64_t>(kMaxFontFileBytes)) {
-        return nullptr;
-    }
-    file.seekg(0, std::ios::beg);
-    if (!file) return nullptr;
-
-    std::shared_ptr<std::vector<uint8_t>> loaded;
+    FontBytes bytes;
     try {
-        loaded = std::make_shared<std::vector<uint8_t>>(
-            static_cast<size_t>(fileSize));
+#if defined(__ANDROID__)
+        if (!canonical.empty()) bytes = FontFileBytes::MapSystemFont(canonical);
+#endif
+        if (!bytes) bytes = ReadFontFile(key);
     } catch (const std::bad_alloc&) {
         return nullptr;
     }
-    if (!file.read(
-            reinterpret_cast<char*>(loaded->data()),
-            static_cast<std::streamsize>(fileSize))) {
-        return nullptr;
-    }
-    FontBytes bytes = std::move(loaded);
+    if (!bytes) return nullptr;
 
     std::lock_guard<std::mutex> lock(cache.mutex);
     auto it = cache.map.find(key);
@@ -124,7 +134,7 @@ std::unique_ptr<FontFace> LoadFace(const std::string& path, int faceIndex)
 {
     FontBytes bytes = AcquireFontBytes(path);
     if (!bytes) return nullptr;
-    return FontFace::Parse(std::move(bytes), faceIndex);
+    return FontFace::ParseShared(std::move(bytes), faceIndex);
 }
 
 } // namespace

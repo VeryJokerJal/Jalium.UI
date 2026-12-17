@@ -247,6 +247,11 @@ public sealed class DependencyProperty
         return value is null ? AcceptsNull : _valueValidationType.IsInstanceOfType(value);
     }
 
+    // Object animations declare no specific output type. Validate each sampled value
+    // when it is applied to the property.
+    internal bool IsAnimationTypeCompatible(Type animationType) =>
+        animationType == typeof(object) || _valueValidationType.IsAssignableFrom(animationType);
+
     /// <summary>
     /// Registers a new dependency property.
     /// </summary>
@@ -745,7 +750,7 @@ public sealed class DependencyProperty
     }
 
     [System.Diagnostics.CodeAnalysis.UnconditionalSuppressMessage("Trimming", "IL2067:RequiresUnreferencedCode",
-        Justification = "Reached only for a non-nullable value type whose registered default is null. A value type always has an intrinsic parameterless (default) constructor performing zero-initialization that the trimmer never removes, so Activator.CreateInstance's PublicParameterlessConstructor requirement is structurally satisfied even though the value-type Type flowing in here does not carry the DAM annotation. Mirrors the established GetDefaultAnimationValue pattern (UIElement.cs). The AOT-safe DefaultValueTypeBox table handles every primitive/enum/framework struct first; the Activator fallback runs only for an exotic user-defined struct DP registered with a null default.")]
+        Justification = "Reached only for a non-nullable value type whose registered default is null. A value type always has an intrinsic parameterless (default) constructor performing zero-initialization that the trimmer never removes, so Activator.CreateInstance's PublicParameterlessConstructor requirement is structurally satisfied even though the value-type Type flowing in here does not carry the DAM annotation. The AOT-safe DefaultValueTypeBox table handles every primitive/enum/framework struct first; the Activator fallback runs only for an exotic user-defined struct DP registered with a null default.")]
     private static object SynthesizeValueTypeDefault(Type valueType)
         => BindingValueCoercion.DefaultValueTypeBox(valueType) ?? System.Activator.CreateInstance(valueType)!;
 

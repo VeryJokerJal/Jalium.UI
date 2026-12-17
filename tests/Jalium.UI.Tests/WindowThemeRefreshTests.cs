@@ -235,6 +235,124 @@ public sealed class WindowThemeRefreshTests : IDisposable
     }
 
     [Fact]
+    public void ImplicitScopeLocalStyleDoesNotEscapeToAnUnrelatedControl()
+    {
+        var local = new Probe();
+        var sibling = new Probe();
+        var shared = Styled("application");
+        var own = Styled("own");
+        ResourceLookup.ApplicationResourceLookup = key => Equals(key, typeof(Probe)) ? shared : null;
+
+        local.Resources[typeof(Probe)] = own;
+        FrameworkElement.ClearScopelessResourceThreadCache();
+        ResourceLookup.InvalidateResourceCache();
+        local.UpdateDefaultStyle();
+        sibling.UpdateDefaultStyle();
+        Assert.Equal("own", local.Tag);
+        Assert.Equal("application", sibling.Tag);
+
+        FrameworkElement.ClearScopelessResourceThreadCache();
+        ResourceLookup.InvalidateResourceCache();
+        sibling.UpdateDefaultStyle();
+        local.UpdateDefaultStyle();
+        Assert.Equal("own", local.Tag);
+        Assert.Equal("application", sibling.Tag);
+    }
+
+    [Fact]
+    public void ImplicitScopeTracksReplacementOfAlreadyPopulatedStyleResources()
+    {
+        var first = new Style(typeof(StackPanel));
+        var second = new Style(typeof(StackPanel));
+        first.Resources[typeof(Probe)] = Styled("first");
+        second.Resources[typeof(Probe)] = Styled("second");
+        var root = new StackPanel { Style = first };
+        var middle = new StackPanel();
+        var child = new Probe();
+        root.Children.Add(middle);
+        middle.Children.Add(child);
+
+        child.UpdateDefaultStyle();
+        Assert.Equal("first", child.Tag);
+        Assert.Same(first.Resources[typeof(Probe)], child.TryFindResource(typeof(Probe)));
+        root.Style = second;
+        child.UpdateDefaultStyle();
+        Assert.Equal("second", child.Tag);
+        Assert.Same(second.Resources[typeof(Probe)], child.TryFindResource(typeof(Probe)));
+
+        middle.Resources[typeof(Probe)] = Styled("nearby");
+        child.UpdateDefaultStyle();
+        Assert.Equal("nearby", child.Tag);
+        middle.Resources.Clear();
+        child.UpdateDefaultStyle();
+        Assert.Equal("second", child.Tag);
+    }
+
+    [Fact]
+    public void DeepResourceAliasesResolveWithoutRecursingAndKeepTheFinalDictionary()
+    {
+        var local = new ResourceDictionary { ["last"] = "local" };
+        var child = new FrameworkElement();
+        child.Resources.MergedDictionaries.Add(local);
+        var app = new ResourceDictionary();
+        ResourceLookup.ApplicationResourceLookupWithSource = key => key is int step
+            ? (new Alias(step < 16384 ? step + 1 : "last"), app)
+            : (null, null);
+
+        Assert.Equal("local", ResourceLookup.FindResource(child, 0));
+        Assert.Equal("local", ResourceLookup.FindResource(child, 0, out var origin));
+        Assert.Same(local, origin);
+
+        local["last"] = new Alias(0);
+        ResourceLookup.InvalidateResourceCache();
+        Assert.Null(ResourceLookup.FindResource(child, 0));
+        Assert.Null(ResourceLookup.FindResource(child, 0, out origin));
+        Assert.Null(origin);
+
+        local["last"] = null;
+        Assert.Null(ResourceLookup.FindResource(child, "last", out origin));
+        Assert.Same(local, origin);
+    }
+
+    [Fact]
+    public void ReentrantInvalidationDoesNotPublishTheOuterSnapshotToANewerCache()
+    {
+        var child = new FrameworkElement();
+        int calls = 0;
+        ResourceLookup.ApplicationResourceLookup = key =>
+        {
+            if (!Equals(key, "key")) return null;
+            if (++calls != 1) return "current";
+            ResourceLookup.InvalidateResourceCache();
+            Assert.Equal("current", ResourceLookup.FindResource(child, "key"));
+            return "snapshot";
+        };
+
+        Assert.Equal("snapshot", ResourceLookup.FindResource(child, "key"));
+        Assert.Equal("current", ResourceLookup.FindResource(child, "key"));
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public void ReentrantLookupAndLegacyAliasesHaveIndependentChains()
+    {
+        var child = new FrameworkElement();
+        child.Resources["target"] = "here";
+        child.Resources["indirect"] = new Alias("target");
+        ResourceLookup.ApplicationResourceLookup = key =>
+        {
+            if (!Equals(key, "start")) return null;
+            Assert.Equal("here", ResourceLookup.FindResource(child, "indirect"));
+            return new Alias("target");
+        };
+
+        Assert.Equal("here", ResourceLookup.FindResource(child, "start", out var origin));
+        Assert.Null(origin);
+        Assert.Equal("here", ResourceLookup.FindResource(child, "indirect", out origin));
+        Assert.Same(child.Resources, origin);
+    }
+
+    [Fact]
     public void DynamicNullAliasAndCycleDoNotLeaveAStaleResourceChain()
     {
         var dictionary = new ResourceDictionary { ["a"] = new Alias("b"), ["b"] = new Alias("a"), ["null"] = null };

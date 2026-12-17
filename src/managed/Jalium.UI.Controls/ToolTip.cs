@@ -409,16 +409,16 @@ public static class ToolTipService
     private static ToolTip? _currentToolTip;
     private static UIElement? _currentOwner;
     private static Window? _currentOwnerWindow;
+    private static TouchDevice? _holdContact;
+    private static Point _holdOrigin;
     private static bool _cleaningUp;
 
     static ToolTipService()
     {
         EventManager.RegisterClassHandler(typeof(UIElement), UIElement.PreviewMouseDownEvent,
             new MouseButtonEventHandler(OnMouseButtonDownClassHandler), handledEventsToo: true);
-        // Press-and-hold on touch surfaces the tooltip, just as mouse hover does.
-        // WindowInputDispatcher emits SystemGesture.HoldEnter ~500 ms after a
-        // stationary touch contact; we handle it at class-handler scope so
-        // every element with a ToolTip attached picks it up.
+        // HoldEnter starts on contact. The tooltip's initial delay determines
+        // how long the contact must remain stationary before it opens.
         EventManager.RegisterClassHandler(
             typeof(UIElement),
             UIElement.StylusSystemGestureEvent,
@@ -443,12 +443,26 @@ public static class ToolTipService
         if (e.Handled || sender is not UIElement owner) return;
         if (e is not Input.StylusSystemGestureEventArgs gestureArgs) return;
         if (gestureArgs.SystemGesture != Input.SystemGesture.HoldEnter) return;
-        // Only touch-initiated holds reveal the tooltip; pen and mouse use existing paths.
         object? toolTip = GetToolTip(owner);
         if (toolTip == null) return;
+        TouchDevice? contact = null;
+        if (gestureArgs.StylusDevice.IsPromotedTouch)
+        {
+            contact = Touch.GetDevice(gestureArgs.StylusDevice.Id);
+            if (contact?.IsActive != true) return;
+        }
         var position = gestureArgs.StylusDevice.GetPosition(null);
-        ShowToolTip(owner, toolTip, position);
+        ShowToolTip(owner, toolTip, position, contact);
         e.Handled = true;
+    }
+
+    private static void OnHoldContactChanged(object? sender, EventArgs e)
+    {
+        if (_holdContact is not { } contact || !ReferenceEquals(sender, contact)) return;
+        if (!contact.IsActive ||
+            Math.Abs(contact.Position.X - _holdOrigin.X) >= SystemParameters.MinimumHorizontalDragDistance ||
+            Math.Abs(contact.Position.Y - _holdOrigin.Y) >= SystemParameters.MinimumVerticalDragDistance)
+            HideToolTip(_currentOwner);
     }
 
     private static void OnCurrentOwnerUnloaded(object? sender, RoutedEventArgs e)
@@ -476,6 +490,12 @@ public static class ToolTipService
 
     private static void UnsubscribeFromOwnerLifetime(UIElement? owner)
     {
+        if (_holdContact is { } contact)
+        {
+            _holdContact = null;
+            contact.Updated -= OnHoldContactChanged;
+            contact.Deactivated -= OnHoldContactChanged;
+        }
         var window = _currentOwnerWindow;
         _currentOwnerWindow = null;
         if (window != null)
@@ -682,6 +702,9 @@ public static class ToolTipService
     /// Shows a tooltip for the specified element.
     /// </summary>
     public static void ShowToolTip(UIElement owner, object content, Point mousePosition)
+        => ShowToolTip(owner, content, mousePosition, null);
+
+    private static void ShowToolTip(UIElement owner, object content, Point mousePosition, TouchDevice? contact)
     {
         ArgumentNullException.ThrowIfNull(owner);
         ArgumentNullException.ThrowIfNull(content);
@@ -702,9 +725,19 @@ public static class ToolTipService
 
         // Close any existing tooltip
         HideToolTip(_currentOwner);
+        if (contact is { IsActive: false }) return;
 
         _currentOwner = owner;
         SubscribeToOwnerLifetime(owner);
+        // A control can consume TouchDown and never receive a promoted
+        // MouseLeave. Follow the exact contact, even if Android reuses its id.
+        if (contact != null)
+        {
+            _holdContact = contact;
+            _holdOrigin = contact.Position;
+            contact.Updated += OnHoldContactChanged;
+            contact.Deactivated += OnHoldContactChanged;
+        }
 
         using var ignoredCreation = owner.IsDiagnosticsIgnored
             ? Diagnostics.DiagnosticsScope.BeginIgnoredCreation()

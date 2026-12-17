@@ -33,6 +33,27 @@ int main()
     auto newest = first; newest.formatInstanceId = SelfHostedTextRunCache::kMaxEntries + 2;
     check(!cache.Find(oldest, L"one") && cache.Find(newest, L"one"), "LRU trimming preserves the newest entry");
     cache.Clear(); check(!cache.Find(newest, L"one"), "clear releases retained source layouts");
+    SelfHostedTextRunEntry cold{}, hot{};
+    cold.pixels = std::make_shared<std::vector<uint8_t>>(1024, 3);
+    std::weak_ptr<std::vector<uint8_t>> evicted = cold.pixels;
+    cache.Insert(first, L"one", std::move(cold));
+    hot.pixels = std::make_shared<std::vector<uint8_t>>(1024, 4);
+    cache.Insert(second, L"one", std::move(hot));
+    cache.FinishFrame(1);
+    check(!evicted.expired(), "a large current frame may exceed the warm budget");
+    for (unsigned frame = 1; frame <= 3; ++frame) {
+        check(cache.Find(second, L"one") != nullptr, "active run survives mobile trimming");
+        cache.FinishFrame(1);
+        if (frame == 1) check(!evicted.expired(), "the previous frame stays warm");
+    }
+    check(evicted.expired() && !cache.Find(first, L"one"), "a cold run releases its bitmap");
+    cache.FinishFrame(1);
+    cache.FinishFrame(1);
+    check(!cache.Find(second, L"one"), "the last run can also expire");
+    cache.Clear();
+    cache.Insert(first, L"one", SelfHostedTextRunEntry{});
+    for (int frame = 0; frame < 20; ++frame) cache.FinishFrame(4096);
+    check(cache.Find(first, L"one") != nullptr, "no churn below the warm budget");
     std::cout << "{\"count\":" << checks << ",\"failed\":" << failures << "}\n";
     return failures ? 1 : 0;
 }

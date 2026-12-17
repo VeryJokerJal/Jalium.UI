@@ -156,7 +156,7 @@ public abstract class ContentTransition : DependencyObject
         Action onComplete)
     {
         var startTime = Jalium.UI.Animation.AnimationManager.CurrentFrameTimestampOrNow;
-        var timer = new DispatcherTimer { Interval = CompositionTarget.FrameInterval };
+        var timer = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.Zero };
         bool completed = false;
         void Finish()
         {

@@ -211,8 +211,9 @@ public partial class ScrollViewer
 
     private void UpdateOverscrollVisuals()
     {
+        // The template's layout panel positions the presenter for IScrollInfo content.
         if (!TryTranslatePhysicalContent())
-            InvalidateArrange();
+            InvalidateScrollArrange();
         UpdateScrollBarMetrics();
         RevealOverlayIndicatorForScrollMovement();
         Jalium.UI.Documents.AdornerLayer.GetAdornerLayer(this)?.InvalidateAdornerPositions(this);

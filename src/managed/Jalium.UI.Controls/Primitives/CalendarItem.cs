@@ -47,6 +47,7 @@ public class CalendarItem : Control
     private readonly ObservableCollection<string> _dayTitles = [];
     private Calendar? _owner;
     private bool _partsActive, _refreshing;
+    private bool _hasAppliedTemplate;
     static CalendarItem()
     {
         DefaultStyleKeyProperty.OverrideMetadata(typeof(CalendarItem), new PropertyMetadata(typeof(CalendarItem)));
@@ -99,7 +100,12 @@ public class CalendarItem : Control
     public override void OnApplyTemplate()
     {
         ReleaseParts();
-        ResetItems();
+        // The first template already bound its panels to the constructor's items.
+        // Replacing them here builds all 54 cells twice. Only a replacement
+        // template needs fresh models to retire commands from the old buttons.
+        if (_hasAppliedTemplate)
+            ResetItems();
+        _hasAppliedTemplate = true;
         base.OnApplyTemplate();
         HeaderButton = GetTemplateChild("PART_HeaderButton") as Button;
         PreviousButton = GetTemplateChild("PART_PreviousButton") as Button;

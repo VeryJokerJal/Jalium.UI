@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using Jalium.UI.Threading;
 
 namespace Jalium.UI.Tests;
 
@@ -222,6 +223,50 @@ public sealed class WeakEventManagerParityTests
         Assert.Null(manager.GetData(source));
         GC.KeepAlive(source);
         GC.KeepAlive(manager);
+    }
+
+    [Fact]
+    public void DroppedCleanupOnPreviousDispatcherDoesNotBlockReplacement()
+    {
+        var source = new TestSource();
+        TestManager? manager = null;
+        WeakReference? discarded = null;
+        RunOnFreshDispatcher(_ =>
+        {
+            manager = new TestManager();
+            discarded = AddTemporaryListener(manager, source);
+            // Dispose without processing the idle cleanup.
+        });
+        CollectGarbage(discarded);
+        Assert.False(discarded!.IsAlive);
+        var active = new CountingListener();
+        var other = new TestSource();
+        RunOnFreshDispatcher(dispatcher =>
+        {
+            manager!.AddListener(other, active);
+            dispatcher.CoreDispatcher.ProcessQueue();
+        });
+        Assert.Equal(0, source.SubscriptionCount);
+        Assert.Equal(1, other.SubscriptionCount);
+        GC.KeepAlive(active);
+    }
+
+    private static void RunOnFreshDispatcher(Action<Dispatcher> action)
+    {
+        Exception? failure = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var dispatcher = Dispatcher.CurrentDispatcher;
+                try { action(dispatcher); }
+                finally { dispatcher.CoreDispatcher.Dispose(); }
+            }
+            catch (Exception error) { failure = error; }
+        }) { IsBackground = true };
+        thread.Start();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(10)));
+        Assert.Null(failure);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

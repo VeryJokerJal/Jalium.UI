@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using Jalium.UI.Animation;
 using Jalium.UI.Documents;
 using Jalium.UI.Input;
 using Jalium.UI.Media;
@@ -87,8 +89,8 @@ internal static class TouchRippleHost
 
 /// <summary>
 /// Adorner that draws a single expanding circular ripple over its adorned element.
-/// Driven by a <see cref="DispatcherTimer"/> on the UI thread; 16-ms interval
-/// piggybacks on <c>CompositionTarget.Rendering</c>.
+/// Driven by a <see cref="DispatcherTimer"/> on the UI thread at the compositor's
+/// cadence, with progress measured independently of the number of frames.
 /// </summary>
 internal sealed class TouchRippleAdorner : Adorner
 {
@@ -113,7 +115,7 @@ internal sealed class TouchRippleAdorner : Adorner
         IsHitTestVisible = false;
         IsClipEnabled = true;
         _timer = new DispatcherTimer(
-            TimeSpan.FromMilliseconds(16),
+            TimeSpan.Zero,
             DispatcherPriority.Render,
             OnTick,
             Dispatcher.CurrentDispatcher)
@@ -129,14 +131,14 @@ internal sealed class TouchRippleAdorner : Adorner
         double cw = Math.Max(_center.X, size.Width - _center.X);
         double ch = Math.Max(_center.Y, size.Height - _center.Y);
         _maxRadius = Math.Sqrt(cw * cw + ch * ch);
-        _startTicks = Environment.TickCount64;
+        _startTicks = AnimationManager.CurrentFrameTimestampOrNow;
         _progress = 0;
         _timer.IsEnabled = true;
     }
 
     private void OnTick(object? sender, EventArgs e)
     {
-        double elapsed = Environment.TickCount64 - _startTicks;
+        double elapsed = Stopwatch.GetElapsedTime(_startTicks, AnimationManager.CurrentFrameTimestampOrNow).TotalMilliseconds;
         _progress = Math.Clamp(elapsed / DurationMs, 0, 1);
         InvalidateVisual();
         if (_progress >= 1.0)
