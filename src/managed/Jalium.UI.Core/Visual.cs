@@ -1705,7 +1705,7 @@ public abstract class Visual : DependencyObject
                 return new Rect(proj.X + baseX, proj.Y + baseY, proj.Width, proj.Height);
         }
 
-        var transform = child.RenderTransform;
+        var transform = child.EffectiveRenderTransform;
         if (transform == null)
         {
             return new Rect(
@@ -2151,7 +2151,7 @@ public abstract class Visual : DependencyObject
         {
             var c = visual.InternalGetVisualChild(i);
             if (c == null) continue;
-            if (c is UIElement ce && (Styling.CssTransform3D.Needs3DRendering(ce) || (ce.RenderTransform is { } t && !IsPureTranslate(t))))
+            if (c is UIElement ce && (Styling.CssTransform3D.Needs3DRendering(ce) || (ce.EffectiveRenderTransform is { } t && !IsPureTranslate(t))))
                 return true;
             if (SubtreeHasNonTranslateTransform(c))
                 return true;
@@ -2299,7 +2299,7 @@ public abstract class Visual : DependencyObject
             // cached GPU layer (one transformed quad) instead of re-walking and
             // re-emitting the whole subtree. Transparently falls back when not
             // eligible or unsupported by the backend.
-            var childRenderTransform = uiChild.RenderTransform;
+            var childRenderTransform = uiChild.EffectiveRenderTransform;
             // An existing layer still needs the eligibility checks so it can be released.
             var canUseLayer = uiChild._cachedLayer != 0 || uiChild._isCompositorBoundary ||
                 (childRenderTransform is not null || childOpacity < 1) && uiChild.InternalVisualChildrenCount > 0;

@@ -306,7 +306,10 @@ bool VelloVulkanEngine::EncodeFillPath(
 
     std::vector<PixelRect> rects;
     rects.reserve(64);
-    RasterizePathToRects(contours, fillRule, rects);
+    const PixelRect viewport{0, 0, int(viewportW_), int(viewportH_), 1};
+    bool clipped;
+    RasterizePathToRects(contours, fillRule, rects, &viewport, false, &clipped);
+    if (clipped && rects.empty()) return true;
 
     if (!rects.empty()) {
         VkVelloDrawBatch batch;

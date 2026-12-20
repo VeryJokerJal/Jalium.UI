@@ -1271,6 +1271,42 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
     // effective value can be mirrored exactly by its changed callback. The
     // mirror also keeps background dirty registration out of DP dictionaries.
     private Transform? _renderTransformForBounds;
+    private MatrixTransform? _layoutScale;
+    private MatrixTransform? _combinedTransform;
+
+    internal void SetArrangedLayoutScale(double x, double y, Size size)
+    {
+        if (x == 1 && y == 1)
+        {
+            _layoutScale = _combinedTransform = null;
+            return;
+        }
+        var matrix = new Matrix(x, 0, 0, y, x < 0 ? -x * size.Width : 0, y < 0 ? -y * size.Height : 0);
+        if (_layoutScale?.Value != matrix)
+            _layoutScale = new MatrixTransform(matrix);
+    }
+
+    // All drawing and coordinate conversion paths apply the returned transform
+    // around RenderTransformOrigin. Cancel that pivot for the layout part only.
+    internal Transform? EffectiveRenderTransform
+    {
+        get
+        {
+            if (_layoutScale is null) return _renderTransformForBounds;
+            var origin = RenderTransformOrigin;
+            if (origin == default && _renderTransformForBounds is null) return _layoutScale;
+            var m = _layoutScale.Value;
+            m.OffsetX += origin.X * _renderSize.Width * (m.M11 - 1);
+            m.OffsetY += origin.Y * _renderSize.Height * (m.M22 - 1);
+            if (_renderTransformForBounds is { } render)
+                m = Matrix.Multiply(m, render.Value);
+            if (_combinedTransform?.Value != m)
+                _combinedTransform = new MatrixTransform(m);
+            return _combinedTransform;
+        }
+    }
+
+    internal Matrix ArrangedLayoutMatrix => _layoutScale?.Value ?? Matrix.Identity;
     internal Styling.CssTransform3DInputs CssTransform3DInputs;
     // 最近一次脏区计算为本元素提交的屏幕 AABB，虚拟化行包含当时的视口约束
     // （Window.ComputeDirtyRegions 在 present 前写，AddDirtyElement 注册时读作
@@ -2146,7 +2182,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
                 double offY = vb.Y + ro.Y;
 
                 Matrix level;
-                var rt = ui._renderTransformForBounds;
+                var rt = ui.EffectiveRenderTransform;
                 if (rt != null)
                 {
                     var size = ui._renderSize;
@@ -2209,7 +2245,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
                 double offY = vb.Y;
 
                 Matrix level;
-                var rt = ui._renderTransformForBounds;
+                var rt = ui.EffectiveRenderTransform;
                 if (rt != null)
                 {
                     var size = ui._renderSize;
@@ -2247,7 +2283,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         Visual? current = this;
         while (current != null && current is not IWindowHost)
         {
-            if (current is UIElement ui && ui._renderTransformForBounds != null)
+            if (current is UIElement ui && ui.EffectiveRenderTransform != null)
                 return true;
             current = current.VisualParent;
         }
@@ -2305,7 +2341,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
                 // bail on the FIRST such ancestor, any successful (found=true) result guarantees
                 // the entire self→ancestor chain is offset/transform-free, so every GetScreenBounds
                 // below is a pure layout origin and the intersection is exact.
-                if (ui._renderTransformForBounds != null ||
+                if (ui.EffectiveRenderTransform != null ||
                     ui.RenderOffset.X != 0 ||
                     ui.RenderOffset.Y != 0)
                     return false;
@@ -2711,7 +2747,7 @@ public partial class UIElement : Visual, IInputElement, Animation.IFrameAnimatab
         // can extend damage beyond it, so those trees keep per-child tracking.
         if (window is UIElement host &&
             (host._effectForDirtyBounds is { HasEffect: true } || host.BackdropEffect is { HasEffect: true } ||
-             host.GetExtraDirtyPadding() > 0 || host._renderTransformForBounds != null || host.RenderOffset != default))
+             host.GetExtraDirtyPadding() > 0 || host.EffectiveRenderTransform != null || host.RenderOffset != default))
             return false;
 
         return !Styling.CssTransform3D.ChainHas3DTransform(this) && TryGetScreenClipBounds(this, true, out clip);

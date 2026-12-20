@@ -1382,6 +1382,9 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
             Math.Max(0, availableSize.Width - marginWidth),
             Math.Max(0, availableSize.Height - marginHeight));
 
+        if (_cssIntrinsicSizing?.Probing is not > 0)
+            contentAvailable = ToLocalLayoutSize(contentAvailable, LayoutScale);
+
         // %-padding materializes into the Padding DP before MeasureOverride so the
         // padding consumers (Control/Border MeasureOverride) see plain pixels.
         if (cssLayout is { HasPadding: true })
@@ -1550,7 +1553,8 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
             ? availableHeight
             : replaced ? desiredHeight : Math.Min(desiredHeight, availableHeight);
 
-        var arrangeSize = new Size(arrangeWidth, arrangeHeight);
+        var scale = LayoutScale;
+        var arrangeSize = ToLocalLayoutSize(new Size(arrangeWidth, arrangeHeight), scale);
 
         // Apply explicit size constraints (DP wins; CSS % resolves against the final rect)
         // Non-replaced inline dimensions come from the fragment allocation;
@@ -1630,7 +1634,7 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
         var y = finalRect.Y + margin.Top;
 
         // Horizontal alignment
-        var extraWidth = availableWidth - renderSize.Width;
+        var extraWidth = availableWidth - renderSize.Width * Math.Abs(scale.M11);
         if (extraWidth > 0)
         {
             switch (horizontalAlignment)
@@ -1641,7 +1645,7 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
                 // full arrange slot. Without this, a fixed-width Viewbox in a
                 // wider vertical StackPanel hugs the left edge of the longest
                 // sibling instead of staying centered.
-                case HorizontalAlignment.Stretch when arrangeSize.Width < availableWidth:
+                case HorizontalAlignment.Stretch when arrangeSize.Width * Math.Abs(scale.M11) < availableWidth:
                     x += extraWidth / 2;
                     break;
                 case HorizontalAlignment.Right:
@@ -1659,14 +1663,14 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
         }
 
         // Vertical alignment
-        var extraHeight = availableHeight - renderSize.Height;
+        var extraHeight = availableHeight - renderSize.Height * Math.Abs(scale.M22);
         if (extraHeight > 0)
         {
             switch (verticalAlignment)
             {
                 case VerticalAlignment.Center:
                 // Same effective-alignment rule as the horizontal axis.
-                case VerticalAlignment.Stretch when arrangeSize.Height < availableHeight &&
+                case VerticalAlignment.Stretch when arrangeSize.Height * Math.Abs(scale.M22) < availableHeight &&
                     (CssParentAlignment is null || HasLocalOrAnimatedValue(VerticalAlignmentProperty) ||
                      CssParentAlignment.Value.Vertical == Jalium.UI.Styling.CssBoxAlignment.Normal &&
                      GetValueSourceInternal(VerticalAlignmentProperty).BaseValueSource != BaseValueSource.Default):
@@ -1708,6 +1712,9 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
                 Math.Max(0, RoundLayoutValue(renderSize.Height)));
         }
 
+        // Keep local sizing and the parent-space footprint separate. A reflected
+        // axis starts at the opposite side of its allocated slot.
+        SetArrangedLayoutScale(scale.M11, scale.M22, renderSize);
         var previousVisualBounds = _visualBounds;
         _visualBounds = new Rect(x, y, renderSize.Width, renderSize.Height);
         if (Jalium.UI.Styling.CssEngine.IsActive)
@@ -3552,6 +3559,20 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
         return forced ?? args.Cursor;
     }
 
+    private Matrix LayoutScale
+    {
+        get
+        {
+            var m = LayoutTransform?.Value ?? Matrix.Identity;
+            return m.M12 == 0 && m.M21 == 0 && double.IsFinite(m.M11) && double.IsFinite(m.M22)
+                ? m : Matrix.Identity;
+        }
+    }
+
+    private static Size ToLocalLayoutSize(Size slot, Matrix scale) => new(
+        scale.M11 == 0 ? 0 : slot.Width / Math.Abs(scale.M11),
+        scale.M22 == 0 ? 0 : slot.Height / Math.Abs(scale.M22));
+
     internal Size ApplyLayoutTransformToDesiredSize(Size size)
     {
         var transform = LayoutTransform;
@@ -3561,6 +3582,8 @@ public partial class FrameworkElement : UIElement, IFrameworkInputElement, Marku
         }
 
         var matrix = transform.Value;
+        if (matrix.M12 == 0 && matrix.M21 == 0)
+            return new Size(size.Width * Math.Abs(matrix.M11), size.Height * Math.Abs(matrix.M22));
         var points = new[]
         {
             matrix.Transform(Point.Zero),

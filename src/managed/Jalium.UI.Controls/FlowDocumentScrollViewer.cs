@@ -401,10 +401,6 @@ public class FlowDocumentScrollViewer : Control
         var scale = Zoom / 100.0;
         if (_textView.LayoutTransform is not ScaleTransform transform || transform.ScaleX != scale || transform.ScaleY != scale)
             _textView.LayoutTransform = new ScaleTransform(scale, scale);
-        // LayoutTransform contributes the scaled scroll extent. The retained
-        // renderer also needs the matching visual transform for text/hit/AX geometry.
-        if (_textView.RenderTransform is not ScaleTransform visualScale || visualScale.ScaleX != scale || visualScale.ScaleY != scale)
-            _textView.RenderTransform = new ScaleTransform(scale, scale);
         _textView.IsTextSelectionEnabled = IsSelectionEnabled;
         ApplySelectionVisual();
         _textView.InvalidateMeasure();

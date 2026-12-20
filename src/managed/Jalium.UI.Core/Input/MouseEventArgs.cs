@@ -210,7 +210,7 @@ public class MouseEventArgs : InputEventArgs
             }
 
             var level = new Matrix(1, 0, 0, 1, -offsetX, -offsetY);
-            if (child is UIElement ui && ui.RenderTransform is { } rt
+            if (child is UIElement ui && ui.EffectiveRenderTransform is { } rt
                 && rt.Value.TryInvert(out var inv))
             {
                 var origin = ui.RenderTransformOrigin;

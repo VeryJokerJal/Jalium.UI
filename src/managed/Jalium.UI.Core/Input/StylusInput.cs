@@ -764,7 +764,7 @@ internal static class InputCoordinateHelper
             if (child is FrameworkElement frameworkElement)
                 point = new Point(point.X - frameworkElement.VisualBounds.X, point.Y - frameworkElement.VisualBounds.Y);
 
-            if (child is UIElement uiElement && uiElement.RenderTransform is { } transform && transform.Value.TryInvert(out Matrix inverse))
+            if (child is UIElement uiElement && uiElement.EffectiveRenderTransform is { } transform && transform.Value.TryInvert(out Matrix inverse))
             {
                 Point origin = uiElement.RenderTransformOrigin;
                 Size size = uiElement.RenderSize;

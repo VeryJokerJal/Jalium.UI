@@ -1666,13 +1666,19 @@ bool ImpellerD3D12Engine::EncodeFillPathScanline(
     {
         std::vector<PixelRect> rects;
         rects.reserve(64);
-        RasterizePathToRects(contours, fillRule, rects);
+        // Pixel-space contours have the integral translation factored out.
+        const PixelRect viewport{-intDx, -intDy, int(viewportW_), int(viewportH_), 1};
+        bool clipped;
+        RasterizePathToRects(contours, fillRule, rects, &viewport, false, &clipped);
+        if (clipped && rects.empty()) return true;
 
         if (!rects.empty()) {
             // Cache rects origin-relative; emit lambda applies (intDx, intDy).
-            auto entry = std::make_shared<CachedFillRects>();
-            entry->rects = rects;
-            FillCacheInsert(fillCacheKey, std::move(entry));
+            if (!clipped) {
+                auto entry = std::make_shared<CachedFillRects>();
+                entry->rects = rects;
+                FillCacheInsert(fillCacheKey, std::move(entry));
+            }
 
             emitFillRectsAsBatch(rects, intDx, intDy);
             return true;

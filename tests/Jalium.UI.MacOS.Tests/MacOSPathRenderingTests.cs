@@ -112,18 +112,23 @@ public sealed class MacOSPathRenderingTests : MacOSGeometryTestBase
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void DegenerateArcOmitsIdenticalEndpointsAndPreservesZeroRadiusLine(bool identical)
+    [InlineData(true, 20, 12)]
+    [InlineData(true, 0, 0)]
+    [InlineData(false, 0, 12)]
+    [InlineData(false, 20, 0)]
+    public void DegenerateArcOmitsIdenticalEndpointsAndPreservesZeroRadiusLine(
+        bool identical, double radiusX, double radiusY)
     {
-        var start=new Point(10,10);
-        var end=identical ? start : new Point(60,30);
-        var figure=new PathFigure { StartPoint=start };
-        figure.Segments.Add(new ArcSegment(end,new Size(identical?20:0,12),30,true,SweepDirection.Clockwise,true));
-        var geometry=new PathGeometry(); geometry.Figures.Add(figure);
-        var flat=geometry.GetFlattenedPathGeometry(0.125,ToleranceType.Absolute);
-        if(identical) Assert.Empty(flat.Figures[0].Segments);
-        else Assert.Equal(end,Assert.IsType<LineSegment>(Assert.Single(flat.Figures[0].Segments)).Point);
+        var start = new Point(10, 10);
+        var end = identical ? start : new Point(60, 30);
+        var figure = new PathFigure { StartPoint = start };
+        figure.Segments.Add(new ArcSegment(end, new Size(radiusX, radiusY), 30, true, SweepDirection.Clockwise, true));
+        var geometry = new PathGeometry();
+        geometry.Figures.Add(figure);
+        var flat = geometry.GetFlattenedPathGeometry(0.125, ToleranceType.Absolute);
+        var segments = Assert.Single(flat.Figures).Segments;
+        if (identical) Assert.Empty(segments);
+        else Assert.Equal(end, Assert.IsType<LineSegment>(Assert.Single(segments)).Point);
     }
 
     [Fact]

@@ -7277,10 +7277,12 @@ void SoftwareRenderTarget::FillPath(float startX, float startY, const float* com
         }
 
         uncachedRects.reserve(256);
-        RasterizePathToRects(contours, rule, uncachedRects);
+        const PixelRect viewport{0, 0, width_, height_, 1};
+        bool clipped;
+        RasterizePathToRects(contours, rule, uncachedRects, &viewport, false, &clipped);
         if (uncachedRects.empty()) return;
 
-        if (pathRasterCache_) {
+        if (pathRasterCache_ && !clipped) {
             try {
                 cachedRaster = pathRasterCache_->Store(
                     startX, startY, commands, commandLength,
