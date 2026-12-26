@@ -953,6 +953,7 @@ using System.Runtime.CompilerServices;
 [assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.QR.Payloads.GeoPayload))]
 [assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.QR.Payloads.MailPayload))]
 [assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.QR.Payloads.MeCardPayload))]
+[assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.QR.Payloads.NanoPayload))]
 [assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.QR.Payloads.SmsPayload))]
 [assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.QR.Payloads.TelPayload))]
 [assembly: TypeForwardedTo(typeof(global::Jalium.UI.Controls.QR.Payloads.UrlPayload))]

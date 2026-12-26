@@ -249,3 +249,27 @@ public static class BitcoinPayload
         return sb.ToString();
     }
 }
+
+/// <summary>Nano (XNO) payment URI, per https://docs.nano.org/integration-guides/the-basics/#uri-and-qr-code-standards.</summary>
+public static class NanoPayload
+{
+    /// <param name="address">Nano account address (nano_...).</param>
+    /// <param name="amountRaw">Amount in raw, the smallest unit (1 XNO = 10^30 raw).</param>
+    public static string For(string address, System.Numerics.BigInteger? amountRaw = null, string? label = null, string? message = null)
+    {
+        if (string.IsNullOrWhiteSpace(address)) throw new ArgumentException("Address required.", nameof(address));
+        if (amountRaw is { Sign: < 0 }) throw new ArgumentOutOfRangeException(nameof(amountRaw), "Amount cannot be negative.");
+        var sb = new StringBuilder("nano:").Append(address);
+        var sep = '?';
+        void Add(string key, string? val)
+        {
+            if (string.IsNullOrEmpty(val)) return;
+            sb.Append(sep).Append(key).Append('=').Append(Uri.EscapeDataString(val!));
+            sep = '&';
+        }
+        if (amountRaw.HasValue) Add("amount", amountRaw.Value.ToString(CultureInfo.InvariantCulture));
+        Add("label", label);
+        Add("message", message);
+        return sb.ToString();
+    }
+}

@@ -112,6 +112,20 @@ public class QRPayloadTests
     }
 
     [Fact]
+    public void Nano_FormatsPaymentUri()
+    {
+        const string address = "nano_3wm37qz19zhei7nzscjcopbrbnnachs4p1gnwo5oroi3qonw6inwgoeuufdp";
+        Assert.Equal("nano:" + address, NanoPayload.For(address));
+        Assert.Equal(
+            "nano:" + address + "?amount=10&label=Developers%20Fund&message=Donate%20Now",
+            NanoPayload.For(address, 10, "Developers Fund", "Donate Now"));
+        Assert.Equal(
+            "nano:" + address + "?amount=1000000000000000000000000000000",
+            NanoPayload.For(address, System.Numerics.BigInteger.Pow(10, 30)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => NanoPayload.For(address, -1));
+    }
+
+    [Fact]
     public void Url_Trims()
     {
         Assert.Equal("https://x", UrlPayload.For("  https://x  "));
