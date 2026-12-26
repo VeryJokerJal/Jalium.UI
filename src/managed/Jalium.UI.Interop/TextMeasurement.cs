@@ -11,6 +11,23 @@ namespace Jalium.UI.Interop;
 /// </summary>
 public static partial class TextMeasurement
 {
+    /// <summary>
+    /// Builds an opaque, reusable font source for <see cref="FormattedText"/>, line layout, and hit testing.
+    /// Enables or disables standard and contextual ligatures and contextual alternates. Required shaping
+    /// features for complex scripts remain active. Keep the original family for display or persistence.
+    /// </summary>
+    public static string GetLigatureFontSource(string fontFamily, bool enabled)
+    {
+        ArgumentNullException.ThrowIfNull(fontFamily);
+        uint flag = enabled ? 1u : 0u;
+        return FontFeatureRenderingSource.Wrap(fontFamily,
+        [
+            new FontFeature(FontFeature.TagOf("calt"), flag),
+            new FontFeature(FontFeature.TagOf("clig"), flag),
+            new FontFeature(FontFeature.TagOf("liga"), flag)
+        ]);
+    }
+
     // Cache text formats to avoid recreating them for every measurement.
     // Keep this bounded to prevent unbounded native memory growth over long sessions.
     private const int MaxFormatCacheEntries = 256;

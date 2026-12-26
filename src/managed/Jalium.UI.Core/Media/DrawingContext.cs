@@ -3112,7 +3112,10 @@ public sealed class PathGeometry : Geometry
     {
         if (!GeometryArc.TryCreate(start, arc, out var parameters))
         {
-            points.Add(arc.Point);
+            // Coincident endpoints omit the arc. A zero radius with distinct
+            // endpoints still contributes a straight segment.
+            if (start != arc.Point)
+                points.Add(arc.Point);
             return;
         }
         var errorRatio = Math.Clamp(tolerance / Math.Max(parameters.RadiusX, parameters.RadiusY), 1e-300, 2);

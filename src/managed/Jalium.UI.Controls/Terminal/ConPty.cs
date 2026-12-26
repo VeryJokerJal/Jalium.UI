@@ -10,10 +10,21 @@ namespace Jalium.UI.Controls.TerminalEmulator;
 /// </summary>
 internal static class ConPty
 {
+    internal static string? BuildEnvironmentBlock(IReadOnlyDictionary<string, string>? overrides)
+    {
+        if (overrides is not { Count: > 0 }) return null;
+        var entries = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
+            if (entry.Key is string key && entry.Value is string value) entries[key] = value;
+        foreach (var (key, value) in overrides) entries[key] = value;
+        return string.Join('\0', entries.Select(pair => pair.Key + "=" + pair.Value)) + "\0\0";
+    }
+
     #region Constants
 
     private const uint PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016;
     private const uint EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+    private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
     private const uint CREATE_NO_WINDOW = 0x08000000;
     private const int STARTF_USESTDHANDLES = 0x00000100;
     private const int S_OK = 0;
@@ -113,7 +124,7 @@ internal static class ConPty
         nint lpThreadAttributes,
         [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles,
         uint dwCreationFlags,
-        nint lpEnvironment,
+        [MarshalAs(UnmanagedType.LPWStr)] string? lpEnvironment,
         string? lpCurrentDirectory,
         ref STARTUPINFOEX lpStartupInfo,
         out PROCESS_INFORMATION lpProcessInformation);
@@ -258,8 +269,10 @@ internal static class ConPty
     /// <summary>
     /// Creates a ConPTY session with the given shell command.
     /// </summary>
-    public static PseudoConsoleSession? Create(string commandLine, string? workingDirectory, short columns, short rows)
+    public static PseudoConsoleSession? Create(string commandLine, string? workingDirectory, short columns, short rows,
+        IReadOnlyDictionary<string, string>? environment = null)
     {
+        var block = BuildEnvironmentBlock(environment);
         // Create the pipes for ConPTY
         var sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf<SECURITY_ATTRIBUTES>(), bInheritHandle = 1 };
 
@@ -332,8 +345,8 @@ internal static class ConPty
                 nint.Zero,
                 nint.Zero,
                 false,
-                EXTENDED_STARTUPINFO_PRESENT,
-                nint.Zero,
+                EXTENDED_STARTUPINFO_PRESENT | (block == null ? 0u : CREATE_UNICODE_ENVIRONMENT),
+                block,
                 workingDirectory,
                 ref startupInfo,
                 out PROCESS_INFORMATION processInfo))

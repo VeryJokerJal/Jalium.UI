@@ -11,6 +11,9 @@ using System.Runtime.Versioning;
 
 JaliumMacApplication.Initialize();
 
+if (args.Length == 1 && args[0] == "--frame-pacing")
+    return FramePacingChecks.Run();
+
 if (args.Length == 0 && WindowWritingToolsChecks.TryRunBundled(out int bundledResult))
     return bundledResult;
 

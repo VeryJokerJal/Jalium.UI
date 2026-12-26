@@ -50,6 +50,37 @@ public class RealTimeStylusAsyncTests
     }
 
     [Fact]
+    public void DelayedUp_DoesNotEndAReusedAndroidPointerId()
+    {
+        var root = new AsyncRtsTestElement();
+        root.GetStylusPlugIns(createIfMissing: true)!.Add(new ThreadCapturePlugIn { ForceRealTime = true });
+        using var rts = new RealTimeStylus(root) { UseRealTimeThread = true };
+        const uint id = 0;
+        bool completed = false;
+        rts.BeginProcess(id, root, StylusInputAction.Up, P(1, 1), 1,
+            inAir: true, inRange: false, barrelButtonPressed: false, eraserPressed: false,
+            inverted: false, pointerCanceled: false, onCompleted: _ => completed = true);
+
+        // Reuse the id before pumping the earlier contact's UI continuation.
+        rts.CancelSession(id);
+        rts.UseRealTimeThread = false;
+        RealTimeStylusProcessResult Send(StylusInputAction action, int timestamp) =>
+            rts.Process(id, root, action, P(3, 4), timestamp,
+                inAir: false, inRange: true, barrelButtonPressed: false, eraserPressed: false,
+                inverted: false, pointerCanceled: false);
+        Assert.True(Send(StylusInputAction.Down, 2).EnteredRange);
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            Dispatcher.CurrentDispatcher.ProcessQueue();
+            return completed;
+        }, TimeSpan.FromSeconds(3)));
+
+        var move = Send(StylusInputAction.Move, 3);
+        Assert.Same(root, move.PreviousTarget);
+        Assert.False(move.EnteredRange);
+    }
+
+    [Fact]
     public void BeginProcess_Completion_RunsOnUiDispatcher()
     {
         var root = new AsyncRtsTestElement();

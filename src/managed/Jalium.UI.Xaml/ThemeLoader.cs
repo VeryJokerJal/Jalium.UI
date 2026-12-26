@@ -132,6 +132,22 @@ public static class ThemeLoader
         return false;
     }
 
+    // Check the same generated / embedded candidates as the startup loader without
+    // constructing the page or replacing any window in the current session.
+    internal static bool IsKnownStartupComponent(Application app, Uri uri)
+    {
+        if (uri.IsAbsoluteUri && uri.Scheme is not ("resource" or "pack")) return false;
+        if (!TryResolveGeneratedComponentUri(uri, app.GetType().Assembly, out var assembly, out var candidates))
+            return false;
+        foreach (var candidate in candidates)
+        {
+            if (XamlTypeRegistry.GetStartupTypeByUriInAssembly(candidate, assembly) is { } type)
+                return typeof(FrameworkElement).IsAssignableFrom(type) && !type.IsAbstract;
+        }
+        using var stream = TryOpenEmbeddedResource(assembly, candidates, [], out _);
+        return stream != null;
+    }
+
     // URI resolution itself needs no XAML parsing or reflected member discovery.
     // The generated callbacks deliberately stop at the registry boundary; the
     // annotated runtime adapters retain the existing embedded-XAML fallback.

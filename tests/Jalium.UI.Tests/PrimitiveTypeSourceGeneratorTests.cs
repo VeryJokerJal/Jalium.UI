@@ -32,6 +32,8 @@ public class PrimitiveTypeSourceGeneratorTests
                                 {{namespaceDeclaration}} {{classDeclaration}}>
                 <{{prefix}}:String x:Key="Text">Hello &amp; world</{{prefix}}:String>
                 <{{prefix}}:String x:Key="EmptyText" />
+                <{{prefix}}:String x:Key="Padded">  你好 &quot;UI&quot;  </{{prefix}}:String>
+                <{{prefix}}:String x:Key="{}EscapedKey">  {0}  </{{prefix}}:String>
                 <{{prefix}}:Boolean x:Key="Flag">true</{{prefix}}:Boolean>
                 <{{prefix}}:Char x:Key="Character">Q</{{prefix}}:Char>
                 <{{prefix}}:Byte x:Key="ByteValue">12</{{prefix}}:Byte>
@@ -86,6 +88,8 @@ public class PrimitiveTypeSourceGeneratorTests
 
         Assert.Equal("Hello & world", Assert.IsType<string>(resources["Text"]));
         Assert.Equal(string.Empty, Assert.IsType<string>(resources["EmptyText"]));
+        Assert.Equal("你好 \"UI\"", Assert.IsType<string>(resources["Padded"]));
+        Assert.Equal("{0}", Assert.IsType<string>(resources["EscapedKey"]));
 
         // Canonical names must construct and cast the actual CLR types. Numeric and
         // Boolean text conversion belongs to the runtime content pipeline; it is not
@@ -130,6 +134,7 @@ public class PrimitiveTypeSourceGeneratorTests
             .SelectMany(static result => result.GeneratedSources)
             .Select(static result => result.SourceText.ToString()));
         Assert.DoesNotContain("XamlReader.LoadComponentFromString", generated, StringComparison.Ordinal);
+        Assert.Contains("[\"Text\"] = \"Hello & world\";", generated, StringComparison.Ordinal);
 
         // Use the real framework contracts and run the emitted factories/builders, so
         // compilation alone cannot mask a wrong construction type or string seed.

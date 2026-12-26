@@ -14,12 +14,12 @@ namespace Jalium.UI.Media.Imaging;
 ///    (每帧内容会变,反向 mip 反而拖后腿)。这一条通过 <c>is BitmapImage</c> 自然过滤,
 ///    因为 <c>WriteableBitmap</c> 继承自 <c>BitmapSource</c> 而不是 <c>BitmapImage</c>。
 ///  - 当 source 面积 ≤ target 面积 × 4 时不进 cache,直接用原图(收益不够,额外内存浪费)。
-///  - 容量 100 MB,LRU 末端淘汰;`Dispose` 已被淘汰的 thumb。
+///  - Android 缓存最多 24 MiB，其余平台 100 MiB，按 LRU 淘汰。
 ///  - **合成异步化**:box-filter 在 <see cref="System.Threading.ThreadPool"/> 上做,UI 线程
 ///    永远只走 cache 查询。Cache miss 时调用方拿到原图 fallback、同时入队一份合成请求;
 ///    合成完成后下一帧 cache hit。 快速滚动期间 N 张 1.3MB 图同时 miss,UI 线程不再被
 ///    串行 box-filter 卡死。 同 (source,bucket) 的并发请求会去重 —— 已入队等待的不会
-///    重复入队,合成中的不会被取消。
+///    重复入队，清空缓存时取消旧任务。
 /// </summary>
 internal static class BitmapDownscaleCache
 {
@@ -60,7 +60,10 @@ internal static class BitmapDownscaleCache
     // of stacking another box-filter onto the thread pool.
     private static readonly HashSet<DownscaleKey> s_inFlight = new();
     private static long s_totalBytes;
-    private const long MaxBytes = 100L * 1024 * 1024;  // 100 MB managed
+    private static int s_epoch;
+    // Android also keeps native uploads in RenderContext. Bound the managed
+    // copies independently, even when the original page is no longer alive.
+    private static readonly long MaxBytes = (OperatingSystem.IsAndroid() ? 24L : 100L) * 1024 * 1024;
     private const int MaxBucketDim = 4096;
 
     // Hard cap on outstanding async requests. A fast-scroll burst with 100+
@@ -68,7 +71,7 @@ internal static class BitmapDownscaleCache
     // each waiting for the previous to finish — the user scrolls past them
     // before the work ever lands. Dropping excess requests is harmless:
     // the next frame that still needs that thumb re-enqueues it.
-    private const int MaxInFlight = 8;
+    private static readonly int MaxInFlight = OperatingSystem.IsAndroid() ? 2 : 8;
 
     // 触发阈值:source 面积必须至少是 target 的 4×,否则 box-filter 的代价 > 上传收益
     private const int MinPixelAreaRatio = 4;
@@ -109,13 +112,16 @@ internal static class BitmapDownscaleCache
 
         long srcPixels = (long)srcW * srcH;
         long tgtPixels = (long)targetW * targetH;
-        if (srcPixels <= tgtPixels * MinPixelAreaRatio) return false;
+        // A transform can make both target dimensions approach Int32.MaxValue.
+        if (tgtPixels > (srcPixels - 1) / MinPixelAreaRatio) return false;
 
         int bucketW = NextPow2Bucket(targetW);
         int bucketH = NextPow2Bucket(targetH);
         if (bucketW >= srcW && bucketH >= srcH) return false;  // 不算缩略
+        if ((long)bucketW * bucketH * 4 > MaxBytes) return false;
 
         var key = MakeKey(source, snapshot, bucketW, bucketH);
+        int epoch;
 
         lock (s_lock)
         {
@@ -127,13 +133,14 @@ internal static class BitmapDownscaleCache
                 thumb = node.Value.Thumbnail;
                 return true;
             }
+
+            // Reserve the slot and capture the cache lifetime in the same
+            // critical section as the miss. Clear may run before we queue.
+            if (s_inFlight.Count >= MaxInFlight || !s_inFlight.Add(key)) return false;
+            epoch = s_epoch;
         }
 
-        // Miss: schedule async synthesis (no-op if already in flight or queue
-        // is at capacity). Caller will fall back to the original source for
-        // this frame; the next frame that needs the same (source, bucket)
-        // either hits cache (synthesis done) or re-fallback (still pending).
-        EnqueueSynthesis(snapshot, bucketW, bucketH, key);
+        EnqueueSynthesis(snapshot, key, epoch);
         return false;
     }
 
@@ -142,71 +149,79 @@ internal static class BitmapDownscaleCache
         // identity hash 碰撞概率极低;碰撞最坏 cache miss 一次,无 crash。
         new(RuntimeHelpers.GetHashCode(source), bucketW, bucketH, snapshot.Generation);
 
-    private static void EnqueueSynthesis(
-        BitmapPixelSnapshot snapshot, int bucketW, int bucketH, DownscaleKey key)
+    private static void EnqueueSynthesis(BitmapPixelSnapshot snapshot, DownscaleKey key, int epoch)
     {
-        lock (s_lock)
-        {
-            if (s_inFlight.Count >= MaxInFlight) return;
-            if (!s_inFlight.Add(key)) return;  // already scheduled
-        }
-
         // The captured snapshot is immutable, so reading it from the worker thread is safe and —
         // unlike re-reading the source's mutable pixel fields — cannot observe a different decode
         // than the one this key describes. Holding the reference also keeps that exact buffer
         // alive for the duration of the filter, bounded by MaxInFlight.
-        System.Threading.ThreadPool.UnsafeQueueUserWorkItem(static state =>
+        bool queued = false;
+        try
         {
-            var (snap, bw, bh, k) = state;
-            try
+            queued = ThreadPool.UnsafeQueueUserWorkItem(
+                static work => Synthesize(work.snapshot, work.key, work.epoch),
+                (snapshot, key, epoch), preferLocal: false);
+        }
+        finally
+        {
+            if (!queued)
             {
-                byte[] thumbPixels = BoxFilterDownscale(
-                    snap.Pixels, snap.Width, snap.Height, snap.Stride, bw, bh);
-                var newThumb = BitmapImage.FromDecodedImage(new DecodedImage(
-                    thumbPixels, bw, bh, bw * 4, snap.Format, bufferIsExclusive: true));
+                lock (s_lock) s_inFlight.Remove(key);
+            }
+        }
+    }
 
-                long newBytes = (long)bw * bh * 4;
-                int evictedCount = 0;
+    private static void Synthesize(BitmapPixelSnapshot snap, DownscaleKey k, int version)
+    {
+        try
+        {
+            int bw = k.BucketW, bh = k.BucketH;
+            var thumbPixels = BoxFilterDownscale(
+                snap.Pixels, snap.Width, snap.Height, snap.Stride, bw, bh, version);
+            if (thumbPixels == null) return;
+            var newThumb = BitmapImage.FromDecodedImage(new DecodedImage(
+                thumbPixels, bw, bh, bw * 4, snap.Format, bufferIsExclusive: true));
 
-                lock (s_lock)
+            long newBytes = (long)bw * bh * 4;
+            int evictedCount = 0;
+
+            lock (s_lock)
+            {
+                if (version != s_epoch)
                 {
-                    if (s_byKey.TryGetValue(k, out var existing))
-                    {
-                        // Another worker raced us — keep the existing one.
-                        s_lru.Remove(existing);
-                        s_lru.AddFirst(existing);
-                        newThumb.Dispose();
-                        return;
-                    }
-
-                    var entry = new Entry { Key = k, Thumbnail = newThumb, Bytes = newBytes };
-                    var newNode = new LinkedListNode<Entry>(entry);
-                    s_lru.AddFirst(newNode);
-                    s_byKey[k] = newNode;
-                    s_totalBytes += newBytes;
-
-                    while (s_totalBytes > MaxBytes && s_lru.Last != null && s_lru.Last != newNode)
-                    {
-                        var tail = s_lru.Last;
-                        s_byKey.Remove(tail.Value.Key);
-                        s_totalBytes -= tail.Value.Bytes;
-                        tail.Value.Thumbnail.Dispose();
-                        s_lru.RemoveLast();
-                        ++evictedCount;
-                    }
+                    // A trim during the last row or bitmap construction
+                    // must not repopulate a cache Android just reclaimed.
+                    newThumb.Dispose();
+                    return;
                 }
 
-                if (evictedCount > 0)
+                var entry = new Entry { Key = k, Thumbnail = newThumb, Bytes = newBytes };
+                var newNode = new LinkedListNode<Entry>(entry);
+                s_lru.AddFirst(newNode);
+                s_byKey[k] = newNode;
+                s_totalBytes += newBytes;
+
+                while (s_totalBytes > MaxBytes && s_lru.Last != null && s_lru.Last != newNode)
                 {
-                    try { Diagnostics.RenderDiagnostics.OnBitmapDownscaleEviction(evictedCount); }
-                    catch { /* diag disabled */ }
+                    var tail = s_lru.Last;
+                    s_byKey.Remove(tail.Value.Key);
+                    s_totalBytes -= tail.Value.Bytes;
+                    tail.Value.Thumbnail.Dispose();
+                    s_lru.RemoveLast();
+                    ++evictedCount;
                 }
             }
-            finally
+
+            if (evictedCount > 0)
             {
-                lock (s_lock) s_inFlight.Remove(k);
+                try { Diagnostics.RenderDiagnostics.OnBitmapDownscaleEviction(evictedCount); }
+                catch { /* diag disabled */ }
             }
-        }, (snapshot, bucketW, bucketH, key), preferLocal: false);
+        }
+        finally
+        {
+            lock (s_lock) s_inFlight.Remove(k);
+        }
     }
 
     /// <summary>
@@ -216,6 +231,9 @@ internal static class BitmapDownscaleCache
     {
         lock (s_lock)
         {
+            // Outstanding workers own their slots until they exit, so repeated
+            // trims cannot queue more than MaxInFlight full-size source buffers.
+            Interlocked.Increment(ref s_epoch);
             foreach (var node in s_lru)
             {
                 node.Thumbnail.Dispose();
@@ -229,18 +247,35 @@ internal static class BitmapDownscaleCache
     private static int NextPow2Bucket(int n)
     {
         if (n <= 1) return 1;
+        if (n >= MaxBucketDim) return MaxBucketDim;
         int p = 1;
         while (p < n) p <<= 1;
-        return Math.Min(p, MaxBucketDim);
+        return p;
     }
 
     /// <summary>
     /// Averages each covered rectangle of four-channel pixels, preserving channel order.
     /// </summary>
     internal static byte[] BoxFilterDownscale(
-        byte[] src, int srcW, int srcH, int srcStride, int dstW, int dstH)
+        byte[] src, int srcW, int srcH, int srcStride, int dstW, int dstH) =>
+        BoxFilterDownscale(src, srcW, srcH, srcStride, dstW, dstH, null)!;
+
+    private static byte[]? BoxFilterDownscale(
+        byte[] src, int srcW, int srcH, int srcStride, int dstW, int dstH, int? epoch)
     {
-        var dst = new byte[(long)dstW * dstH * 4];
+        if (epoch.HasValue && epoch.Value != Volatile.Read(ref s_epoch)) return null;
+        byte[] dst;
+        try
+        {
+            dst = new byte[(long)dstW * dstH * 4];
+        }
+        catch (OutOfMemoryException) when (epoch.HasValue && OperatingSystem.IsAndroid())
+        {
+            // The source is still drawable. Drop optional copies instead of
+            // letting an allocation failure escape a ThreadPool callback.
+            Clear();
+            return null;
+        }
         if (dst.Length == 0) return dst;
 
         // Every row uses the same horizontal partition. Compute byte offsets once.
@@ -252,6 +287,7 @@ internal static class BitmapDownscaleCache
         var destination = 0;
         for (var y = 0; y < dstH; y++)
         {
+            if (epoch.HasValue && epoch.Value != Volatile.Read(ref s_epoch)) return null;
             var firstRow = (int)((long)y * srcH / dstH);
             var endRow = Math.Max(firstRow + 1, (int)(((long)y + 1) * srcH / dstH));
 
@@ -294,5 +330,10 @@ internal static class BitmapDownscaleCache
     public static int EntryCount
     {
         get { lock (s_lock) return s_byKey.Count; }
+    }
+
+    internal static int InFlightCount
+    {
+        get { lock (s_lock) return s_inFlight.Count; }
     }
 }

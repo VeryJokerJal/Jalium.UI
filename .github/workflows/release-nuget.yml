@@ -271,7 +271,8 @@ jobs:
       - name: Install pinned Android tools
         shell: pwsh
         run: |
-          dotnet workload install android --version 10.0.300.2
+          # Match Gallery's runtime, including the Activity JNI lifetime fix.
+          dotnet workload install android --version 10.0.302.1
           if ($LASTEXITCODE -ne 0) { throw 'Android workload installation failed' }
           $packages = "$env:RUNNER_TEMP/android-sdk-packages.txt"
           @('ndk;27.2.12479018', 'platforms;android-36', 'build-tools;36.0.0') | Set-Content -LiteralPath $packages -Encoding ascii

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Jalium.UI.Media;
 using Jalium.UI.Media.Effects;
 using Jalium.UI.Media.Media3D;
@@ -61,6 +62,8 @@ public abstract class Visual : DependencyObject
     // composites this layer as a transformed quad instead of re-walking the
     // subtree (see RenderChildVisualInline / TryCompositeChildLayer).
     private nint _cachedLayer;
+    private ConcurrentQueue<nint>? _layerReleases;
+    private bool _mayContainTargetLayers;
     private Point _layerRasterPhase;
     private DpiScale _layerRasterScale;
     private Point _layerRasterOrientation;
@@ -222,15 +225,11 @@ public abstract class Visual : DependencyObject
         protected set => SetVisualState(ref _visualYSnappingGuidelines, value);
     }
 
-    // Layers whose owning visual was evicted / detached / GC'd WITHOUT a live
-    // render context (no render target handle to call destroy on). Drained and
-    // destroyed (fence-gated, native side) once per frame by the drawing context.
-    private static readonly System.Collections.Concurrent.ConcurrentQueue<nint> s_pendingLayerDestroy = new();
+    // Backends without per-target layer ownership keep their existing drain.
+    private static readonly ConcurrentQueue<nint> s_pendingLayerDestroy = new();
 
-    /// <summary>Dequeues a retained-layer handle pending native destruction.
-    /// Called by the drawing context once per frame (it owns the render target).</summary>
-    internal static bool TryDequeuePendingLayerDestroy(out nint handle) =>
-        s_pendingLayerDestroy.TryDequeue(out handle);
+    internal static bool TryDequeuePendingLayerDestroy(ConcurrentQueue<nint>? targetQueue, out nint handle) =>
+        (targetQueue ?? s_pendingLayerDestroy).TryDequeue(out handle);
 
     // Wall-clock tick (Environment.TickCount64) of the last time this visual
     // entered RenderDirect with Visibility.Visible. The idle-resource reclaimer
@@ -304,12 +303,7 @@ public abstract class Visual : DependencyObject
         // Also release any retained GPU layer — its texture is much larger than
         // the command list and there is no render context here, so defer the
         // native destroy to the next frame via the pending-destroy queue.
-        if (_cachedLayer != 0)
-        {
-            s_pendingLayerDestroy.Enqueue(_cachedLayer);
-            _cachedLayer = 0;
-            _layerContentDirty = true;
-        }
+        RetireLayer();
 
         if (_cachedDrawing == null) return;
         var previousDrawing = _cachedDrawing;
@@ -518,6 +512,8 @@ public abstract class Visual : DependencyObject
         child._parent = this;
         ((DependencyObject)child).VisualParent = this;
         _children.Add(child);
+        if (child._mayContainTargetLayers)
+            MarkTargetLayers();
         if (child._backdropReplayCandidates != 0)
             AdjustBackdropReplayCandidates(child._backdropReplayCandidates);
         if (child._autoContentVisibilityCount != 0)
@@ -589,6 +585,10 @@ public abstract class Visual : DependencyObject
         var oldParent = child._parent;
         child.InputParentRevision++;
         child._parent = null;
+        // A page may drop its last reference before the idle reclaimer sees
+        // it. Retire its native layers before any removal callback can reparent it.
+        if (child._mayContainTargetLayers)
+            child.ReleaseDetachedTargetLayers();
         ((DependencyObject)child).VisualParent = null;
         for (int index = 0; index < _children.Count; index++)
         {
@@ -1705,7 +1705,7 @@ public abstract class Visual : DependencyObject
                 return new Rect(proj.X + baseX, proj.Y + baseY, proj.Width, proj.Height);
         }
 
-        var transform = child.RenderTransform;
+        var transform = child.EffectiveRenderTransform;
         if (transform == null)
         {
             return new Rect(
@@ -1824,14 +1824,42 @@ public abstract class Visual : DependencyObject
         return Math.Abs(scaleX - 1.0) > epsilon || Math.Abs(scaleY - 1.0) > epsilon;
     }
 
+    private bool RetireLayer()
+    {
+        if (_cachedLayer == 0) return false;
+        (_layerReleases ?? s_pendingLayerDestroy).Enqueue(_cachedLayer);
+        _cachedLayer = 0;
+        _layerReleases = null;
+        _layerContentDirty = true;
+        return true;
+    }
+
+    private void MarkTargetLayers()
+    {
+        // Conservative until detach. Virtualized lists need not walk subtrees
+        // that never acquired a native layer.
+        for (Visual? v = this; v != null && !v._mayContainTargetLayers; v = v._parent)
+            v._mayContainTargetLayers = true;
+    }
+
+    private void ReleaseDetachedTargetLayers()
+    {
+        _mayContainTargetLayers = false;
+        if (_layerReleases != null)
+            ReleaseLayerIfAny(this);
+        // Use the actual attachments. The public collection may already be
+        // changing, and its virtual accessors can run application code.
+        foreach (var child in _children)
+            if (child._mayContainTargetLayers)
+                child.ReleaseDetachedTargetLayers();
+    }
+
     /// <summary>Queues this visual's retained layer (if any) for fence-gated
     /// destruction and marks it for re-realization.</summary>
     private static void ReleaseLayerIfAny(Visual v)
     {
-        if (v._cachedLayer != 0)
+        if (v.RetireLayer())
         {
-            s_pendingLayerDestroy.Enqueue(v._cachedLayer);
-            v._cachedLayer = 0;
             // The just-released layer was being composited at this element's screen slot
             // (typically WITH a live sub-1 opacity / transform while an animation ran).
             // Now the element drops back to inline rendering — e.g. an Opacity fade that
@@ -1992,6 +2020,10 @@ public abstract class Visual : DependencyObject
             return delta < 0.0001 || Math.Abs(delta - 1) < 0.0001;
         }
 
+        var releases = (layerCtx as ITargetLayerLifetime)?.PendingLayerReleases;
+        if (child._layerReleases != releases)
+            child.RetireLayer();
+
         nint layer = child._cachedLayer;
         if (layer == 0 || child._layerContentDirty || child._layerRasterScale != rasterScale ||
             child._layerRasterOrientation != orientation ||
@@ -2018,16 +2050,27 @@ public abstract class Visual : DependencyObject
                 return false; // ancestor transform/opacity, nested capture, or unsupported → fall back
             }
 
+            // Register before rendering. A child may detach during capture
+            // or rendering may throw before the layer can be composited.
+            child._cachedLayer = realized;
+            child._layerReleases = releases;
+            if (releases != null)
+                child.MarkTargetLayers();
             try
             {
-                child.Render(drawingContext);
+                try { child.Render(drawingContext); }
+                finally { layerCtx.EndLayerCapture(realized); }
+            }
+            catch
+            {
+                child.RetireLayer();
+                throw;
             }
             finally
             {
-                layerCtx.EndLayerCapture(realized);
                 offsetContext.Offset = savedOffset;
             }
-            child._cachedLayer = realized;
+            if (child._cachedLayer != realized) return true;
             child._layerContentDirty = false;
             child._layerRasterPhase = phase;
             child._layerRasterScale = rasterScale;
@@ -2108,7 +2151,7 @@ public abstract class Visual : DependencyObject
         {
             var c = visual.InternalGetVisualChild(i);
             if (c == null) continue;
-            if (c is UIElement ce && (Styling.CssTransform3D.Needs3DRendering(ce) || (ce.RenderTransform is { } t && !IsPureTranslate(t))))
+            if (c is UIElement ce && (Styling.CssTransform3D.Needs3DRendering(ce) || (ce.EffectiveRenderTransform is { } t && !IsPureTranslate(t))))
                 return true;
             if (SubtreeHasNonTranslateTransform(c))
                 return true;
@@ -2256,7 +2299,7 @@ public abstract class Visual : DependencyObject
             // cached GPU layer (one transformed quad) instead of re-walking and
             // re-emitting the whole subtree. Transparently falls back when not
             // eligible or unsupported by the backend.
-            var childRenderTransform = uiChild.RenderTransform;
+            var childRenderTransform = uiChild.EffectiveRenderTransform;
             // An existing layer still needs the eligibility checks so it can be released.
             var canUseLayer = uiChild._cachedLayer != 0 || uiChild._isCompositorBoundary ||
                 (childRenderTransform is not null || childOpacity < 1) && uiChild.InternalVisualChildrenCount > 0;

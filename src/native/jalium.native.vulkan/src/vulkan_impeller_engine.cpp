@@ -1,5 +1,5 @@
 #include "vulkan_impeller_engine.h"
-#include "jalium_scanline_rasterizer.h"   // PixelRect / RasterizePathToRects
+#include "vulkan_path_batch.h"
 #include "jalium_triangulate.h"           // TriangulateCompoundPath / FlattenPathToContours
 #include "jalium_path_stats.h"            // unified path telemetry
 #include "jalium_flatten.h"               // ScaleBucketFromMaxScale
@@ -60,7 +60,7 @@ bool ImpellerVulkanEngine::Initialize() {
 void ImpellerVulkanEngine::BeginFrame(uint32_t viewportWidth, uint32_t viewportHeight) {
     viewportW_ = viewportWidth;
     viewportH_ = viewportHeight;
-    batches_.clear();
+    ClearBatches();
     encodedPathCount_ = 0;
     flatPoints_.clear();
     // Rounded-clip mirror is sticky like the scissor — never let a clip set
@@ -354,37 +354,6 @@ inline void SubdivideContoursAtLinearGradientBreakpoints(
     }
 }
 
-inline void EmitRectsAsBatch(
-    const std::vector<PixelRect>& rects,
-    float r, float g, float b, float a,
-    VkImpellerDrawBatch& batch)
-{
-    batch.vertices.reserve(batch.vertices.size() + rects.size() * 4);
-    batch.indices.reserve(batch.indices.size() + rects.size() * 6);
-    for (const auto& rect : rects) {
-        float x0 = (float)rect.x;
-        float y0 = (float)rect.y;
-        float x1 = (float)(rect.x + rect.w);
-        float y1 = (float)(rect.y + rect.h);
-        // Apply per-rect analytic coverage to premultiplied brush color.
-        float ra = r * rect.alpha;
-        float ga = g * rect.alpha;
-        float ba = b * rect.alpha;
-        float aa = a * rect.alpha;
-        uint32_t base = (uint32_t)batch.vertices.size();
-        batch.vertices.push_back({ x0, y0, ra, ga, ba, aa });
-        batch.vertices.push_back({ x1, y0, ra, ga, ba, aa });
-        batch.vertices.push_back({ x1, y1, ra, ga, ba, aa });
-        batch.vertices.push_back({ x0, y1, ra, ga, ba, aa });
-        batch.indices.push_back(base);
-        batch.indices.push_back(base + 1);
-        batch.indices.push_back(base + 2);
-        batch.indices.push_back(base);
-        batch.indices.push_back(base + 2);
-        batch.indices.push_back(base + 3);
-    }
-}
-
 } // namespace
 
 // ============================================================================
@@ -508,7 +477,7 @@ bool ImpellerVulkanEngine::EncodeFillPath(
         // Emit a cached SOURCE-space contour set: transform every point by the
         // live transform into a fresh pixel-space copy for the batch (the
         // batch owns its contours by value; the cache entry stays immutable).
-        // This transform pass is the ONLY per-frame CPU cost for a hit.
+        // On Android the transformed bounds also select the icon coverage path.
         auto emitFillContours = [&](const std::vector<Contour>& src) -> bool {
             std::vector<Contour> px;
             px.reserve(src.size());
@@ -525,7 +494,7 @@ bool ImpellerVulkanEngine::EncodeFillPath(
                 px.push_back(std::move(pc));
             }
             VkImpellerDrawBatch batch;
-            if (!BuildVkStencilBatch(std::move(px), fillRule, pr, pg, pb, pa, batch))
+            if (!BuildVkPathBatch(std::move(px), fillRule, pr, pg, pb, pa, batch))
                 return false;
             PushBatch(std::move(batch));
             encodedPathCount_++;
@@ -593,12 +562,11 @@ bool ImpellerVulkanEngine::EncodeFillPath(
     float b = brush.b * brush.a;
     float a = brush.a;
 
-    // GPU stencil-then-cover: hand the pixel-space contours to the consumer as a
-    // stencil batch instead of CPU-scanline-rasterizing them into pixel quads.
+    // Android uses analytic coverage for small paths even in stencil mode.
     // (E4: analytic-only mode routes here to the scanline path below instead.)
     if (UseStencilPath()) {
         VkImpellerDrawBatch batch;
-        if (!BuildVkStencilBatch(std::move(contours), fillRule, r, g, b, a, batch))
+        if (!BuildVkPathBatch(std::move(contours), fillRule, r, g, b, a, batch))
             return false;
         PushBatch(std::move(batch));
         encodedPathCount_++;
@@ -607,11 +575,14 @@ bool ImpellerVulkanEngine::EncodeFillPath(
 
     std::vector<PixelRect> rects;
     rects.reserve(64);
-    RasterizePathToRects(contours, fillRule, rects);
+    const PixelRect viewport{0, 0, int(viewportW_), int(viewportH_), 1};
+    bool clipped;
+    RasterizePathToRects(contours, fillRule, rects, &viewport, false, &clipped);
+    if (clipped && rects.empty()) return true;
 
     if (!rects.empty()) {
         VkImpellerDrawBatch batch;
-        EmitRectsAsBatch(rects, r, g, b, a, batch);
+        EmitVkCoverageRects(rects, r, g, b, a, batch);
         batch.pipelineType = 0;
         PushBatch(std::move(batch));
         encodedPathCount_++;
@@ -1088,7 +1059,7 @@ bool ImpellerVulkanEngine::EncodeStrokePath(
         // overlapping CCW triangle soup, which EvenOdd would punch holes in.
         if (!useAnalyticCoverage && UseStencilPath()) {
             VkImpellerDrawBatch batch;
-            if (!BuildVkStencilBatch(std::move(sc), FillRule::NonZero,
+            if (!BuildVkPathBatch(std::move(sc), FillRule::NonZero,
                                      brush.r * brush.a, brush.g * brush.a,
                                      brush.b * brush.a, brush.a, batch))
                 return false;
@@ -1109,7 +1080,7 @@ bool ImpellerVulkanEngine::EncodeStrokePath(
         float a = brush.a;
 
         VkImpellerDrawBatch batch;
-        EmitRectsAsBatch(rects, r, g, b, a, batch);
+        EmitVkCoverageRects(rects, r, g, b, a, batch);
         batch.pipelineType = 0;
         PushBatch(std::move(batch));
         encodedPathCount_++;
@@ -1344,12 +1315,11 @@ bool ImpellerVulkanEngine::EncodeFillPolygon(
         c.points.push_back(y);
     }
 
-    // GPU stencil-then-cover: emit the (transformed, pixel-space) polygon as a
-    // stencil batch instead of CPU-scanline-rasterizing it into pixel quads.
+    // Android uses analytic coverage for small paths even in stencil mode.
     // (E4: analytic-only mode routes to the scanline path below instead.)
     if (UseStencilPath()) {
         VkImpellerDrawBatch batch;
-        if (!BuildVkStencilBatch(std::move(contours), fillRule, r, g, b, a, batch))
+        if (!BuildVkPathBatch(std::move(contours), fillRule, r, g, b, a, batch))
             return false;
         PushBatch(std::move(batch));
         encodedPathCount_++;
@@ -1363,7 +1333,7 @@ bool ImpellerVulkanEngine::EncodeFillPolygon(
     if (rects.empty()) return false;
 
     VkImpellerDrawBatch batch;
-    EmitRectsAsBatch(rects, r, g, b, a, batch);
+    EmitVkCoverageRects(rects, r, g, b, a, batch);
     batch.pipelineType = 0;
     PushBatch(std::move(batch));
     encodedPathCount_++;

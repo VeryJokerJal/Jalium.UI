@@ -20,20 +20,28 @@ namespace Jalium.UI;
 /// services, styles, and business logic.
 /// </summary>
 [SupportedOSPlatform("android24.0")]
-public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroidSoftKeyboardController
+public abstract class JaliumActivity : Activity, ISurfaceHolderCallback2, IAndroidSoftKeyboardController
 {
     private SurfaceView? _surfaceView;
     private long _activityGeneration;
+    private bool _awaitingSurface;
+    private int _surfaceCheckVersion;
 
     private JaliumTextInputView? _inputView;
     private InputMethodManager? _inputMethodManager;
     private JaliumKeyboardObserver? _keyboardObserver;
     private JaliumInputDeviceObserver? _inputDeviceObserver;
+    private JaliumPowerObserver? _powerObserver;
+    private JaliumBackCallback? _backCallback;
+    private bool _listeningForBack;
+    private bool _handlesBack;
     private (TextInputContentType, bool, TextInputReturnKeyType, bool, bool, bool) _lastImeShape;
     private bool _hasImeShape;
+    private bool _imeShowQueued;
 
     private static readonly object s_appThreadGate = new();
     private static Thread? s_jaliumThread;
+    private static AppStartup? s_session;
     private static WeakReference<JaliumActivity>? s_pendingActivity;
 
     /// <summary>
@@ -77,7 +85,7 @@ public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroi
         // The render Surface and an invisible IME anchor share a FrameLayout.
         // The anchor never receives touch (the Activity consumes it at dispatch);
         // it exists only to host the system soft keyboard for self-drawn editors.
-        _inputView = new JaliumTextInputView(this);
+        _inputView = new JaliumTextInputView(this, _activityGeneration);
         _inputView.EditorAction += OnImeEditorAction;
 
         var contentRoot = new FrameLayout(this);
@@ -96,31 +104,78 @@ public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroi
 
         // Report keyboard height + safe-area insets so the framework can shrink
         // content and keep the focused editor visible.
-        _keyboardObserver = new JaliumKeyboardObserver(this, contentRoot);
+        _keyboardObserver = new JaliumKeyboardObserver(this, contentRoot, _activityGeneration);
         _keyboardObserver.Attach();
         _inputDeviceObserver = new JaliumInputDeviceObserver(this, _activityGeneration);
     }
 
     public void SurfaceCreated(ISurfaceHolder holder)
     {
+        _awaitingSurface = false;
+    }
+
+    public void SurfaceRedrawNeeded(ISurfaceHolder holder)
+    {
+        // API 24-25 only provide this synchronous hook. SurfaceChanged already
+        // requested a redraw. Never wait for the UI worker on Android's Looper.
+    }
+
+    public void SurfaceRedrawNeededAsync(ISurfaceHolder holder, Java.Lang.IRunnable drawingFinished)
+    {
+        // SurfaceChanged can return while the app is still building its first
+        // window. Keep the launch surface visible until a buffer is submitted.
+        // Warm resumes and resizes must not wait for another startup frame.
+        var frame = GetStartupFrame();
+        if (frame != null && !frame.Task.IsCompleted)
+            _ = FinishStartupRedrawAsync(frame, drawingFinished);
+        else
+            FinishRedraw(drawingFinished);
+    }
+
+    private TaskCompletionSource? GetStartupFrame()
+    {
+        lock (s_appThreadGate)
+            return s_session?.Generation == _activityGeneration ? s_session.InitialFrame : null;
+    }
+
+    private static async Task FinishStartupRedrawAsync(TaskCompletionSource frame, Java.Lang.IRunnable drawingFinished)
+    {
+        try
+        {
+            // A custom app can start without showing a window. Bound the wait
+            // even in that case and retire any other callbacks for this launch.
+            await frame.Task.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            frame.TrySetResult();
+        }
+        finally
+        {
+            FinishRedraw(drawingFinished);
+        }
+    }
+
+    private static void FinishRedraw(Java.Lang.IRunnable drawingFinished)
+    {
+        try { drawingFinished.Run(); }
+        catch (Exception ex) { Android.Util.Log.Warn("JaliumUI", $"Surface redraw completion failed: {ex}"); }
     }
 
     public void SurfaceChanged(ISurfaceHolder holder, Android.Graphics.Format format, int width, int height)
     {
-        nint surface = holder.Surface!.Handle;
-        nint nativeWindow = nint.Zero;
-        try
-        {
-            nativeWindow = ANativeWindow_fromSurface(Android.Runtime.JNIEnv.Handle, surface);
-        }
-        catch
-        {
-            nativeWindow = nint.Zero;
-        }
+        if (width <= 0 || height <= 0 || !AndroidActivityBridge.IsCurrentActivity(_activityGeneration))
+            return;
 
+        nint nativeWindow = nint.Zero;
         bool accepted = false;
         try
         {
+            if (holder.Surface is not { IsValid: true } surface || surface.Handle == nint.Zero)
+                return;
+            nativeWindow = ANativeWindow_fromSurface(Android.Runtime.JNIEnv.Handle, surface.Handle);
+            GC.KeepAlive(surface);
+
             // Pass the authoritative post-rotation surface dimensions through.
             // The bridge synchronously serializes replacement/resize onto the
             // Jalium UI thread once its dispatcher is ready.
@@ -153,8 +208,11 @@ public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroi
 
     public void SurfaceDestroyed(ISurfaceHolder holder)
     {
-        // This call is deliberately synchronous.  It does not return until the
-        // Jalium UI thread has stopped touching the Surface and disposed its RT.
+        _awaitingSurface = true;
+        ++_surfaceCheckVersion;
+        GetStartupFrame()?.TrySetResult();
+        // This call is deliberately synchronous. The Jalium UI thread must
+        // stop drawing and drop the swapchain and Surface before we return.
         try
         {
             _ = AndroidActivityBridge.OnNativeWindowDestroyed(_activityGeneration);
@@ -170,17 +228,24 @@ public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroi
         lock (s_appThreadGate)
         {
             s_pendingActivity = new WeakReference<JaliumActivity>(this);
-            if (s_jaliumThread?.IsAlive == true)
+            if (s_session != null)
                 return;
 
             if (AndroidActivityBridge.TryReserveUiThreadStart(_activityGeneration))
-                _ = StartJaliumThreadLocked(this);
+                StartSessionLocked(this);
         }
     }
 
-    private static bool StartJaliumThreadLocked(JaliumActivity activity)
+    private static void StartSessionLocked(JaliumActivity activity)
     {
-        var thread = new Thread(activity.RunJaliumApp)
+        s_session = new AppStartup(activity);
+        if (s_jaliumThread != null)
+        {
+            Monitor.Pulse(s_appThreadGate);
+            return;
+        }
+
+        var thread = new Thread(RunUiThread)
         {
             Name = "JaliumUI",
             IsBackground = true
@@ -188,43 +253,82 @@ public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroi
         s_jaliumThread = thread;
         try
         {
-            thread.Start();
-            return true;
+            // The process-wide worker must not inherit Activity-local state.
+            thread.UnsafeStart();
         }
         catch (Exception ex)
         {
             s_jaliumThread = null;
+            s_session = null;
             AndroidActivityBridge.CancelUiThreadStart(activity._activityGeneration);
             Android.Util.Log.Error("JaliumUI", $"Unable to start JaliumUI thread: {ex}");
-            return false;
         }
     }
 
-    private void RunJaliumApp()
+    private static void RunUiThread()
+    {
+        // Shared themes and deferred styles are bound to the thread that built
+        // them. Reuse that thread across full app restarts, with a fresh queue
+        // and execution context per host. No timer runs while the host is closed.
+        var cleanContext = ExecutionContext.Capture()!;
+        while (true)
+        {
+            AppStartup session;
+            lock (s_appThreadGate)
+            {
+                while (s_session == null)
+                    Monitor.Wait(s_appThreadGate);
+                session = s_session;
+            }
+
+            ExecutionContext.Run(cleanContext, static state => RunJaliumApp((AppStartup)state!), session);
+        }
+    }
+
+    private sealed class AppStartup(JaliumActivity activity)
+    {
+        private JaliumActivity? _owner = activity;
+        internal long Generation { get; } = activity._activityGeneration;
+        internal TaskCompletionSource InitialFrame { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal void ReleaseOwner() => _owner = null;
+
+        internal JaliumApp Build()
+        {
+            var owner = _owner!;
+            _owner = null;
+            return owner.CreateHostedApp();
+        }
+    }
+
+    private static void RunJaliumApp(AppStartup startup)
     {
         Dispatcher? dispatcher = null;
         JaliumApp? app = null;
         ExitEventHandler? exitHandler = null;
         bool bridgeReady = false;
+        bool exitedNormally = false;
         try
         {
             // Activity callbacks must target this dedicated UI dispatcher, not
             // Android's main thread (and not a stale dispatcher from a prior run).
             Dispatcher.SetAsMainThread();
             dispatcher = Dispatcher.CurrentDispatcher;
-            if (!AndroidActivityBridge.MarkUiThreadReady(_activityGeneration))
+            if (!AndroidActivityBridge.MarkUiThreadReady(startup.Generation))
             {
                 Android.Util.Log.Warn(
                     "JaliumUI",
-                    $"UI thread start rejected for stale or unavailable Activity generation {_activityGeneration}.");
+                    $"UI thread start rejected for stale or unavailable Activity generation {startup.Generation}.");
                 return;
             }
             bridgeReady = true;
-            app = CreateHostedApp();
+            app = startup.Build();
+            app.Application.AndroidStartupFrame = startup.InitialFrame;
             exitHandler = static (_, _) =>
                 AndroidActivityBridge.MarkUiThreadStopping(terminalOnFailure: true);
             app.Application.Exit += exitHandler;
             app.Run();
+            exitedNormally = true;
         }
         catch (Exception ex)
         {
@@ -239,8 +343,8 @@ public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroi
             bool postedToMainThread = false;
             try
             {
-                RunOnUiThread(() => fatal.Throw());
-                postedToMainThread = true;
+                using var handler = new Handler(Looper.MainLooper!);
+                postedToMainThread = handler.Post(fatal.Throw);
             }
             catch
             {
@@ -256,6 +360,9 @@ public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroi
         }
         finally
         {
+            startup.InitialFrame.TrySetResult();
+            // A stale Surface can reject startup before Build consumes the owner.
+            startup.ReleaseOwner();
             // Exit normally marks Stopping before Application.Cleanup. This is
             // also a direct same-thread fallback for unexpected loop exits.
             bool stoppedSafely;
@@ -272,7 +379,7 @@ public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroi
             }
             else
             {
-                AndroidActivityBridge.CancelUiThreadStart(_activityGeneration);
+                AndroidActivityBridge.CancelUiThreadStart(startup.Generation);
                 stoppedSafely = true;
             }
 
@@ -298,32 +405,65 @@ public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroi
 
             if (dispatcher != null)
             {
-                try { dispatcher.ClearAsMainThread(); }
-                catch (Exception ex) { Android.Util.Log.Error("JaliumUI", $"Dispatcher main-slot clear failed: {ex}"); }
-                try { dispatcher.DisposeCore(); }
+                try { dispatcher.CoreDispatcher.DisposeForHostRestart(); }
                 catch (Exception ex) { Android.Util.Log.Error("JaliumUI", $"Dispatcher dispose failed: {ex}"); }
             }
 
+            WeakReference<JaliumActivity>? exitingHost = null;
             lock (s_appThreadGate)
             {
-                if (ReferenceEquals(s_jaliumThread, Thread.CurrentThread))
-                    s_jaliumThread = null;
+                s_session = null;
 
                 // If a new Activity appeared while the previous application was
                 // already shutting down, make sure its one SurfaceChanged callback
-                // is sufficient to start a replacement Jalium thread.
+                // is sufficient to start a replacement host.
                 if (stoppedSafely &&
                     s_pendingActivity?.TryGetTarget(out var pending) == true &&
                     AndroidActivityBridge.IsCurrentActivity(pending._activityGeneration) &&
                     AndroidActivityBridge.TryReserveUiThreadStart(pending._activityGeneration))
                 {
-                    _ = StartJaliumThreadLocked(pending);
+                    StartSessionLocked(pending);
                 }
                 else if (stoppedSafely)
                 {
+                    if (exitedNormally)
+                        exitingHost = s_pendingActivity;
                     s_pendingActivity = null;
                 }
             }
+            if (exitingHost != null)
+                FinishStoppedHost(exitingHost);
+        }
+    }
+
+    private static void FinishStoppedHost(WeakReference<JaliumActivity> host)
+    {
+        // Closing the main Window or calling Application.Shutdown ends the
+        // Jalium loop. Leaving its Activity on screen would show the last
+        // buffer indefinitely, with no dispatcher to process further input.
+        try
+        {
+            using var handler = new Handler(Looper.MainLooper!);
+            handler.Post(() =>
+            {
+                if (!host.TryGetTarget(out var activity) ||
+                    !AndroidActivityBridge.IsStoppedActivity(activity._activityGeneration) ||
+                    activity._surfaceView == null || activity.Handle == nint.Zero)
+                    return;
+                try
+                {
+                    if (!activity.IsFinishing && !activity.IsDestroyed && !activity.IsChangingConfigurations)
+                        activity.Finish();
+                }
+                catch (Java.Lang.RuntimeException ex)
+                {
+                    Android.Util.Log.Warn("JaliumUI", $"Unable to finish stopped host: {ex.Message}");
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            Android.Util.Log.Warn("JaliumUI", $"Unable to schedule host finish: {ex.Message}");
         }
     }
 
@@ -338,6 +478,8 @@ public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroi
 
     public override bool DispatchKeyEvent(KeyEvent? e)
     {
+        if (e?.KeyCode == Keycode.Back)
+            return base.DispatchKeyEvent(e);
         if (e != null)
             ForwardKeyEvent(e);
         return true;
@@ -345,6 +487,8 @@ public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroi
 
     public override bool OnKeyDown(Keycode keyCode, KeyEvent? e)
     {
+        if (keyCode == Keycode.Back)
+            return base.OnKeyDown(keyCode, e);
         if (e != null)
             ForwardKeyEvent(e);
         return true;
@@ -352,9 +496,62 @@ public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroi
 
     public override bool OnKeyUp(Keycode keyCode, KeyEvent? e)
     {
+        if (keyCode == Keycode.Back)
+            return base.OnKeyUp(keyCode, e);
         if (e != null)
             ForwardKeyEvent(e);
         return true;
+    }
+
+    // Also covers legacy hosts that explicitly opt out of predictive Back.
+    [ObsoletedOSPlatform("android33.0", "Use OnBackInvokedDispatcher.")]
+    public override void OnBackPressed()
+    {
+        if (_handlesBack)
+            AndroidActivityBridge.OnBackInvoked(_activityGeneration);
+        else
+            base.OnBackPressed();
+    }
+
+    private void UpdateBackNavigation(bool enabled) => RunOnUiThread(() =>
+    {
+        if (_listeningForBack && AndroidActivityBridge.IsCurrentActivity(_activityGeneration))
+            SetHandlesBack(enabled);
+    });
+
+    private void SetHandlesBack(bool enabled)
+    {
+        if (_handlesBack == enabled) return;
+        if (OperatingSystem.IsAndroidVersionAtLeast(33))
+        {
+            try
+            {
+                if (enabled)
+                {
+                    _backCallback ??= new JaliumBackCallback(_activityGeneration);
+                    // Normal priority lets the IME dismiss itself first.
+                    OnBackInvokedDispatcher.RegisterOnBackInvokedCallback(
+                        Android.Window.IOnBackInvokedDispatcher.PriorityDefault, _backCallback);
+                }
+                else if (_backCallback != null)
+                {
+                    OnBackInvokedDispatcher.UnregisterOnBackInvokedCallback(_backCallback);
+                }
+            }
+            catch (Java.Lang.RuntimeException ex)
+            {
+                Android.Util.Log.Warn("JaliumUI", $"System Back registration failed: {ex.Message}");
+            }
+        }
+        _handlesBack = enabled;
+    }
+
+    private void StopListeningForBack()
+    {
+        if (!_listeningForBack) return;
+        _listeningForBack = false;
+        AndroidActivityBridge.SetBackNavigationListener(_activityGeneration, null);
+        SetHandlesBack(false);
     }
 
     public override bool DispatchGenericMotionEvent(MotionEvent? e)
@@ -478,9 +675,12 @@ public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroi
 
     private void ApplyImeStateOnUi(AndroidImeState state)
     {
-        if (_inputView == null || _inputMethodManager == null)
+        if (_inputView == null || _inputMethodManager == null ||
+            !AndroidActivityBridge.IsCurrentActivity(_activityGeneration))
             return;
 
+        bool wasEditing = _inputView.CurrentState.Enabled;
+        bool sameState = _inputView.CurrentState == state;
         _inputView.ApplyState(state);
 
         if (state.Enabled)
@@ -492,25 +692,47 @@ public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroi
             // shape changed; a mere caret/selection move just updates selection.
             var shape = (state.ContentType, state.Multiline, state.ReturnKeyType,
                 state.ShowSuggestions, state.AutoCapitalization, state.Uppercase);
-            if (!_hasImeShape || !shape.Equals(_lastImeShape))
+            bool configure = !_hasImeShape || !shape.Equals(_lastImeShape);
+            if (configure)
             {
                 _hasImeShape = true;
                 _lastImeShape = shape;
                 _inputMethodManager.RestartInput(_inputView);
             }
 
-            _inputMethodManager.ShowSoftInput(_inputView, ShowFlags.Implicit);
+            // Window suppresses identical updates except for a user tap on
+            // the focused editor (e.g. after Back). Typing or moving a caret
+            // only updates the mirror and selection of an open keyboard.
+            if ((configure || sameState) && !_imeShowQueued && _keyboardObserver?.CanRequestShow == true)
+            {
+                _imeShowQueued = _inputView.Post(ShowKeyboardIfNeeded);
+            }
             _inputMethodManager.UpdateSelection(
                 _inputView, state.SelectionStart, state.SelectionEnd, -1, -1);
         }
         else
         {
             _hasImeShape = false;
-            if (_inputView.WindowToken != null)
+            _keyboardObserver?.CancelPendingShow();
+            if (wasEditing && _inputView.WindowToken != null)
             {
                 _inputMethodManager.HideSoftInputFromWindow(
                     _inputView.WindowToken, HideSoftInputFlags.None);
+                // The Android focus stays on our anchor. Hiding the keyboard
+                // alone leaves the previous EditorInfo active, so a hardware
+                // Space on a button or picker can bring the IME back.
+                _inputMethodManager.RestartInput(_inputView);
             }
+        }
+    }
+
+    private void ShowKeyboardIfNeeded()
+    {
+        _imeShowQueued = false;
+        if (_inputView is { CurrentState.Enabled: true, IsFocused: true } &&
+            _inputMethodManager != null && AndroidActivityBridge.IsCurrentActivity(_activityGeneration))
+        {
+            _keyboardObserver?.ShowIfHidden(_inputMethodManager, _inputView);
         }
     }
 
@@ -534,6 +756,9 @@ public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroi
 
     protected override void OnPause()
     {
+        ++_surfaceCheckVersion;
+        StopListeningForBack();
+        _powerObserver?.Detach();
         _inputDeviceObserver?.Detach();
         base.OnPause();
         AndroidActivityBridge.OnPause(_activityGeneration);
@@ -542,12 +767,66 @@ public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroi
     protected override void OnResume()
     {
         base.OnResume();
+        _listeningForBack = true;
+        AndroidActivityBridge.SetBackNavigationListener(_activityGeneration, UpdateBackNavigation);
         _inputDeviceObserver?.Attach();
+        _powerObserver ??= new JaliumPowerObserver(this, _activityGeneration);
+        _powerObserver.Attach();
         AndroidActivityBridge.OnResume(_activityGeneration);
+        CheckSurfaceAfterResume();
+    }
+
+    private void CheckSurfaceAfterResume()
+    {
+        // Android 9 can resume a visible Activity after repeated screen-off
+        // cycles without recreating its SurfaceView's destroyed surface.
+        if (Android.OS.Build.VERSION.SdkInt != BuildVersionCodes.P || !_awaitingSurface ||
+            _surfaceView is not { IsAttachedToWindow: true } view)
+            return;
+
+        // Let Android's next traversal create the surface normally. Check once
+        // after that traversal, outside layout, and retire this work on pause,
+        // a later surface loss, or replacement of the Activity.
+        int version = _surfaceCheckVersion;
+        view.PostOnAnimation(new Java.Lang.Runnable(() =>
+        {
+            if (version == _surfaceCheckVersion && _awaitingSurface && view.IsAttachedToWindow)
+                view.Post(RecoverIfMissing);
+        }));
+
+        void RecoverIfMissing()
+        {
+            if (version != _surfaceCheckVersion || !_awaitingSurface || IsFinishing || IsDestroyed ||
+                !ReferenceEquals(view, _surfaceView) || !AndroidActivityBridge.IsCurrentActivity(_activityGeneration) ||
+                !view.IsAttachedToWindow || !view.IsShown || view.WindowVisibility != ViewStates.Visible ||
+                view.Holder?.Surface is not { IsValid: false } || view.Parent is not ViewGroup parent)
+                return;
+
+            // Reattach only the existing drawing view. Keep the IME anchor,
+            // focus, and window alive. Normal holder callbacks own the native handle.
+            int index = parent.IndexOfChild(view);
+            if (index < 0)
+                return;
+
+            parent.RemoveViewAt(index);
+            parent.AddView(view, index);
+        }
     }
 
     protected override void OnDestroy()
     {
+        StopListeningForBack();
+        _backCallback = null;
+        if (_surfaceView?.Holder is { } holder)
+        {
+            // Some hosts remove the view after OnDestroy. Retire any live
+            // surface before dropping the callback, in either ordering.
+            SurfaceDestroyed(holder);
+            holder.RemoveCallback(this);
+        }
+        _surfaceView = null;
+        _powerObserver?.Detach();
+        _powerObserver = null;
         _inputDeviceObserver?.Detach();
         _inputDeviceObserver = null;
         // Configuration replacement keeps the process-level Jalium application
@@ -557,7 +836,10 @@ public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroi
             AndroidActivityBridge.OnDestroy(_activityGeneration);
 
         if (_inputView != null)
+        {
             _inputView.EditorAction -= OnImeEditorAction;
+            _inputView.ApplyState(AndroidImeState.Disabled);
+        }
         _keyboardObserver?.Detach();
         _keyboardObserver = null;
 
@@ -566,9 +848,8 @@ public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroi
         _inputView = null;
         _inputMethodManager = null;
 
-        // On a configuration change the replacement Activity has already
-        // registered its own controller in OnCreate; don't clear it here.
-        if (!IsChangingConfigurations)
+        // A late destroy must not remove the replacement Activity's controller.
+        if (AndroidActivityBridge.IsCurrentActivity(_activityGeneration))
             AndroidActivityBridge.SetSoftKeyboardController(null);
 
         base.OnDestroy();
@@ -578,6 +859,40 @@ public abstract class JaliumActivity : Activity, ISurfaceHolderCallback, IAndroi
     {
         base.OnLowMemory();
         AndroidActivityBridge.OnLowMemory(_activityGeneration);
+    }
+
+    public override void OnTrimMemory(Android.Content.TrimMemory level)
+    {
+        base.OnTrimMemory(level);
+        if (level < Android.Content.TrimMemory.RunningLow || level == Android.Content.TrimMemory.UiHidden)
+            return;
+
+        // BACKGROUND can simply mean the process joined Android's cached
+        // list. Surface destruction already freed the swapchain, uploads
+        // and scratch images. On a healthy device avoid recompiling all
+        // pipelines on return. Stronger signals always release the device.
+        if (level == Android.Content.TrimMemory.Background && CanKeepDetachedDevice())
+            AndroidActivityBridge.TrimBackgroundCaches(_activityGeneration);
+        else
+            AndroidActivityBridge.OnLowMemory(_activityGeneration);
+    }
+
+    private bool CanKeepDetachedDevice()
+    {
+        try
+        {
+            if (GetSystemService(ActivityService) is not ActivityManager manager || manager.IsLowRamDevice)
+                return false;
+
+            using var info = new ActivityManager.MemoryInfo();
+            manager.GetMemoryInfo(info);
+            return !info.LowMemory && info.Threshold > 0 && info.AvailMem > info.Threshold;
+        }
+        catch (Java.Lang.RuntimeException)
+        {
+            // Unavailable vendor services must not prevent memory reclamation.
+            return false;
+        }
     }
 
     #endregion

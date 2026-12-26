@@ -114,9 +114,9 @@ internal static class ExpandCollapseAnimator
 
         if (ctx.Timer == null)
         {
-            ctx.Timer = new DispatcherTimer
+            ctx.Timer = new DispatcherTimer(DispatcherPriority.Render, panel.Dispatcher)
             {
-                Interval = CompositionTarget.FrameInterval
+                Interval = TimeSpan.Zero
             };
             ctx.Timer.Tick += (_, _) => OnTick(ctx);
         }

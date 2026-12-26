@@ -4,6 +4,8 @@ using Jalium.UI.Controls;
 using Jalium.UI.Controls.Themes;
 using Jalium.UI.Markup;
 using Jalium.UI.Media;
+using Jalium.UI.Media.Animation;
+using Jalium.UI.Media.Effects;
 
 namespace Jalium.UI.Tests;
 
@@ -134,6 +136,152 @@ public sealed class MutableBrushOwnerInvalidationTests
         // leave a permanent tombstone when the shared brush changes later.
         brush.Color = Color.FromRgb(0x40, 0x50, 0x60);
         GC.KeepAlive(brush);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SharedEffects_OnlyInvalidateLiveCurrentOwners(bool backdrop)
+    {
+        var shadow = backdrop ? null : new DropShadowEffect();
+        var blur = backdrop ? new BackdropBlurEffect() : null;
+        var first = new Border { Effect = shadow, BackdropEffect = blur };
+        var second = new Border { Effect = shadow, BackdropEffect = blur };
+        var detached = CreateWeakEffectOwner(shadow, blur);
+        CollectOwner();
+        Assert.False(detached.IsAlive);
+
+        ClearRenderDirty(first, second);
+        if (backdrop) blur!.BlurRadius = 37;
+        else shadow!.BlurRadius = 37;
+        Assert.True(IsRenderDirty(first));
+        Assert.True(IsRenderDirty(second));
+
+        if (backdrop) first.BackdropEffect = new BackdropBlurEffect();
+        else first.Effect = new DropShadowEffect();
+        ClearRenderDirty(first, second);
+        if (backdrop) blur!.BlurRadius = 38;
+        else shadow!.BlurRadius = 38;
+        Assert.False(IsRenderDirty(first));
+        Assert.True(IsRenderDirty(second));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference CreateWeakEffectOwner(DropShadowEffect? shadow, BackdropBlurEffect? blur) =>
+        new(new Border { Effect = shadow, BackdropEffect = blur });
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SharedTransform_DoesNotKeepDetachedPagesAlive(bool layout)
+    {
+        var transform = new TransformGroup(new TranslateTransform(4, 7));
+        var pages = new WeakReference[12];
+        for (var i = 0; i < pages.Length; i++)
+            pages[i] = CreateWeakTransformPage(transform, layout);
+
+        CollectOwner();
+        Assert.All(pages, page => Assert.False(page.IsAlive));
+
+        // Reusing the same cached group after its first owner was collected
+        // must still invalidate new owners on a nested transform change.
+        var next = new Border();
+        if (layout) next.LayoutTransform = transform;
+        else next.RenderTransform = transform;
+        next.Measure(new Size(50, 50));
+        next.ClearRenderDirty();
+        ((TranslateTransform)transform.Children[0]).X++;
+        if (layout) Assert.False(next.IsMeasureValid);
+        else Assert.True(next.IsSubtreeCompositionDirty);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference CreateWeakTransformPage(Transform transform, bool layout)
+    {
+        var child = new Border();
+        if (layout) child.LayoutTransform = transform;
+        else child.RenderTransform = transform;
+        return new WeakReference(new Grid { Children = { child } });
+    }
+
+    [Fact]
+    public void SharedTransform_TracksRenderAndLayoutOwnersIndependentlyAfterCollection()
+    {
+        var scale = new ScaleTransform(1, 1);
+        var shared = new TransformGroup(scale);
+        var render = new Border { RenderTransform = shared };
+        var layout = new Border { LayoutTransform = shared, RenderTransform = shared };
+        var size = new Size(50, 50);
+        render.Measure(size);
+        layout.Measure(size);
+        render.ClearRenderDirty();
+        layout.ClearRenderDirty();
+        CollectOwner();
+        scale.ScaleX = 2;
+        Assert.True(render.IsSubtreeCompositionDirty);
+        Assert.True(render.IsMeasureValid);
+        Assert.False(layout.IsMeasureValid);
+
+        render.RenderTransform = new TranslateTransform();
+        layout.LayoutTransform = null;
+        render.Measure(size);
+        layout.Measure(size);
+        render.ClearRenderDirty();
+        layout.ClearRenderDirty();
+        scale.ScaleX = 3;
+        Assert.False(render.IsSubtreeCompositionDirty);
+        Assert.True(layout.IsMeasureValid);
+        Assert.True(layout.IsSubtreeCompositionDirty);
+    }
+
+    [Fact]
+    public void SharedThemeBrushDoesNotRootCompletedTransitions()
+    {
+        var shared = new SolidColorBrush(Color.Red);
+        var transitions = new WeakReference[64];
+        for (int i = 0; i < transitions.Length; i++)
+            transitions[i] = CreateTransitionReference(shared);
+
+        CollectOwner();
+
+        Assert.All(transitions, weak => Assert.False(weak.IsAlive));
+        shared.Color = Color.Blue;
+        GC.KeepAlive(shared);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference CreateTransitionReference(Brush shared)
+    {
+        var transition = AnimationFactory.CreateTransitionAnimation(
+            typeof(Brush), null, shared, TimeSpan.FromMilliseconds(150),
+            TransitionTimingFunction.Recommended);
+        return new WeakReference(Assert.IsType<BrushAnimation>(transition));
+    }
+
+    [Fact]
+    public void BrushAnimationTracksEndpointChangesUntilTheLastUseIsRemoved()
+    {
+        var shared = new SolidColorBrush(Color.Red);
+        var other = new SolidColorBrush(Color.Blue);
+        var visual = new Border { Background = shared };
+        _ = visual.Background;
+        var animation = new BrushAnimation { From = shared, To = shared };
+        int changes = 0;
+        animation.Changed += (_, _) => changes++;
+
+        animation.From = other;
+        changes = 0;
+        ClearRenderDirty(visual);
+        shared.Opacity = 0.5;
+        Assert.Equal(1, changes);
+        Assert.True(IsRenderDirty(visual));
+        animation.To = null;
+        changes = 0;
+        shared.Color = Color.White;
+        Assert.Equal(0, changes);
+        other.Color = Color.Black;
+        Assert.Equal(1, changes);
+        GC.KeepAlive(animation);
     }
 
     [Fact]

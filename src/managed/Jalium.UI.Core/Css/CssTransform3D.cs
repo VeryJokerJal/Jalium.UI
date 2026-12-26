@@ -526,6 +526,8 @@ internal static class CssTransform3D
             }
         }
 
+        var layout = element.ArrangedLayoutMatrix;
+        if (!layout.IsIdentity) m = ToMatrix3D(layout) * m;
         m.Translate(new Vector3D(offX, offY, 0));
 
         if (element.VisualParent is UIElement parent && HasPerspective(parent))
@@ -796,7 +798,7 @@ internal static class CssTransform3D
         out Point childLocalPoint, bool childIsFlat = false)
     {
         // Callers that just handled the child's preserve-3d branch already know its style.
-        if (child.RenderTransform is null && !HasDepthOrParentPerspective(child) &&
+        if (child.EffectiveRenderTransform is null && !HasDepthOrParentPerspective(child) &&
             (childIsFlat || !IsEffectivePreserve3D(child)) && !IsInPreserve3DContext(child))
         {
             var vb = child.VisualBounds;

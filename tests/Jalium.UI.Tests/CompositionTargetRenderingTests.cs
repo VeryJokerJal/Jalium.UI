@@ -8,6 +8,68 @@ namespace Jalium.UI.Tests;
 public class CompositionTargetRenderingTests
 {
     [Fact]
+    public void PowerSaveMode_CombinesWithThermalAndDisplayLimitsWithoutSchedulingFrames()
+    {
+        using var scope = new CompositionTargetTestScope();
+        int originalRate = CompositionTarget.RefreshRate;
+        try
+        {
+            CompositionTarget.UpdateRefreshRate(120);
+            CompositionTarget.SetPowerFrameRateLimit(null, true);
+            Assert.Equal(30, CompositionTarget.TargetFrameRate);
+            CompositionTarget.SetPowerFrameRateLimit(60, true);
+            Assert.Equal(30, CompositionTarget.TargetFrameRate);
+            CompositionTarget.SetPowerFrameRateLimit(20, true);
+            Assert.Equal(20, CompositionTarget.TargetFrameRate);
+            CompositionTarget.SetPowerFrameRateLimit(20, false);
+            Assert.Equal(20, CompositionTarget.TargetFrameRate);
+            CompositionTarget.UpdateRefreshRate(24);
+            CompositionTarget.SetPowerFrameRateLimit(null, true);
+            Assert.Equal(24, CompositionTarget.TargetFrameRate);
+            CompositionTarget.UpdateRefreshRate(90);
+            Assert.Equal(30, CompositionTarget.TargetFrameRate);
+            CompositionTarget.SetPowerFrameRateLimit(null, false);
+            Assert.Equal(90, CompositionTarget.TargetFrameRate);
+            Assert.Equal(0, (int)CompositionTargetTestScope.Field("_frameRequested").GetValue(null)!);
+        }
+        finally
+        {
+            CompositionTarget.SetPowerFrameRateLimit(null, false);
+            CompositionTarget.UpdateRefreshRate(originalRate);
+        }
+    }
+
+    [Fact]
+    public void ThermalLimit_ChangesCadenceWithoutLosingTheDisplayRateOrRequestingWork()
+    {
+        using var scope = new CompositionTargetTestScope();
+        int originalRate = CompositionTarget.RefreshRate;
+        try
+        {
+            Assert.True(CompositionTarget.UpdateRefreshRate(120));
+            CompositionTarget.SetPowerFrameRateLimit(30, false);
+            Assert.Equal(120, CompositionTarget.RefreshRate);
+            Assert.Equal(30, CompositionTarget.TargetFrameRate);
+            Assert.Equal(33, CompositionTarget.FrameIntervalMs);
+            Assert.Equal(333_334, CompositionTarget.FrameIntervalTicks);
+
+            Assert.True(CompositionTarget.UpdateRefreshRate(24));
+            Assert.Equal(24, CompositionTarget.TargetFrameRate);
+            CompositionTarget.SetPowerFrameRateLimit(15, false);
+            Assert.Equal(666_667, CompositionTarget.FrameIntervalTicks);
+            CompositionTarget.SetPowerFrameRateLimit(null, false);
+            Assert.Equal(24, CompositionTarget.TargetFrameRate);
+            Assert.Equal(416_667, CompositionTarget.FrameIntervalTicks);
+            Assert.Equal(0, (int)CompositionTargetTestScope.Field("_frameRequested").GetValue(null)!);
+        }
+        finally
+        {
+            CompositionTarget.SetPowerFrameRateLimit(null, false);
+            CompositionTarget.UpdateRefreshRate(originalRate);
+        }
+    }
+
+    [Fact]
     public void UpdateRefreshRate_InvalidDriverSentinel_PreservesLastKnownGoodRate()
     {
         var originalRate = CompositionTarget.RefreshRate;

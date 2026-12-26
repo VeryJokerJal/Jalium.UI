@@ -46,6 +46,26 @@ public sealed class BrushAnimation : TypedAnimationTimeline<Brush>
         set => SetValue(EasingFunctionProperty, value);
     }
 
+    protected override void OnFreezablePropertyChanged(DependencyObject? oldValue, DependencyObject? newValue)
+    {
+        // A theme brush can outlive thousands of short transitions. A normal
+        // child Changed subscription would root each timeline and dispatcher.
+        // Use the brush's weak, reference-counted owners for both endpoints.
+        if (oldValue is Brush previous)
+        {
+            previous.RemoveRenderOwner(this);
+            oldValue = null;
+        }
+        if (newValue is Brush next)
+        {
+            next.AddRenderOwner(this);
+            newValue = null;
+        }
+        base.OnFreezablePropertyChanged(oldValue, newValue);
+    }
+
+    internal void OnEndpointChanged() => OnChanged();
+
     protected override Brush GetCurrentValueCore(Brush defaultOriginValue, Brush defaultDestinationValue, AnimationClock animationClock)
     {
         var progress = animationClock.CurrentProgress;

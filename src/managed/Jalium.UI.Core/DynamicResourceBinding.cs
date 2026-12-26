@@ -33,9 +33,18 @@ internal static class DynamicResourceBindingOperations
 
     internal sealed class DynamicResourceSubscription
     {
+        public DynamicResourceSubscription() => Handler = OnResourcesChanged;
+
+        private void OnResourcesChanged(object? sender, EventArgs args)
+        {
+            // Promotion may have moved this subscription to a different layer.
+            if (sender is FrameworkElement target)
+                RefreshDynamicResource(target, new SubscriptionKey(Property, LayerSource));
+        }
+
         public required DependencyProperty Property { get; init; }
         public required object ResourceKey { get; init; }
-        public required EventHandler Handler { get; init; }
+        public EventHandler Handler { get; }
         public DependencyObject.LayerValueSource? LayerSource { get; set; }
 
         /// <summary>本订阅在键反向索引里的槽位，替换订阅时用来把旧槽位就地作废。</summary>
@@ -137,27 +146,15 @@ internal static class DynamicResourceBindingOperations
             subscriptions.Remove(subscriptionKey);
         }
 
-        // The target raises ResourcesChanged and supplies itself as the sender.
-        DynamicResourceSubscription? subscription = null;
-        EventHandler handler = (sender, _) =>
-        {
-            if (sender is FrameworkElement element && subscription != null)
-            {
-                RefreshDynamicResource(
-                    element,
-                    new SubscriptionKey(subscription.Property, subscription.LayerSource));
-            }
-        };
-        subscription = new DynamicResourceSubscription
+        var subscription = new DynamicResourceSubscription
         {
             Property = property,
             ResourceKey = resourceKey,
-            Handler = handler,
             LayerSource = layerSource
         };
         subscriptions[subscriptionKey] = subscription;
 
-        target.ResourcesChanged += handler;
+        target.ResourcesChanged += subscription.Handler;
         var registration = EnsureTargetRegistered(target);
         AddToKeyIndex(registration, subscriptionKey, resourceKey, subscription);
         RefreshDynamicResource(target, subscriptionKey);
@@ -354,6 +351,12 @@ internal static class DynamicResourceBindingOperations
         }
     }
 
+    [InlineArray(4)]
+    private struct KeyBuffer
+    {
+        private SubscriptionKey _first;
+    }
+
     /// <summary>
     /// Re-resolves every dynamic-resource subscription registered on <paramref name="target"/>.
     /// Called when the element's resource-lookup scope may have widened — most importantly
@@ -378,10 +381,17 @@ internal static class DynamicResourceBindingOperations
         if (Volatile.Read(ref target.DynamicResourceSubscriptions) is not { } subscriptions || subscriptions.Count == 0)
             return;
 
-        foreach (var key in subscriptions.Keys.ToArray())
-        {
+        // A resource callback may change the subscriptions or start a nested
+        // refresh. Capture the keys before invoking it, with a private buffer
+        // for each call. Most template parts only subscribe to a few resources.
+        KeyBuffer buffer = default;
+        int count = subscriptions.Count;
+        Span<SubscriptionKey> keys = count <= 4 ? buffer[..count] : new SubscriptionKey[count];
+        int index = 0;
+        foreach (var entry in subscriptions)
+            keys[index++] = entry.Key;
+        foreach (var key in keys)
             RefreshDynamicResource(target, key);
-        }
     }
 
     internal static void RefreshAll()
@@ -776,7 +786,9 @@ internal static class DynamicResourceBindingOperations
                 continue;
             }
 
-            RegisteredTargets[writeIndex++] = registration;
+            if (writeIndex != readIndex)
+                RegisteredTargets[writeIndex] = registration;
+            writeIndex++;
         }
 
         if (writeIndex < RegisteredTargets.Count)
@@ -815,12 +827,19 @@ internal static class DynamicResourceBindingOperations
             for (var readIndex = 0; readIndex < entries.Count; readIndex++)
             {
                 var entry = entries[readIndex];
-                if (!IsCurrentKeyIndexEntryNoLock(entry))
+                // The registry pass just checked each weak target. Rebinding,
+                // removing or promoting a subscription deactivates its old slot.
+                // Do not read each target's dictionary again here. A key refresh
+                // still validates the full subscription before dispatch.
+                if (!entry.IsActive || !entry.Registration.IsActive)
                 {
+                    entry.IsActive = false;
                     continue;
                 }
 
-                entries[writeIndex++] = entry;
+                if (writeIndex != readIndex)
+                    entries[writeIndex] = entry;
+                writeIndex++;
             }
 
             if (writeIndex < entries.Count)
@@ -886,6 +905,10 @@ internal static class DynamicResourceBindingOperations
         if (subscription.LayerSource.HasValue)
         {
             var layerSource = subscription.LayerSource.Value;
+            // Style and template resources supply the initial appearance just
+            // like literal setters. Trigger layers still describe state changes.
+            bool allowTransition = target.LastRenderedTickMs != 0 || layerSource is not
+                (DependencyObject.LayerValueSource.StyleSetter or DependencyObject.LayerValueSource.ParentTemplate);
             if (resolved != null)
             {
                 if (target.TryGetLayerValue(key.Property, layerSource, out var current) &&
@@ -894,11 +917,11 @@ internal static class DynamicResourceBindingOperations
                     return;
                 }
 
-                target.SetLayerValue(key.Property, resolved, layerSource);
+                target.SetLayerValue(key.Property, resolved, layerSource, allowAutoTransition: allowTransition);
             }
             else if (target.TryGetLayerValue(key.Property, layerSource, out _))
             {
-                target.ClearLayerValue(key.Property, layerSource);
+                target.ClearLayerValue(key.Property, layerSource, allowAutoTransition: allowTransition);
             }
             return;
         }

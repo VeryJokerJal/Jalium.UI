@@ -77,7 +77,7 @@ internal static class XamlBuilderInitializer
             }
 
             var component = inner.CodeBehindInstance ?? root;
-            HotReloadRuntime.RegisterComponent(component);
+            HotReloadRuntime.RegisterComponent(component, inner.BaseUri, inner.SourceAssembly);
         };
 
         XamlBuilder.GetNamedImpl = static (name, ctx) =>

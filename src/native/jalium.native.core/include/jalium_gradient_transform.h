@@ -1,6 +1,7 @@
 #pragma once
 
 #include "jalium_types.h"
+#include "jalium_backend_rtti.h"
 #include <cmath>
 
 namespace jalium {
@@ -31,7 +32,7 @@ class GradientPaintTransformProvider {
 public:
     virtual JaliumResult SetPaintTransform(const JaliumMatrix& transform) = 0;
 protected:
-    ~GradientPaintTransformProvider() = default;
+    JALIUM_CAPABILITY_DTOR(GradientPaintTransformProvider);
 };
 
 class GradientPaintTransformState : public GradientPaintTransformProvider {

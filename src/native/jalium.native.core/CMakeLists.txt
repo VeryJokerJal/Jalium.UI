@@ -4,6 +4,7 @@ set(HEADERS
     include/jalium_api.h
     include/jalium_types.h
     include/jalium_backend.h
+    include/jalium_backend_rtti.h
     include/jalium_internal.h
     include/jalium_abi_guard.h
     include/jalium_rendering_engine.h
@@ -88,6 +89,17 @@ elseif(ANDROID)
         PRIVATE
             log
     )
+    if(NOT JALIUM_BUILD_STATIC)
+        # Keep the shared interfaces' key functions in core. DF_1_GLOBAL
+        # crashes the API 27 linker when the host dlopens the first backend.
+        target_sources(${PROJECT_NAME} PRIVATE src/android_backend_rtti.cpp)
+
+        # Keep this executable independent of the DSOs it loads at runtime.
+        add_executable(jalium.native.android.capabilities.tests EXCLUDE_FROM_ALL
+            tests/android_backend_capabilities_tests.cpp)
+        target_include_directories(jalium.native.android.capabilities.tests PRIVATE include)
+        target_link_libraries(jalium.native.android.capabilities.tests PRIVATE dl)
+    endif()
 elseif(UNIX)
     # context.cpp discovers backend DSOs with dlopen/dlsym. Newer glibc folds
     # libdl into libc, but the Ubuntu 20.04 / glibc 2.31 release baseline still

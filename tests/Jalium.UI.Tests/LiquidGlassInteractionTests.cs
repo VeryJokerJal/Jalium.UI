@@ -8,6 +8,43 @@ namespace Jalium.UI.Tests;
 public class LiquidGlassInteractionTests
 {
     [Fact]
+    public void LiquidGlassBorder_UnloadReleasesHandlersAndStopsPressedSpring_ReloadTracksAgain()
+    {
+        UIElement.ForceReleaseMouseCapture();
+        var glass = CreateInteractiveLiquidGlassHost(out var child);
+        try
+        {
+            for (int i = 0; i < 3; ++i)
+            {
+                glass.SetLoadedState(true);
+                Assert.True(GetPrivateField<bool>(glass, "_lgEventsWired"));
+                child.RaiseEvent(CreateMouseDown(new Point(12, 10)));
+                Assert.True(GetPrivateField<bool>(glass, "_lgSpringSubscribed"));
+                glass.SetLoadedState(false);
+                Assert.False(GetPrivateField<bool>(glass, "_lgEventsWired"));
+                Assert.False(GetPrivateField<bool>(glass, "_lgSpringSubscribed"));
+                Assert.False(GetPrivateField<bool>(glass, "_lgPressed"));
+                Assert.False(glass.IsMouseCaptured);
+            }
+
+            glass.LiquidGlass = false;
+            glass.SetLoadedState(true);
+            Assert.False(GetPrivateField<bool>(glass, "_lgEventsWired"));
+            glass.LiquidGlass = true;
+            Assert.True(GetPrivateField<bool>(glass, "_lgEventsWired"));
+            glass.LiquidGlass = false;
+            Assert.False(GetPrivateField<bool>(glass, "_lgEventsWired"));
+        }
+        finally
+        {
+            glass.LiquidGlass = false;
+            glass.LiquidGlassInteractive = false;
+            glass.SetLoadedState(false);
+            UIElement.ForceReleaseMouseCapture();
+        }
+    }
+
+    [Fact]
     public void LiquidGlassBorder_ShouldStartPress_WhenChildHandlesMouseDown()
     {
         UIElement.ForceReleaseMouseCapture();
@@ -148,6 +185,7 @@ public class LiquidGlassInteractionTests
             Content = glass
         };
 
+        MakeVisibleForLayout(window);
         window.Measure(new Size(width, height));
         window.Arrange(new Rect(0, 0, width, height));
         return glass;
@@ -170,9 +208,19 @@ public class LiquidGlassInteractionTests
             Content = glass
         };
 
+        MakeVisibleForLayout(window);
         window.Measure(new Size(160, 56));
         window.Arrange(new Rect(0, 0, 160, 56));
         return glass;
+    }
+
+    private static void MakeVisibleForLayout(Window window)
+    {
+        // The unshown macOS host starts collapsed. Exercise the same measured
+        // geometry and input eligibility as on the other headless test hosts.
+        if (OperatingSystem.IsMacOS())
+            typeof(Window).GetMethod("SetMacOSVisibilityForDisplay", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(window, [Visibility.Visible]);
     }
 
     private static void WireLiquidGlassTracking(Border glass)

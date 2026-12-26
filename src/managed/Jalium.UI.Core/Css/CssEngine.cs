@@ -82,10 +82,13 @@ internal static partial class CssEngine
     }
 
     /// <summary>Style-sheet collections changed anywhere: bump the version and refresh all roots.</summary>
-    internal static void NotifyCascadeChanged()
+    internal static void NotifyCascadeChanged(CssNode? scope = null)
     {
         Interlocked.Increment(ref s_cascadeVersion);
-        CssFontFaces.Changed();
+        // Each owner of a shared collection receives its own notification.
+        // A change from another thread must not walk the owner's parent chain.
+        if (scope is null || !scope.Dispatcher.CheckAccess()) CssFontFaces.Changed();
+        else CssFontFaces.Invalidate(scope);
         CascadeRootsInvalidator?.Invoke();
     }
 

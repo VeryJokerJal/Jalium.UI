@@ -42,12 +42,7 @@ public sealed class ApplicationCleanupTests
         typeof(FrameworkElement),
         "t_scopelessResourceCache");
 
-    private static readonly MethodInfo s_lookupResourceForImplicitStyleMethod =
-        typeof(FrameworkElement).GetMethod(
-            "LookupResourceForImplicitStyle",
-            BindingFlags.Instance | BindingFlags.NonPublic)
-        ?? throw new InvalidOperationException(
-            "FrameworkElement.LookupResourceForImplicitStyle was not found.");
+    private sealed class CleanupProbe : Control { }
 
     [Fact]
     public void Cleanup_ReleasesOldApplicationWindowAndThreadCaches()
@@ -62,21 +57,20 @@ public sealed class ApplicationCleanupTests
             var firstWindow = new Window();
             first.MainWindow = firstWindow;
 
-            var resourceKey = new object();
-            var resourceValue = new object();
+            var resourceKey = typeof(CleanupProbe);
+            var resourceValue = new Style(resourceKey);
+            resourceValue.Setters.Add(new Setter(FrameworkElement.TagProperty, "from-first-app"));
             var userDictionary = new ResourceDictionary
             {
                 [resourceKey] = resourceValue,
             };
             first.Resources.MergedDictionaries.Add(userDictionary);
 
-            var element = new Border();
+            // Prime the caches through the same implicit-style path as an application.
+            var element = new CleanupProbe();
             Assert.Same(resourceValue, ResourceLookup.FindResource(element, resourceKey));
-            Assert.Same(
-                resourceValue,
-                s_lookupResourceForImplicitStyleMethod.Invoke(
-                    element,
-                    [resourceKey, true]));
+            element.UpdateDefaultStyle();
+            Assert.Equal("from-first-app", element.Tag);
 
             Assert.NotNull(s_resourceLookupCacheField.GetValue(null));
             Assert.NotNull(s_mergedLookupCacheField.GetValue(null));

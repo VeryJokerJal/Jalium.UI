@@ -100,6 +100,8 @@ public partial class ResourceDictionary : IDictionary, ISupportInitialize, Jaliu
         public DeferredResourceEntry Clone()
             => new(_factory, _baseUri, _sourceAssembly, _dispatcher, _ambientDictionaries);
 
+        public bool WasResolvedTo(object? value) => Volatile.Read(ref _state) == Created && ReferenceEquals(_value, value);
+
         public object? GetValue(ResourceDictionary owner, object key)
         {
             // Styles derive from DispatcherObject. Creating one on whichever thread happened
@@ -652,8 +654,13 @@ public partial class ResourceDictionary : IDictionary, ISupportInitialize, Jaliu
     // 也不存在跨线程撕裂。
     private static int s_contentGeneration;
 
+    // Distinct live dictionaries can share a runtime identity hash. A numeric
+    // owner ID also keeps a cache miss from retaining a discarded dictionary.
+    private static long s_nextLookupId;
+    private readonly long _lookupId = Interlocked.Increment(ref s_nextLookupId);
+
     [ThreadStatic]
-    private static Dictionary<(int Dictionary, object Key, object? Theme), MergedLookupResult>? t_mergedLookupCache;
+    private static Dictionary<(long Dictionary, object Key, object? Theme), MergedLookupResult>? t_mergedLookupCache;
     [ThreadStatic]
     private static int t_mergedLookupGeneration;
 
@@ -707,6 +714,14 @@ public partial class ResourceDictionary : IDictionary, ISupportInitialize, Jaliu
             return true;
         }
 
+        // A leaf dictionary has nothing left to search after a local miss.
+        // Avoid filling the thread cache with one miss per leaf and key.
+        if (_mergedDictionaries.Count == 0 && _themeDictionaries is not { Count: > 0 })
+        {
+            sourceDictionary = null;
+            return false;
+        }
+
         // 只有顶层查找（当前线程的循环检测链为空）才读写缓存。
         //
         // ★ 这个限制是正确性要求，不是保守：嵌套查找的结果是「上下文相关」的——环检测会在
@@ -718,8 +733,8 @@ public partial class ResourceDictionary : IDictionary, ISupportInitialize, Jaliu
         // （FindResourceCore 走完祖先链后落到 ApplicationResourceLookup → 根字典），
         // 一次命中即省掉整棵字典树的穿透，收益不因这个限制而减少。
         var isTopLevelLookup = t_lookupChain is null || t_lookupChain.Count == 0;
-        (int, object, object?) cacheKey = default;
-        Dictionary<(int Dictionary, object Key, object? Theme), MergedLookupResult>? cache = null;
+        (long, object, object?) cacheKey = default;
+        Dictionary<(long Dictionary, object Key, object? Theme), MergedLookupResult>? cache = null;
 
         if (isTopLevelLookup)
         {
@@ -727,7 +742,7 @@ public partial class ResourceDictionary : IDictionary, ISupportInitialize, Jaliu
             cache = t_mergedLookupCache;
             if (cache is null)
             {
-                cache = t_mergedLookupCache = new Dictionary<(int, object, object?), MergedLookupResult>();
+                cache = t_mergedLookupCache = new Dictionary<(long, object, object?), MergedLookupResult>();
                 t_mergedLookupGeneration = generation;
             }
             else if (t_mergedLookupGeneration != generation)
@@ -736,7 +751,7 @@ public partial class ResourceDictionary : IDictionary, ISupportInitialize, Jaliu
                 t_mergedLookupGeneration = generation;
             }
 
-            cacheKey = (RuntimeHelpers.GetHashCode(this), key, EffectiveLookupThemeKey);
+            cacheKey = (_lookupId, key, EffectiveLookupThemeKey);
             if (cache.TryGetValue(cacheKey, out var cached))
             {
                 value = cached.Value;
@@ -1107,13 +1122,13 @@ public partial class ResourceDictionary : IDictionary, ISupportInitialize, Jaliu
         // Changed 会在冒泡这一步把键信息丢掉，让每一次合并子字典的条目更新都退化成
         // 「全部键都变了」。上层（Application）据此走全树隐式样式重评估，代价与主题
         // 整体替换相同——而运行时调色板更新（accent / typography）恰好全部走合并字典。
-        dictionary.ChangedWithKeys += OnMergedDictionaryChangedWithKeys;
+        ResourceDictionaryChangedEventManager.AddMergedHandler(dictionary, OnMergedDictionaryChangedWithKeys);
         Diagnostics.ResourceDictionaryDiagnosticsStore.LinkMergedDictionary(this, dictionary);
     }
 
     private void OnMergedDictionaryRemoved(ResourceDictionary dictionary)
     {
-        dictionary.ChangedWithKeys -= OnMergedDictionaryChangedWithKeys;
+        ResourceDictionaryChangedEventManager.RemoveMergedHandler(dictionary, OnMergedDictionaryChangedWithKeys);
         Diagnostics.ResourceDictionaryDiagnosticsStore.UnlinkMergedDictionary(this, dictionary);
     }
 
@@ -1435,10 +1450,11 @@ public static partial class ResourceLookup
         AncestorRedirectLookup = redirect;
     }
 
-    // Resource lookup cache: maps (element identity, resourceKey) to cached result.
-    // Invalidated when resources change via InvalidateResourceCache().
+    // A dictionary mutation invalidates all results. A visual move only
+    // invalidates entries for that subtree, without flushing unrelated controls
+    // or growing the cache every time a recycled child is reattached.
     [ThreadStatic]
-    private static Dictionary<(int, object, object?), object?>? t_resourceCache;
+    private static Dictionary<(long, object, object?), (int Scope, object? Value)>? t_resourceCache;
     [ThreadStatic]
     private static int t_cacheGeneration;
     [ThreadStatic]
@@ -1486,7 +1502,7 @@ public static partial class ResourceLookup
         using var themeScope = EnterThemeLookup(element);
 
         // Check cache
-        var cache = t_resourceCache ??= new Dictionary<(int, object, object?), object?>();
+        var cache = t_resourceCache ??= new();
         var gen = Volatile.Read(ref s_globalCacheGeneration);
         if (t_cacheGeneration != gen)
         {
@@ -1494,48 +1510,25 @@ public static partial class ResourceLookup
             t_cacheGeneration = gen;
         }
 
-        if (element != null)
-        {
-            var cacheKey = (RuntimeHelpers.GetHashCode(element), resourceKey, themeScope.ThemeKey);
-            if (cache.TryGetValue(cacheKey, out var cached))
-            {
-                return cached;
-            }
+        if (element == null)
+            return FindResourceCore(null, resourceKey, withSource: false, out _);
 
-            var resourceChain = RentResourceChain();
-            object? result;
-            try
-            {
-                result = FindResourceCore(element, resourceKey, resourceChain);
-            }
-            finally
-            {
-                ReturnResourceChain(resourceChain);
-            }
+        var cacheKey = (element.ResourceLookupId, resourceKey, themeScope.ThemeKey);
+        var scope = element.ResourceScopeVersion;
+        var found = cache.TryGetValue(cacheKey, out var cached);
+        if (found && cached.Scope == scope)
+            return cached.Value;
 
-            // Only cache if the cache hasn't grown too large
-            if (cache.Count < 4096)
-            {
-                cache[cacheKey] = result;
-            }
-            return result;
-        }
-
-        var uncachedResourceChain = RentResourceChain();
-        try
-        {
-            return FindResourceCore(element, resourceKey, uncachedResourceChain);
-        }
-        finally
-        {
-            ReturnResourceChain(uncachedResourceChain);
-        }
+        var result = FindResourceCore(element, resourceKey, withSource: false, out _);
+        // A nested callback can move the element or invalidate and repopulate the cache.
+        if (t_cacheGeneration == gen && scope == element.ResourceScopeVersion &&
+            (cache.Count < 4096 || (found && cache.ContainsKey(cacheKey))))
+            cache[cacheKey] = (scope, result);
+        return result;
     }
 
     /// <summary>
-    /// Finds a resource without using the value-only cache and reports its source dictionary.
-    /// This overload is intentionally internal because the source identity is diagnostics data,
-    /// not part of the regular resource lookup contract.
+    /// Bypasses the value-only cache and reports the supplying dictionary for diagnostics.
     /// </summary>
     internal static object? FindResource(
         FrameworkElement? element,
@@ -1549,19 +1542,7 @@ public static partial class ResourceLookup
         }
 
         using var themeScope = EnterThemeLookup(element);
-        var resourceChain = RentResourceChain();
-        try
-        {
-            return FindResourceCoreWithSource(
-                element,
-                resourceKey,
-                resourceChain,
-                out sourceDictionary);
-        }
-        finally
-        {
-            ReturnResourceChain(resourceChain);
-        }
+        return FindResourceCore(element, resourceKey, withSource: true, out sourceDictionary);
     }
 
     private static HashSet<object> RentResourceChain()
@@ -1585,167 +1566,89 @@ public static partial class ResourceLookup
     private static object? FindResourceCore(
         FrameworkElement? element,
         object resourceKey,
-        HashSet<object> resourceChain)
-    {
-        if (!resourceChain.Add(resourceKey))
-            return null;
-
-        // Walk up the visual tree looking for resources
-        var current = element;
-        int depthGuard = 0;
-        while (current != null && depthGuard++ < 2048)
-        {
-            // 只读探测必须走 ResourcesOrNull / Style.ResourcesOrNull：public Resources
-            // getter 带懒构造副作用，用它做 `!= null` 判断的话该判断恒为真，且判断本身
-            // 就给这一级祖先分配了一个空字典（外加 Changed 订阅与诊断 owner 注册）。
-            // 旧写法还额外把 getter 调了两次。Style 侧更严重——Style 实例跨元素共享，
-            // 空字典会挂到 theme style 上，污染所有使用该 style 的元素。
-            var localResources = current.ResourcesOrNull;
-            if (localResources != null && localResources.TryGetValue(resourceKey, out var value))
-            {
-                return ResolveDynamicResourceValue(element, value, resourceChain);
-            }
-
-            var styleResources = current.Style?.ResourcesOrNull;
-            if (styleResources != null && styleResources.TryGetValue(resourceKey, out var styleValue))
-            {
-                return ResolveDynamicResourceValue(element, styleValue, resourceChain);
-            }
-
-            FrameworkElement? next = null;
-
-            // Allow controls layer to bridge non-visual ancestry (e.g., PopupRoot -> Popup owner)
-            if (AncestorRedirectLookup != null)
-            {
-                next = AncestorRedirectLookup(current);
-                if (ReferenceEquals(next, current))
-                    next = null;
-            }
-
-            next ??= current.FrameworkParent;
-            current = next;
-        }
-
-        // System resources remain available before the first Application and after shutdown.
-        object? globalValue;
-        if (ApplicationResourceLookupWithSource is { } applicationLookup)
-        {
-            var application = applicationLookup(resourceKey);
-            // A supplying dictionary makes null an authored resource. Only a
-            // missing application entry can fall through to the system value.
-            globalValue = application.Value is not null || application.Dictionary is not null
-                ? application.Value : SystemResourceLookup?.Invoke(resourceKey);
-        }
-        else
-        {
-            globalValue = ApplicationResourceLookup?.Invoke(resourceKey)
-                ?? SystemResourceLookup?.Invoke(resourceKey);
-        }
-        return ResolveDynamicResourceValue(element, globalValue, resourceChain);
-    }
-
-    private static object? FindResourceCoreWithSource(
-        FrameworkElement? element,
-        object resourceKey,
-        HashSet<object> resourceChain,
+        bool withSource,
         out ResourceDictionary? sourceDictionary)
     {
-        if (!resourceChain.Add(resourceKey))
+        // Most lookups stop at the first value. Rent cycle detection only
+        // for aliases, and follow them without growing the UI thread stack.
+        HashSet<object>? chain = null;
+        try
         {
-            sourceDictionary = null;
-            return null;
-        }
+            while (true)
+            {
+                if (!TryFindElementResource(element, resourceKey, out var value, out sourceDictionary))
+                {
+                    if (ApplicationResourceLookupWithSource is { } applicationLookup)
+                    {
+                        (value, sourceDictionary) = applicationLookup(resourceKey);
+                        if (value is null && sourceDictionary is null)
+                        {
+                            value = SystemResourceLookup?.Invoke(resourceKey);
+                            // In a source-aware lookup the system fallback is final.
+                            if (withSource) return value;
+                        }
+                    }
+                    else
+                    {
+                        // A legacy callback cannot identify a source dictionary,
+                        // even when its alias points back at a local resource.
+                        withSource = false;
+                        value = ApplicationResourceLookup?.Invoke(resourceKey)
+                            ?? SystemResourceLookup?.Invoke(resourceKey);
+                    }
+                }
 
+                if (!withSource) sourceDictionary = null;
+                if (value is not IDynamicResourceReference alias) return value;
+                if (chain == null)
+                {
+                    chain = RentResourceChain();
+                    chain.Add(resourceKey);
+                }
+
+                resourceKey = alias.ResourceKey;
+                if (!chain.Add(resourceKey))
+                {
+                    sourceDictionary = null;
+                    return null;
+                }
+            }
+        }
+        finally
+        {
+            if (chain != null) ReturnResourceChain(chain);
+        }
+    }
+
+    private static bool TryFindElementResource(
+        FrameworkElement? element,
+        object resourceKey,
+        out object? value,
+        out ResourceDictionary? sourceDictionary)
+    {
+        // Read-only probing must not create empty dictionaries on ancestors
+        // or styles. An authored null is still a successful lookup.
         var current = element;
         int depthGuard = 0;
         while (current != null && depthGuard++ < 2048)
         {
-            // 同 FindResourceCore：只读探测走非分配读法。这里原本连 null 判断都没有，
-            // 直接 current.Resources 触发懒构造，是祖先链上每级一个空字典。
-            var localResources = current.ResourcesOrNull;
-            if (localResources != null &&
-                localResources.TryGetValue(resourceKey, out var value, out sourceDictionary))
-            {
-                if (value is IDynamicResourceReference dynamicReference)
-                {
-                    return FindResourceCoreWithSource(
-                        element,
-                        dynamicReference.ResourceKey,
-                        resourceChain,
-                        out sourceDictionary);
-                }
+            if (current.ResourcesOrNull is { } local &&
+                local.TryGetValue(resourceKey, out value, out sourceDictionary))
+                return true;
 
-                return value;
-            }
+            if (current.Style?.ResourcesOrNull is { } style &&
+                style.TryGetValue(resourceKey, out value, out sourceDictionary))
+                return true;
 
-            var styleResources = current.Style?.ResourcesOrNull;
-            if (styleResources is not null &&
-                styleResources.TryGetValue(
-                    resourceKey,
-                    out var styleValue,
-                    out sourceDictionary))
-            {
-                if (styleValue is IDynamicResourceReference dynamicReference)
-                {
-                    return FindResourceCoreWithSource(
-                        element,
-                        dynamicReference.ResourceKey,
-                        resourceChain,
-                        out sourceDictionary);
-                }
-
-                return styleValue;
-            }
-
-            FrameworkElement? next = null;
-            if (AncestorRedirectLookup != null)
-            {
-                next = AncestorRedirectLookup(current);
-                if (ReferenceEquals(next, current))
-                {
-                    next = null;
-                }
-            }
-
-            current = next ?? current.FrameworkParent;
+            var redirect = AncestorRedirectLookup?.Invoke(current);
+            current = redirect == null || ReferenceEquals(redirect, current)
+                ? current.FrameworkParent
+                : redirect;
         }
 
-        if (ApplicationResourceLookupWithSource is not null)
-        {
-            var applicationResult = ApplicationResourceLookupWithSource(resourceKey);
-            sourceDictionary = applicationResult.Dictionary;
-            if (applicationResult.Value is IDynamicResourceReference dynamicReference)
-            {
-                return FindResourceCoreWithSource(
-                    element,
-                    dynamicReference.ResourceKey,
-                    resourceChain,
-                    out sourceDictionary);
-            }
-
-            if (applicationResult.Value is not null || sourceDictionary is not null)
-            {
-                return applicationResult.Value;
-            }
-
-            return SystemResourceLookup?.Invoke(resourceKey);
-        }
-
+        value = null;
         sourceDictionary = null;
-        return ResolveDynamicResourceValue(element,
-            ApplicationResourceLookup?.Invoke(resourceKey) ?? SystemResourceLookup?.Invoke(resourceKey),
-            resourceChain);
-    }
-
-    private static object? ResolveDynamicResourceValue(
-        FrameworkElement? element,
-        object? value,
-        HashSet<object> resourceChain)
-    {
-        if (value is not IDynamicResourceReference dynamicReference)
-            return value;
-
-        return FindResourceCore(element, dynamicReference.ResourceKey, resourceChain);
+        return false;
     }
 
     /// <summary>

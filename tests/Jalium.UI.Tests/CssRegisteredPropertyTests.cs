@@ -369,6 +369,27 @@ public class CssRegisteredPropertyTests
     }
 
     [Fact]
+    public void PropertiesOnTheSameNodeKeepTheirIndividualBaseUrisAndInitialValues()
+    {
+        var root = new Border();
+        var sheets = Css.GetStyleSheets(root);
+        sheets.Add(CssStyleSheet.Parse(
+            Registration("<url>", "url(first.png)", name: "--a") +
+            Registration("<url>", "url(second.png)", name: "--b") +
+            ":scope { --b:url(override.png) }", "first", new Uri("https://example.test/a/app.css")));
+        sheets.Add(CssStyleSheet.Parse(
+            Registration("<url>", "url(third.png)", name: "--c") +
+            Registration("<url>", "url(fourth.png)", name: "--d") +
+            ":scope { --d:url(override.png) }", "second", new Uri("https://example.test/b/app.css")));
+        Layout(root);
+
+        Assert.Equal("url(\"https://example.test/a/first.png\")", Computed(root, "--a"));
+        Assert.Equal("url(\"https://example.test/a/override.png\")", Computed(root, "--b"));
+        Assert.Equal("url(\"https://example.test/b/third.png\")", Computed(root, "--c"));
+        Assert.Equal("url(\"https://example.test/b/override.png\")", Computed(root, "--d"));
+    }
+
+    [Fact]
     public void UnquotedUrlEscapes_AreDecodedWithoutLoadingResources()
     {
         var root = new Border(); Css.GetStyleSheets(root).Add(CssStyleSheet.Parse(

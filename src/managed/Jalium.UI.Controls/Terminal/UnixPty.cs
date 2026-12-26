@@ -54,7 +54,8 @@ internal static partial class UnixPty
         string workingDirectory,
         IReadOnlyDictionary<string, string>? extraEnvironment,
         int columns,
-        int rows)
+        int rows,
+        IReadOnlyList<string>? argumentList = null)
     {
         var masterFd = posix_openpt(O_RDWR | NoControllingTerminalFlag | CloseOnExecFlag);
         if (masterFd < 0)
@@ -98,7 +99,7 @@ internal static partial class UnixPty
                     return null;
                 }
 
-                var pid = Spawn(shell, arguments, workingDirectory, extraEnvironment, slavePath);
+                var pid = Spawn(shell, arguments, workingDirectory, extraEnvironment, slavePath, argumentList);
                 if (pid <= 0)
                 {
                     close(masterFd);
@@ -129,7 +130,8 @@ internal static partial class UnixPty
         string? arguments,
         string workingDirectory,
         IReadOnlyDictionary<string, string>? extraEnvironment,
-        string slavePath)
+        string slavePath,
+        IReadOnlyList<string>? argumentList)
     {
         // Opaque libc structs (posix_spawn_file_actions_t / posix_spawnattr_t):
         // 336 bytes covers the largest (glibc x86_64 attr); zeroed so *_init
@@ -206,7 +208,12 @@ internal static partial class UnixPty
                 // string and split on spaces only when simple; complex quoting
                 // should be handled by the caller via the shell itself.
                 var argvPointers = new List<nint> { MarshalUtf8(shell, argvHandles) };
-                if (!string.IsNullOrWhiteSpace(arguments))
+                if (argumentList != null)
+                {
+                    foreach (var argument in argumentList)
+                        argvPointers.Add(MarshalUtf8(argument, argvHandles));
+                }
+                else if (!string.IsNullOrWhiteSpace(arguments))
                 {
                     foreach (var part in SplitArguments(arguments))
                         argvPointers.Add(MarshalUtf8(part, argvHandles));
@@ -335,7 +342,12 @@ internal static partial class UnixPty
         return true;
     }
 
-    internal static void KillProcess(int pid) => _ = kill(pid, SIGKILL);
+    internal static void KillProcess(int pid)
+    {
+        // Spawn created a separate session, so the child also leads its own process group.
+        // Stop dotnet run and the application it launched together.
+        if (pid > 1 && kill(-pid, SIGKILL) != 0) _ = kill(pid, SIGKILL);
+    }
 
     [LibraryImport(Libc, SetLastError = true)]
     private static partial int posix_openpt(int flags);
@@ -452,8 +464,10 @@ internal sealed class UnixPtySession : IPtySession
 
     public void Kill()
     {
-        if (!HasExited)
-            UnixPty.KillProcess(_pid);
+        lock (_reapLock)
+        {
+            if (!HasExited) UnixPty.KillProcess(_pid);
+        }
     }
 
     public void Write(byte[] data)

@@ -33,6 +33,7 @@ internal static class XamlBuildScope
         if (root is not DependencyObject dependencyObject || namedElements.Count == 0)
             return;
 
+        if (root is FrameworkElement elementRoot) HotReloadRuntime.RecordNames(elementRoot, namedElements);
         var nameScope = NameScope.GetNameScope(dependencyObject);
         if (nameScope is null)
         {

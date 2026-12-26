@@ -1,5 +1,5 @@
 #include "vulkan_vello_engine.h"
-#include "jalium_scanline_rasterizer.h"
+#include "vulkan_path_batch.h"
 #include "jalium_triangulate.h"
 #include "jalium_path_stats.h"            // stroke cache hit/miss telemetry
 #include "jalium_radial_raster.h"
@@ -47,8 +47,7 @@ bool VelloVulkanEngine::Initialize() {
 void VelloVulkanEngine::BeginFrame(uint32_t viewportWidth, uint32_t viewportHeight) {
     viewportW_ = viewportWidth;
     viewportH_ = viewportHeight;
-    batches_.clear();
-    subScenes_.clear();
+    ClearBatches();
     encodedPathCount_ = 0;
     flatPoints_.clear();
     // Rounded-clip mirror is sticky like the scissor — reset per frame.
@@ -202,36 +201,6 @@ inline void TransformCommandsToPixelSpace(
     }
 }
 
-inline void EmitRectsAsBatch(
-    const std::vector<PixelRect>& rects,
-    float r, float g, float b, float a,
-    VkVelloDrawBatch& batch)
-{
-    batch.vertices.reserve(batch.vertices.size() + rects.size() * 4);
-    batch.indices.reserve(batch.indices.size() + rects.size() * 6);
-    for (const auto& rect : rects) {
-        float x0 = (float)rect.x;
-        float y0 = (float)rect.y;
-        float x1 = (float)(rect.x + rect.w);
-        float y1 = (float)(rect.y + rect.h);
-        float ra = r * rect.alpha;
-        float ga = g * rect.alpha;
-        float ba = b * rect.alpha;
-        float aa = a * rect.alpha;
-        uint32_t base = (uint32_t)batch.vertices.size();
-        batch.vertices.push_back({ x0, y0, ra, ga, ba, aa });
-        batch.vertices.push_back({ x1, y0, ra, ga, ba, aa });
-        batch.vertices.push_back({ x1, y1, ra, ga, ba, aa });
-        batch.vertices.push_back({ x0, y1, ra, ga, ba, aa });
-        batch.indices.push_back(base);
-        batch.indices.push_back(base + 1);
-        batch.indices.push_back(base + 2);
-        batch.indices.push_back(base);
-        batch.indices.push_back(base + 2);
-        batch.indices.push_back(base + 3);
-    }
-}
-
 } // namespace
 
 bool VelloVulkanEngine::EncodeFillPath(
@@ -324,12 +293,11 @@ bool VelloVulkanEngine::EncodeFillPath(
     float b = brush.b * brush.a;
     float a = brush.a;
 
-    // GPU stencil-then-cover: hand the pixel-space contours to the consumer as a
-    // stencil batch instead of CPU-scanline-rasterizing them into pixel quads.
+    // Android uses analytic coverage for small paths even in stencil mode.
     // (E4: analytic-only mode routes to the scanline path below instead.)
     if (UseStencilPath()) {
         VkVelloDrawBatch batch;
-        if (!BuildVkStencilBatch(std::move(contours), fillRule, r, g, b, a, batch))
+        if (!BuildVkPathBatch(std::move(contours), fillRule, r, g, b, a, batch))
             return false;
         PushBatch(std::move(batch));
         encodedPathCount_++;
@@ -338,11 +306,14 @@ bool VelloVulkanEngine::EncodeFillPath(
 
     std::vector<PixelRect> rects;
     rects.reserve(64);
-    RasterizePathToRects(contours, fillRule, rects);
+    const PixelRect viewport{0, 0, int(viewportW_), int(viewportH_), 1};
+    bool clipped;
+    RasterizePathToRects(contours, fillRule, rects, &viewport, false, &clipped);
+    if (clipped && rects.empty()) return true;
 
     if (!rects.empty()) {
         VkVelloDrawBatch batch;
-        EmitRectsAsBatch(rects, r, g, b, a, batch);
+        EmitVkCoverageRects(rects, r, g, b, a, batch);
         batch.pipelineType = 0;
         PushBatch(std::move(batch));
         encodedPathCount_++;
@@ -661,7 +632,7 @@ bool VelloVulkanEngine::EncodeStrokePath(
     // (E4: analytic-only mode falls through to the scanline path below.)
     if (UseStencilPath()) {
         VkVelloDrawBatch batch;
-        if (!BuildVkStencilBatch(std::move(strokeContours), FillRule::NonZero,
+        if (!BuildVkPathBatch(std::move(strokeContours), FillRule::NonZero,
                                  brush.r * brush.a, brush.g * brush.a,
                                  brush.b * brush.a, brush.a, batch))
             return false;
@@ -682,7 +653,7 @@ bool VelloVulkanEngine::EncodeStrokePath(
     float a = brush.a;
 
     VkVelloDrawBatch batch;
-    EmitRectsAsBatch(rects, r, g, b, a, batch);
+    EmitVkCoverageRects(rects, r, g, b, a, batch);
     batch.pipelineType = 0;
     PushBatch(std::move(batch));
     encodedPathCount_++;
@@ -724,12 +695,11 @@ bool VelloVulkanEngine::EncodeFillPolygon(
         c.points.push_back(y);
     }
 
-    // GPU stencil-then-cover: emit the (transformed, pixel-space) polygon as a
-    // stencil batch instead of CPU-scanline-rasterizing it into pixel quads.
+    // Android uses analytic coverage for small paths even in stencil mode.
     // (E4: analytic-only mode routes to the scanline path below instead.)
     if (UseStencilPath()) {
         VkVelloDrawBatch batch;
-        if (!BuildVkStencilBatch(std::move(contours), fillRule, r, g, b, a, batch))
+        if (!BuildVkPathBatch(std::move(contours), fillRule, r, g, b, a, batch))
             return false;
         PushBatch(std::move(batch));
         encodedPathCount_++;
@@ -743,7 +713,7 @@ bool VelloVulkanEngine::EncodeFillPolygon(
     if (rects.empty()) return false;
 
     VkVelloDrawBatch batch;
-    EmitRectsAsBatch(rects, r, g, b, a, batch);
+    EmitVkCoverageRects(rects, r, g, b, a, batch);
     batch.pipelineType = 0;
     PushBatch(std::move(batch));
     encodedPathCount_++;

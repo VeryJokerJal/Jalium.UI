@@ -85,7 +85,8 @@ public class EditorThemeTests
             Assert.NotNull(editor.LineNumberForeground);
             Assert.NotNull(editor.CurrentLineBackground);
             Assert.NotNull(editor.GutterBackground);
-            Assert.Equal(OperatingSystem.IsMacOS() ? "Menlo" : "Cascadia Code", editor.FontFamily.Source);
+            Assert.Equal(OperatingSystem.IsAndroid() ? "monospace" :
+                OperatingSystem.IsMacOS() ? "Menlo" : "Cascadia Code", editor.FontFamily.Source);
             Assert.Equal(14, editor.FontSize);
         }
         finally

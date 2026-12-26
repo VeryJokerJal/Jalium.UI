@@ -157,12 +157,13 @@ inline void RasterizePathToRects(
     FillRule rule,
     std::vector<PixelRect>& outRects,
     const PixelRect* clip = nullptr,
-    bool aliased = false)
+    bool aliased = false, bool* clipped = nullptr)
 {
     using scanline_detail::RasterEdge;
     using scanline_detail::Crossing;
     using scanline_detail::RunSpan;
 
+    if (clipped) *clipped = false;
     if (contourCount == 0) return;
 
     auto& scratch = scanline_detail::Scratch();
@@ -229,6 +230,9 @@ inline void RasterizePathToRects(
     // Bound device-space work before converting to integers or allocating rows.
     // Edges stay intact: clipping edges individually would change winding.
     if (clip) {
+        // A partial result must never enter a translation- or resize-invariant cache.
+        if (clipped) *clipped = minX < clip->x || minY < clip->y ||
+            maxX > float(clip->x) + clip->w || maxY > float(clip->y) + clip->h;
         minX = std::max(minX, static_cast<float>(clip->x));
         maxX = std::min(maxX, static_cast<float>(clip->x) + clip->w);
         minY = std::max(minY, static_cast<float>(clip->y));
@@ -238,6 +242,21 @@ inline void RasterizePathToRects(
     constexpr float kSafeCoordinate = static_cast<float>(INT32_MAX / 4);
     if (minX < -kSafeCoordinate || maxX > kSafeCoordinate ||
         minY < -kSafeCoordinate || maxY > kSafeCoordinate) return;
+    // Two opposing vertical crossings spanning the full height cover every
+    // pixel in an integral rectangle. Emit its final run without allocating
+    // per-row buckets or sampling the entire interior at each subpixel.
+    if (edges.size() == 2 && edges[0].dir != edges[1].dir &&
+        edges[0].dxdy == 0 && edges[1].dxdy == 0 &&
+        edges[0].yMin <= minY && edges[1].yMin <= minY &&
+        edges[0].yMax >= maxY && edges[1].yMax >= maxY &&
+        std::min(edges[0].xAtYMin, edges[1].xAtYMin) <= minX &&
+        std::max(edges[0].xAtYMin, edges[1].xAtYMin) >= maxX &&
+        minX == std::floor(minX) && minY == std::floor(minY) &&
+        maxX == std::ceil(maxX) && maxY == std::ceil(maxY)) {
+        outRects.push_back({int(minX), int(minY), int(maxX) - int(minX), int(maxY) - int(minY), 1});
+        return;
+    }
+
     int pxX0 = (int)std::floor(minX) - (clip ? 0 : 1);
     int pxX1 = (int)std::ceil (maxX) + (clip ? 0 : 1);
     int pxWidth = pxX1 - pxX0;
@@ -539,9 +558,9 @@ inline void RasterizePathToRects(
     const std::vector<Contour>& contours, FillRule rule,
     std::vector<PixelRect>& outRects,
     const PixelRect* clip = nullptr,
-    bool aliased = false)
+    bool aliased = false, bool* clipped = nullptr)
 {
-    RasterizePathToRects(contours.data(), contours.size(), rule, outRects, clip, aliased);
+    RasterizePathToRects(contours.data(), contours.size(), rule, outRects, clip, aliased, clipped);
 }
 
 } // namespace jalium

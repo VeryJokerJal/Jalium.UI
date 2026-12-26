@@ -13,7 +13,7 @@ namespace Jalium.UI.Controls;
 /// </summary>
 public static class IconRendering
 {
-    private static readonly FontFamily s_defaultFontFamily = new("Segoe MDL2 Assets");
+    private static readonly FontFamily s_defaultFontFamily = new(SymbolIcon.SymbolFontFamily);
     /// <summary>
     /// Draws the specified icon object inside the target rectangle, scaled with preserved aspect ratio
     /// and centered.
@@ -112,6 +112,24 @@ public static class IconRendering
         if (SymbolIconGeometry.Get(symbol)is not { } geometry)
             return;
         DrawGeometryInViewBox(dc, geometry, new Rect(0, 0, 2048, 2048), targetRect, foreground);
+    }
+
+    internal static bool TryDrawAndroidSymbol(DrawingContext dc, string glyph, FontFamily family, double fontSize, Rect target, Brush foreground)
+    {
+        // Match the original family before GetRenderingSource encodes font
+        // features. Leave CSS font faces, other fonts and text runs alone.
+        if (!OperatingSystem.IsAndroid() || glyph is not { Length: 1 } || glyph[0] is < '\uE000' or > '\uF8FF' ||
+            family.IsCssFamily || !string.Equals(family.Source, SymbolIcon.SymbolFontFamily, StringComparison.OrdinalIgnoreCase) ||
+            SymbolIcon.HasNativeSymbolFont || SymbolIconGeometry.Get((Symbol)glyph[0]) is not { } geometry)
+            return false;
+
+        double size = Math.Min(fontSize, Math.Min(target.Width, target.Height));
+        if (size > 0 && double.IsFinite(size))
+        {
+            var box = new Rect(target.X + (target.Width - size) / 2, target.Y + (target.Height - size) / 2, size, size);
+            DrawGeometryInViewBox(dc, geometry, new Rect(0, 0, 2048, 2048), box, foreground);
+        }
+        return true;
     }
 
     private static void DrawGeometryInViewBox(DrawingContext dc, Geometry geometry, Rect source, Rect target, Brush foreground)
@@ -226,6 +244,8 @@ public static class IconRendering
     /// </summary>
     public static void DrawGlyph(DrawingContext dc, string glyph, FontFamily fontFamily, double fontSize, Rect targetRect, Brush foreground)
     {
+        if (TryDrawAndroidSymbol(dc, glyph, fontFamily, fontSize, targetRect, foreground))
+            return;
         var formatted = new FormattedText(glyph, fontFamily.Source, fontSize)
         {
             Foreground = foreground

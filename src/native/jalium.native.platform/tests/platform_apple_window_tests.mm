@@ -771,6 +771,55 @@ static void CheckManagedChromeWindowMenu(uint32_t regular)
     NSApp.windowsMenu = original;
 }
 
+static void CheckPopupFirstMouse(JaliumPlatformWindow* owner)
+{
+    auto attach = [](JaliumPlatformWindow* parent, uint32_t style) {
+        auto* child = Create(style, 120, 140);
+        Check(jalium_window_set_owner(child, jalium_window_get_native_handle(parent)) == JALIUM_OK,
+            "attach child for first mouse");
+        jalium_apple_window_show(child, 0);
+        return child;
+    };
+    constexpr uint32_t popupStyle = JALIUM_WINDOW_STYLE_BORDERLESS | JALIUM_WINDOW_STYLE_POPUP;
+    auto* popup = attach(owner, popupStyle);
+    NSWindow* parent = View(owner).window;
+    NSWindow* child = View(popup).window;
+    Check(parent.keyWindow && child.parentWindow == parent, "popup opens without selecting its window");
+
+    // Go through AppKit. Calling mouseDown: directly bypasses the activation click.
+    auto click = [](JaliumPlatformWindow* target) {
+        NSWindow* window = View(target).window;
+        std::vector<JaliumPlatformEvent> events;
+        jalium_window_set_event_callback(target, Capture, &events);
+        for (auto type : {NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp}) {
+            [NSApp sendEvent:[NSEvent mouseEventWithType:type location:NSMakePoint(30, 60)
+                modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:window.windowNumber
+                context:nil eventNumber:1 clickCount:1 pressure:type == NSEventTypeLeftMouseDown ? 1 : 0]];
+        }
+        jalium_window_set_event_callback(target, nullptr, nullptr);
+        auto downs = Count(events, JALIUM_EVENT_MOUSE_DOWN);
+        Check(Count(events, JALIUM_EVENT_MOUSE_UP) == downs, "activation click has balanced mouse events");
+        return downs;
+    };
+
+    [child makeKeyWindow];
+    Check(child.keyWindow, "popup receives keyboard focus");
+    Check(click(owner) == 1 && parent.keyWindow, "first outside click reaches the owner for popup dismissal");
+    Check(click(popup) == 1 && child.keyWindow, "first click inside the popup reaches its content");
+
+    auto* nested = attach(popup, popupStyle);
+    [View(nested).window makeKeyWindow];
+    Check(View(nested).window.keyWindow && click(owner) == 1, "a nested popup shares the same input owner");
+    jalium_window_destroy(nested);
+    jalium_window_destroy(popup);
+
+    auto* dialog = attach(owner, JALIUM_WINDOW_STYLE_TITLEBAR);
+    [View(dialog).window makeKeyWindow];
+    Check(View(dialog).window.keyWindow && click(owner) == 0 && parent.keyWindow,
+        "ordinary owned windows keep AppKit's activation-only click");
+    jalium_window_destroy(dialog);
+}
+
 static void CheckAccessibilityActivationWrites(uint32_t style)
 {
     auto* first = Create(style);
@@ -1551,6 +1600,7 @@ static int RunWindowContracts(int argc, char** argv)
         if (!ownerActivated) LogActivationState("owner-activation-timeout", ownerNative);
         Check(ownerActivated,
             "nonactivating show checks require actual owner activation");
+        CheckPopupFirstMouse(owner);
         NSWindow* keyBefore = NSApp.keyWindow;
         events.clear();
         jalium_apple_window_show(window, 0);

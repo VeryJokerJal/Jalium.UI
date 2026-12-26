@@ -94,6 +94,36 @@ float CoverageAt(const std::vector<PixelRect>& rects,int x,int y) {
         if (x>=r.x && y>=r.y && x<r.x+r.w && y<r.y+r.h) coverage+=r.alpha;
     return coverage;
 }
+#if USE_STROKE_BUFFER
+void VerifyLargePathCoverage() {
+    Contour box;
+    box.points = {50,50, 20050,50, 20050,10050, 50,10050};
+    std::vector<PixelRect> runs;
+    const auto capacity = scanline_detail::Scratch().coverage.capacity();
+    RasterizePathToRects(&box, 1, FillRule::EvenOdd, runs);
+    Require(runs.size() == 1 && runs[0].x == 50 && runs[0].y == 50 &&
+          runs[0].w == 20000 && runs[0].h == 10000 && runs[0].alpha == 1, "Full rectangle");
+    Require(scanline_detail::Scratch().coverage.capacity() == capacity, "Rectangle allocated scanlines");
+
+    bool clipped = false;
+    const PixelRect viewport{19950,0,400,320,1};
+    runs.clear();
+    RasterizePathToRects(&box, 1, FillRule::NonZero, runs, &viewport, false, &clipped);
+    Require(clipped && runs.size() == 1 && runs[0].x == 19950 && runs[0].w == 100 &&
+          runs[0].y == 50 && runs[0].h == 270, "Translated viewport");
+
+    Contour hole;
+    hole.points = {19960,60, 20000,60, 20000,100, 19960,100};
+    runs.clear();
+    RasterizePathToRects(std::vector<Contour>{box, hole}, FillRule::EvenOdd, runs, &viewport);
+    Require(!runs.empty(), "Clipped compound fill");
+    for (const auto& run : runs)
+        Require(run.x >= 19950 && run.x + run.w <= 20050 &&
+              (run.x >= 20000 || run.x + run.w <= 19960 || run.y >= 100 || run.y + run.h <= 60),
+              "Clipping must preserve the hole");
+}
+#endif
+
 void VerifyFillCoverage() {
     std::vector<Contour> input{Rectangle(-1.25f,2.125f,3.5f,5.625f)};
     std::vector<PixelRect> rects;
@@ -305,6 +335,9 @@ void Benchmark(const char* name,const std::vector<Stroke>& cases,uint64_t digest
 
 int main() {
     try {
+#if USE_STROKE_BUFFER
+        VerifyLargePathCoverage();
+#endif
         VerifyFillCoverage();
         VerifyVerticalSpanQuantization();
         VerifyRepeatedStartCoverage();

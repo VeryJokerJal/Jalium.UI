@@ -125,9 +125,15 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     private readonly WindowInputDispatcher _inputDispatcher;
     private double _dpiScale = 1.0;
     private nint _refreshRateMonitor;
+    private volatile int _monitorRefreshRate;
     private Dispatcher? _dispatcher; // UI thread Dispatcher, captured in Show()
 
+    private int CurrentWindowFrameRate => Math.Min(
+        _monitorRefreshRate > 0 ? _monitorRefreshRate : CompositionTarget.RefreshRate,
+        CompositionTarget.TargetFrameRate);
+
     // Android platform state
+    private bool _focusVisibilityPending;
     private Thickness _safeAreaInsets;
     private bool _softKeyboardVisible;
     private double _softKeyboardHeight;
@@ -137,6 +143,12 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     // checked at both render-target creation and frame entry so already-queued
     // render work becomes harmless while the Activity swaps surfaces.
     private volatile bool _androidSurfaceAvailable = true;
+    private bool IsAndroidRenderingPaused =>
+        !_androidSurfaceAvailable || (CompositionTarget.IsRenderingSuspended && PlatformFactory.IsAndroid);
+    private const int AndroidLowMemoryCooldownMs = 5000;
+    private RenderTarget? _detachedAndroidTarget;
+    private long _androidDeviceRetentionBlockedUntil;
+
     // Render state machine — all flags packed into a single int for atomic access.
     // Prevents race conditions where multiple threads check-then-set individual bools.
     private int _renderState; // Bitfield of RenderStateFlags, accessed via Interlocked
@@ -763,6 +775,8 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     private void NoteSuccessfulPresent()
     {
         long serial = Interlocked.Increment(ref _successfulPresentCount);
+        if (serial == 1 && OperatingSystem.IsAndroid())
+            Application.Current?.AndroidStartupFrame?.TrySetResult();
         EnsurePresentHandshakeTracker()?.Queue(serial);
     }
 
@@ -2213,6 +2227,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             if (ReferenceEquals(_activeContentDialog, value)) return;
             _activeContentDialog = value;
             unchecked { _modalInputRevision++; }
+            AndroidActivityBridge.RefreshBackNavigation();
         }
     }
 
@@ -3465,6 +3480,8 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
         var layerBounds = new Rect(0, 0, finalSize.Width, finalSize.Height);
         AdornerLayer!.ArrangeForHost(layerBounds);
+        if (OperatingSystem.IsAndroid())
+            OverlayLayer.UpdateAndroidPopupBounds(new Rect(safeLeft, safeTop, contentWidth, contentHeight));
         OverlayLayer.Arrange(layerBounds);
 
         // Keep DWM non-client hover tracking region aligned with current title bar/button geometry.
@@ -4328,6 +4345,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                         && !_isClosing
                         && !_nativeWindowHidden
                         && !_linuxRenderingSuspended
+                        && _androidSurfaceAvailable
                         && WindowState != WindowState.Minimized
                         && base.Visibility == Visibility.Visible;
 
@@ -4336,12 +4354,16 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         _registeredAsRenderable = shouldBe;
         if (shouldBe)
         {
+            UpdateRefreshRateForCurrentMonitor(force: true);
             CompositionTarget.NotifyRenderableWindowAdded();
             if (HasRenderFlag(RenderFlag_DirtyBetween))
                 CompositionTarget.RequestFrame();
         }
         else
+        {
+            CompositionTarget.RemoveWindowRefreshRate(this);
             CompositionTarget.NotifyRenderableWindowRemoved();
+        }
     }
 
     public virtual void Close()
@@ -4516,6 +4538,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
         StopEmptyStorageCompaction();
 
+        DiscardDetachedAndroidTarget();
         CancelDeferredRender();
         ClearRenderFlag(RenderFlag_Scheduled | RenderRequestsDuringFrame | RenderFlag_DirtyBetween);
 
@@ -5123,6 +5146,8 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
         nint platformOwnerHandle = (PlatformFactory.IsMacOS
             ? OwnerForPlatformTermination : _modalOwner ?? Owner)?.Handle ?? nint.Zero;
+        if (PlatformFactory.IsAndroid)
+            AndroidActivityBridge.AttachSurfaceForFirstWindow();
         _platformWindow = PlatformFactory.CreateWindow(
             Title ?? string.Empty, x, y, physicalWidth, physicalHeight,
             ApplyMacOSPopupStyle(style), IsMacOSPopupHost ? MacOSPopupParentHandle : platformOwnerHandle);
@@ -5182,6 +5207,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         if (PlatformFactory.IsAndroid)
         {
             _androidSurfaceAvailable = AndroidActivityBridge.NativeWindow != nint.Zero;
+            AndroidActivityBridge.ReplayWindowInsets();
         }
 
         // On Android/Linux the native window (OS surface) determines the actual size.
@@ -5721,7 +5747,8 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                 break;
 
             case PlatformEventType.Resize:
-                if (OperatingSystem.IsLinux()) _linuxFocusVisibilityPending = true;
+                if (OperatingSystem.IsLinux())
+                    _focusVisibilityPending = true;
                 if ((OperatingSystem.IsMacOS() || OperatingSystem.IsLinux()) && evt.IsUserInitiatedResize)
                     SetCurrentWindowGeometryValue(SizeToContentProperty, SizeToContent.Manual);
                 OnSizeChanged(evt.Width, evt.Height);
@@ -6172,10 +6199,14 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
             case PlatformEventType.AppPause:
                 CompositionTarget.SuspendRendering();
+                CancelDeferredRender();
+                _renderRecoveryRetryTimer?.Stop();
+                (Keyboard.FocusedElement as Styling.ICssCaretAnimationHost)?.OnCssCaretAnimationChanged();
                 break;
 
             case PlatformEventType.AppResume:
                 CompositionTarget.ResumeRendering();
+                (Keyboard.FocusedElement as Styling.ICssCaretAnimationHost)?.OnCssCaretAnimationChanged();
                 Jalium.UI.Styling.CssMediaQuery.RefreshPointingDevices();
                 RequestFullInvalidation();
                 InvalidateWindow();
@@ -6186,6 +6217,23 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                 break;
 
             case PlatformEventType.LowMemory:
+                if (OperatingSystem.IsAndroid())
+                {
+                    _androidDeviceRetentionBlockedUntil = Environment.TickCount64 + AndroidLowMemoryCooldownMs;
+                    DiscardDetachedAndroidTarget();
+                }
+                // Android dispatches trim notifications on the Jalium UI
+                // thread. Release reproducible brush/bitmap uploads and the
+                // native masks and composites together, between frames.
+                if (OperatingSystem.IsAndroid() && !_rtActive)
+                {
+                    if (RenderTarget is not { IsDrawing: true })
+                    {
+                        _drawingContext?.ClearCache();
+                        ReclaimIdleBackendResources(Environment.TickCount64, idleTimeoutMs: 0);
+                    }
+                    break;
+                }
                 // FIX: _drawingContext caches are render-thread-owned while _rtActive
                 // (PresentCaptureOnRenderThread reads/writes them); draining first
                 // avoids a two-thread Dictionary mutation + native bitmap use-after-free.
@@ -6229,11 +6277,10 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                     SoftKeyboardVisibilityChanged?.Invoke(this, EventArgs.Empty);
                     InvalidateMeasure();
 
-                    // The content area shrinks by the keyboard height on the next
-                    // layout pass; re-scroll the focused editor into the reduced
-                    // viewport once that pass completes so it is never occluded.
-                    if (visible)
-                        ScrollFocusedEditorIntoViewAfterLayout();
+                    // A ScrollViewer may shrink without re-arranging its child.
+                    // Re-evaluate the current focus after the window layout,
+                    // even when the editor itself receives no LayoutUpdated.
+                    _focusVisibilityPending = visible;
                 }
                 break;
             }
@@ -6278,11 +6325,11 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     }
 
     /// <summary>
-    /// Stops all rendering against the current Android Surface and releases the
-    /// render target before SurfaceHolder.surfaceDestroyed is allowed to return.
+    /// Stops all rendering against the current Android Surface and releases
+    /// every reference to it before SurfaceHolder.surfaceDestroyed returns.
     /// Must run synchronously on the Jalium UI dispatcher.
     /// </summary>
-    internal bool DetachAndroidSurface()
+    internal bool DetachAndroidSurface(bool allowDeviceReuse = false)
     {
         if (!PlatformFactory.IsAndroid)
         {
@@ -6305,6 +6352,9 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             unchecked { _renderLifecycleGeneration++; }
         }
 
+        UpdateRenderableRegistration();
+        CancelDeferredRender();
+        _renderRecoveryRetryTimer?.Stop();
         _hasPendingResize = false;
         ClearPendingRenderThreadCapture();
 
@@ -6346,7 +6396,9 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             Debug.WriteLine($"[AndroidSurface] Retained resource release failed: {ex.Message}");
         }
 
-        try { ReleaseDrawingContextBeforeRenderTargetDisposal(clearAllCaches: false); }
+        // A replacement surface gets its own drawing context. Release brush
+        // rasters and font handles before disposing the old native target.
+        try { ReleaseDrawingContextBeforeRenderTargetDisposal(clearAllCaches: true); }
         catch (Exception ex)
         {
             detached = false;
@@ -6369,7 +6421,16 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
         var renderTarget = RenderTarget;
         RenderTarget = null;
-        try { renderTarget?.Dispose(); }
+        try
+        {
+            if (!allowDeviceReuse || renderTarget != null)
+                DiscardDetachedAndroidTarget();
+            if (renderTarget != null &&
+                (!allowDeviceReuse || !detached || !TryRetainAndroidDevice(renderTarget)))
+            {
+                renderTarget.Dispose();
+            }
+        }
         catch (Exception ex)
         {
             // Retain the failed target so a later lifecycle retry cannot report
@@ -6382,6 +6443,47 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         // Only a fully drained render worker and successful resource teardown
         // authorizes AndroidActivityBridge to release the ANativeWindow ref.
         return detached && (_renderThread == null || !_renderThread.IsAlive);
+    }
+
+    private bool TryRetainAndroidDevice(RenderTarget target)
+    {
+        if (_isClosing || _managedTeardownStarted ||
+            Environment.TickCount64 < _androidDeviceRetentionBlockedUntil)
+            return false;
+
+        try
+        {
+            if (!target.TryDetachAndroidSurface())
+                return false;
+
+            // Native detach releases the surface, images and frame buffers.
+            // Keep one device and its compiled pipelines with the live Window.
+            // LowMemory and teardown dispose it without a background timer.
+            _detachedAndroidTarget = target;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            // The caller disposes the original target synchronously.
+            Debug.WriteLine($"[AndroidSurface] Device retention unavailable: {ex.Message}");
+            return false;
+        }
+    }
+
+    private void DiscardDetachedAndroidTarget()
+    {
+        try { TakeDetachedAndroidTarget()?.Dispose(); }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[AndroidSurface] Detached device cleanup failed: {ex.Message}");
+        }
+    }
+
+    private RenderTarget? TakeDetachedAndroidTarget()
+    {
+        var target = _detachedAndroidTarget;
+        _detachedAndroidTarget = null;
+        return target;
     }
 
     /// <summary>
@@ -6415,6 +6517,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         }
 
         _dispatcher?.VerifyAccess();
+        UpdateRenderableRegistration();
         try
         {
             EnsureRenderTarget();
@@ -7385,7 +7488,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             return;
         }
 
-        if (PlatformFactory.IsAndroid && !_androidSurfaceAvailable)
+        if (IsAndroidRenderingPaused)
         {
             return;
         }
@@ -7561,6 +7664,19 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         if (_platformWindow != null)
         {
             var surface = _platformWindow.GetSurface();
+            if (OperatingSystem.IsAndroid() && TakeDetachedAndroidTarget() is { } previous)
+            {
+                try
+                {
+                    if (previous.TryAttachAndroidSurface(context, surface, width, height))
+                        return previous;
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine($"[AndroidSurface] Reattach failed: {ex.Message}");
+                }
+                previous.Dispose();
+            }
             return context.CreateRenderTarget(surface, width, height);
         }
 
@@ -9527,6 +9643,13 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         bool heightChanged = previousSize.Height != acceptedSize.Height;
         if (widthChanged || heightChanged)
         {
+            // Android also sends Resize when a surface is reattached at the same
+            // size. Preserve the user's scroll position in that case. A real
+            // rotation or split-screen resize can obscure the active editor even
+            // when the keyboard insets haven't changed.
+            if (OperatingSystem.IsAndroid() && TryGetImeTarget(out _, out _))
+                _focusVisibilityPending = true;
+
             OnSizeChanged(new SizeChangedEventArgs(previousSize, acceptedSize, widthChanged, heightChanged));
         }
     }
@@ -10537,7 +10660,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             // same ApiStatsEnabled flag the path/bitmap/retained queries use.
             // Backends without timestamp support return NOT_SUPPORTED here and
             // DevTools renders a "—" placeholder.
-            if (publishDiagnostics && renderTarget.TryQueryGpuTiming(out var gpuTiming))
+            if (QueryWindowGpuTiming(renderTarget, publishDiagnostics, out var gpuTiming) && publishDiagnostics)
             {
                 Jalium.UI.Diagnostics.RenderDiagnostics.PublishGpuTiming(
                     gpuTiming.TimingValid,
@@ -10683,7 +10806,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
     private void ScheduleRenderRecoveryRetry(bool escalateBackoff = true)
     {
-        if (Handle == nint.Zero || _dispatcher == null || _isClosing)
+        if (Handle == nint.Zero || _dispatcher == null || _isClosing || IsAndroidRenderingPaused)
         {
             return;
         }
@@ -10715,7 +10838,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     {
         _renderRecoveryRetryTimer?.Stop();
 
-        if (Handle == nint.Zero || _isClosing)
+        if (Handle == nint.Zero || _isClosing || IsAndroidRenderingPaused)
         {
             return;
         }
@@ -10812,7 +10935,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         ClearRenderFlag(RenderFlag_Scheduled);
         if (_isClosing || Handle == nint.Zero) return;
         CancelDeferredRender();
-        if (_nativeWindowHidden)
+        if (_nativeWindowHidden || IsAndroidRenderingPaused)
         {
             // A scheduled callback can outlive the window's visible state.
             SetRenderFlag(RenderFlag_DirtyBetween);
@@ -11195,8 +11318,8 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     private void ReleaseRenderResourcesAfterRenderThreadStopped()
     {
         // The worker has joined, and the target/backend still own their native
-        // state. Release every per-window cache at this boundary: brush and text
-        // format finalizers deliberately do not destroy their native handles.
+        // state. Release every per-window cache at this boundary instead of
+        // waiting for finalizers to release native handles and context leases.
         try { ReleaseDrawingContextBeforeRenderTargetDisposal(clearAllCaches: true); }
         catch { /* shutdown cleanup is best effort */ }
 
@@ -11373,7 +11496,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         while (!_renderThreadStop && !_rtPause)
         {
             long delay = _rtCaptureTiming.GetCaptureDelayMicroseconds(
-                cap.ReplayStartedTimestampTicks, Stopwatch.GetTimestamp(), Stopwatch.Frequency, CompositionTarget.RefreshRate);
+                cap.ReplayStartedTimestampTicks, Stopwatch.GetTimestamp(), Stopwatch.Frequency, CurrentWindowFrameRate);
             if (delay <= 0) break;
             if (!traced) { _rtPipelineTrace?.Mark(RenderPipelineStage.CaptureDelayStart, cap.SchedulerTicket); traced = true; }
             uint timeout = (uint)Math.Clamp((delay + 999) / 1000 + 5, 10, 1000);
@@ -11670,7 +11793,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                     _rtCaptureTiming.Observe(
                         cap.RecordedTimestampTicks - cap.UiStartedTimestampTicks,
                         Stopwatch.GetTimestamp() - replayTimestampTicks,
-                        Stopwatch.Frequency, CompositionTarget.RefreshRate);
+                        Stopwatch.Frequency, CurrentWindowFrameRate);
                 RecordSuccessfulPresent();
                 // Interlocked + plain bool store — safe from this worker (see
                 // ResetEndDrawInvalidStateTracking for the ordering argument).
@@ -11689,7 +11812,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             // the ones it just produced: publish (or drop, when another window is the
             // DevTools target) here — the UI thread's EndDraw never sees this frame.
             bool apiStatsEnabled = Jalium.UI.Diagnostics.RenderDiagnostics.ApiStatsEnabled;
-            if (apiStatsEnabled || (ended && _rtPipelineTrace is not null))
+            if (apiStatsEnabled || (ended && (_rtPipelineTrace is not null || HasGpuTimingRequest)))
             {
                 bool publishWorkerDiagnostics =
                     apiStatsEnabled && ended && Jalium.UI.Diagnostics.RenderDiagnostics.ShouldPublishFor(this);
@@ -11747,7 +11870,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                 // worker still owns the target so default-thread benchmarks
                 // and DevTools receive the same GPU breakdown without racing
                 // the UI thread against native renderer state.
-                if (publishWorkerDiagnostics && rt.TryQueryGpuTiming(out var gpuTiming))
+                if (ended && QueryWindowGpuTiming(rt, publishWorkerDiagnostics, out var gpuTiming) && publishWorkerDiagnostics)
                 {
                     Jalium.UI.Diagnostics.RenderDiagnostics.PublishGpuTiming(
                         gpuTiming.TimingValid,
@@ -12426,6 +12549,16 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         _debugHud.OnBeginFail();
         if (DebugRender) System.Diagnostics.Debug.WriteLine("[TryBeginDraw] FAIL: GPU busy");
 
+        if (PlatformFactory.IsAndroid && RenderTarget?.Backend == RenderBackend.Vulkan)
+        {
+            // Bank the damage until the next display tick. The Android driver
+            // can still be consuming this slot for several refresh intervals.
+            // Keep input responsive without starting a 1 ms timer per retry.
+            SetRenderFlag(RenderFlag_DirtyBetween);
+            CompositionTarget.RequestFrame();
+            return false;
+        }
+
         // 总是显式调度一次重试——绝不能依赖 CompositionTarget.IsActive 下"下一个动画 tick 会
         // 顺带重绘"。IsActive 只表示存在长寿命订阅者（状态栏时钟、未结束的滚动惯性等），并不
         // 保证 tick 真的会及时到来；漏掉调度时，BeginDraw 失败的那一帧（典型：resize 刚结束、
@@ -12454,7 +12587,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         }
 
         int shift = Math.Min(streak - GpuBusyRetryFastAttempts, 6);
-        int capMs = Math.Max(GpuBusyRetryDelayMs, CompositionTarget.FrameIntervalMs);
+        int capMs = Math.Max(GpuBusyRetryDelayMs, 1000 / CurrentWindowFrameRate);
         return Math.Min(capMs, GpuBusyRetryDelayMs << shift);
     }
 
@@ -12530,7 +12663,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             // _managedTeardownStarted, so that is the authoritative teardown gate.
             if (_managedTeardownStarted || _isClosing) return;
             if (_linuxRenderingSuspended) return;
-            if (PlatformFactory.IsAndroid && !_androidSurfaceAvailable) return;
+            if (IsAndroidRenderingPaused) return;
             if (HasRenderFlag(RenderFlag_Rendering)) return;
             // A swap-chain resize is mid-flight (native ResizeBuffers can pump a
             // reentrant WM_PAINT through the kernel callback). Beginning a frame now
@@ -13358,6 +13491,14 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
                     var screenRect = Rect.Intersect(bounds, windowBounds);
                     if (!screenRect.IsEmpty) agg.Add(screenRect);
                 }
+                // A blinking caret does not vacate the rest of a stationary text host.
+                // Keep the last full bounds for the next move or layout change.
+                if (PlatformFactory.IsAndroid && element is TextBoxContentHost host &&
+                    host.CanLimitCaretDamage(entry.PreLayoutBounds, entry.PrevPaintedBounds))
+                {
+                    continue;
+                }
+
                 // 内容级失效不动 bounds——LastDirtyBounds 缓存保持上次全框（恒为
                 // 超集，过擦除无害），不在 precise 分支更新。
             }
@@ -13376,8 +13517,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             }
 
             // Pre-layout bounds: where the element WAS before UpdateLayout.
-            // Always submitted (even for precise-rect callers) so that elements
-            // which moved or resized leave no stale pixels behind.
+            // Include it for precise requests too when pixels may have moved.
             if (!entry.PreLayoutBounds.IsEmpty)
             {
                 var clipped = Rect.Intersect(entry.PreLayoutBounds, windowBounds);
@@ -13869,6 +14009,12 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             var color = solid.Color;
             if (color.A == 255)
             {
+                // Antialiasing the clear itself blends the old edge back into a
+                // fractional damage boundary. Cover that edge completely. The active
+                // clip and integer software damage bounds still limit actual writes.
+                if (PlatformFactory.IsAndroid && renderTarget.Backend == RenderBackend.Software)
+                    rect.Inflate(1, 1);
+
                 drawingContext.FillOpaqueBackground(rect, color);
                 return;
             }
@@ -14027,6 +14173,17 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         }
     }
 
+    private bool RestoreFocusedElementVisibilityAfterLayout()
+    {
+        if (!_focusVisibilityPending) return false;
+        _focusVisibilityPending = false;
+        if (_isClosing || _managedTeardownStarted ||
+            Keyboard.FocusedElement is not FrameworkElement focused ||
+            !focused.IsVisible || !IsDescendantOf(focused, this)) return false;
+        focused.BringIntoView();
+        return !_isClosing && !_managedTeardownStarted && (!IsMeasureValid || !IsArrangeValid);
+    }
+
     private void UpdateLayoutForRender()
     {
         bool elideDirtyRects;
@@ -14040,7 +14197,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         {
             ApplyScrollCacheRefills();
             UpdateLayout();
-            if (RestoreLinuxFocusedElementVisibilityAfterLayout()) UpdateLayout();
+            if (RestoreFocusedElementVisibilityAfterLayout()) UpdateLayout();
         }
         finally
         {
@@ -14080,7 +14237,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     /// <returns>The refresh rate in Hz (e.g., 60, 120, 144), or 60 as fallback.</returns>
     private void UpdateRefreshRateForCurrentMonitor(bool force)
     {
-        if (Handle == nint.Zero)
+        if (Handle == nint.Zero || !_registeredAsRenderable)
             return;
 
         // Cross-platform window backends own monitor discovery. They do not
@@ -14092,17 +14249,23 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             if (isMacOS)
             {
                 // AppKit sends MonitorsChanged when a window crosses screens.
-                // The process-wide display link follows the native key window.
-                if (!force || (HasMacOSNativeKeyWindow && !_macOSNativeIsKey))
+                // Every visible screen contributes to the shared frame clock.
+                if (!force)
                     return;
             }
 
-            _ = CompositionTarget.UpdateRefreshRate(
-                _platformWindow.GetMonitorRefreshRate());
+            int rate = _platformWindow.GetMonitorRefreshRate();
+            if (CompositionTarget.UpdateWindowRefreshRate(this, rate))
+                _monitorRefreshRate = rate;
             if (isMacOS)
                 CompositionTarget.NotifyMacOSFrameTimerDisplayChanged();
             return;
         }
+
+        // An unbacked/headless window can participate in managed lifecycle
+        // checks without owning a Win32 monitor on this platform.
+        if (!PlatformFactory.IsWindows)
+            return;
 
         var monitor = MonitorFromWindow(Handle, MONITOR_DEFAULTTONEAREST);
         if (monitor == nint.Zero ||
@@ -14114,10 +14277,11 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         // Cache the monitor only after a plausible rate is accepted. If a
         // hybrid-GPU transition reports the 0/1 sentinel, the next WM_MOVE will
         // retry instead of permanently associating the new monitor with bad data.
-        if (CompositionTarget.UpdateRefreshRate(
-                DetectMonitorRefreshRate(monitor)))
+        int monitorRate = DetectMonitorRefreshRate(monitor);
+        if (CompositionTarget.UpdateWindowRefreshRate(this, monitorRate))
         {
             _refreshRateMonitor = monitor;
+            _monitorRefreshRate = monitorRate;
         }
     }
 
@@ -14162,17 +14326,15 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         // any dirty work just has to be replayed when the window is restored
         // (RequestFullInvalidation runs on resize anyway). Holding the dirty
         // flag avoids dropping invalidations that arrived during minimize.
-        if (_nativeWindowHidden || WindowState == WindowState.Minimized) return;
+        if (_nativeWindowHidden || IsAndroidRenderingPaused || WindowState == WindowState.Minimized) return;
         if (_rtPhaseCaptureEnabled && _rtActive && base.Visibility != Visibility.Visible) return;
 
         // A window whose render-target creation failed otherwise depends on the
         // DispatcherTimer retry chain, which bottoms out in the thread pool and
         // never fires while the pool is starved. This event is driven by the
         // dedicated frame-clock thread and cannot starve, so also retry here,
-        // throttled to once per FrameClockRenderTargetRetryIntervalMs. Skipped
-        // while the Android Surface is detached — there is nothing to create.
-        if (RenderTarget == null &&
-            (!PlatformFactory.IsAndroid || _androidSurfaceAvailable))
+        // throttled to once per FrameClockRenderTargetRetryIntervalMs.
+        if (RenderTarget == null)
         {
             long now = Environment.TickCount64;
             if (now - _lastFrameClockRenderTargetAttemptTicks >= FrameClockRenderTargetRetryIntervalMs)
@@ -14199,6 +14361,14 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
 
             if (RenderTarget == null)
             {
+                // A missing Android swapchain should not keep an otherwise idle
+                // display clock active between recovery attempts.
+                if (PlatformFactory.IsAndroid)
+                {
+                    ScheduleRenderRecoveryRetry(escalateBackoff: false);
+                    return;
+                }
+
                 // Keep the frame clock alive while the target is still missing:
                 // its keep-alive window (CompositionTarget.KeepAliveMs, 250 ms)
                 // is shorter than the retry throttle above, so on a static UI
@@ -14213,7 +14383,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     private void OnFrameReady()
     {
         // Animation callbacks can invalidate, hide, or close the window.
-        if (_isClosing || Handle == nint.Zero || _nativeWindowHidden || WindowState == WindowState.Minimized) return;
+        if (_isClosing || Handle == nint.Zero || _nativeWindowHidden || IsAndroidRenderingPaused || WindowState == WindowState.Minimized) return;
         if (_rtPhaseCaptureEnabled && _rtActive && base.Visibility != Visibility.Visible) return;
         if (HasRenderFlag(RenderFlag_DirtyBetween))
         {
@@ -14304,7 +14474,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
         SetRenderFlag(RenderFlag_DirtyBetween);
         // Keep damage while hidden without driving the shared clock. A visible
         // window on the same dispatcher may still be producing its own frames.
-        if (_nativeWindowHidden) return;
+        if (_nativeWindowHidden || IsAndroidRenderingPaused) return;
         Jalium.UI.Media.CompositionTarget.RequestFrame();
         if (_rtPhaseCaptureEnabled && _rtActive && CheckAccess() && !_nativeWindowHidden && base.Visibility == Visibility.Visible && WindowState != WindowState.Minimized &&
             !CompositionTarget.IsRenderingSuspended && _rtCaptureScheduler is { } scheduler &&
@@ -15740,23 +15910,6 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
             _ = FocusService.MoveFocus(current, direction);
     }
 
-    private static void ScrollFocusedEditorIntoViewAfterLayout()
-    {
-        if (Keyboard.FocusedElement is not FrameworkElement focused)
-            return;
-
-        // Wait for exactly one layout pass (the keyboard-driven content shrink
-        // was just invalidated) before scrolling, so BringIntoView measures the
-        // reduced viewport rather than the full-height one.
-        EventHandler? handler = null;
-        handler = (_, _) =>
-        {
-            focused.LayoutUpdated -= handler;
-            focused.BringIntoView();
-        };
-        focused.LayoutUpdated += handler;
-    }
-
     private void OnMouseMove(nint wParam, nint lParam)
     {
         UpdateNativeCaptionForSnapHover(false);
@@ -16181,7 +16334,7 @@ public partial class Window : ContentControl, IWindowHost, ILayoutManagerHost, I
     {
         if (!_activeStylusDevices.TryGetValue(pointerData.PointerId, out var stylusDevice))
         {
-            stylusDevice = new StylusDevice((int)pointerData.PointerId, $"Touch{pointerData.PointerId}");
+            stylusDevice = StylusDevice.ForTouch(pointerData.PointerId);
             _activeStylusDevices[pointerData.PointerId] = stylusDevice;
         }
 

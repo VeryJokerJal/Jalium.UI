@@ -13,7 +13,7 @@ namespace Jalium.UI.Markup;
 /// <summary>
 /// Runtime entry point for JALXAML hot reload patching.
 /// </summary>
-public static class HotReloadRuntime
+public static partial class HotReloadRuntime
 {
     private static readonly object SyncRoot = new();
     private static readonly Dictionary<string, List<WeakReference<FrameworkElement>>> ComponentsByClass = new(StringComparer.Ordinal);
@@ -25,11 +25,141 @@ public static class HotReloadRuntime
     // runtime-set values. ConditionalWeakTable keys weakly, so it never roots a component past its lifetime.
     private static readonly ConditionalWeakTable<DependencyObject, HashSet<DependencyProperty>> PatchBaseline = new();
 
+    private sealed record MarkupEvent(EventInfo Event, Delegate Handler);
+    private static readonly ConditionalWeakTable<object, List<MarkupEvent>> MarkupEvents = new();
+
+    internal static void RecordMarkupEvent(object instance, EventInfo info, Delegate handler)
+    {
+        if (instance is FrameworkElement or Application)
+            MarkupEvents.GetOrCreateValue(instance).Add(new(info, handler));
+    }
+
+    private static void PatchMarkupEvents(FrameworkElement target, FrameworkElement source, FrameworkElement owner)
+    {
+        // Nested controls can own their own handlers. Only change declarations made by this
+        // particular component. Programmatic subscriptions never enter this table.
+        MarkupEvents.TryGetValue(source, out var incoming);
+        UpdateMarkupEvents(target, incoming, owner);
+    }
+
+    private static void UpdateMarkupEvents(object target, IReadOnlyCollection<MarkupEvent>? incoming, object owner)
+    {
+        MarkupEvents.TryGetValue(target, out var current);
+        if (current == null && incoming == null) return;
+        var desired = incoming?.Where(e => ReferenceEquals(e.Handler.Target, owner)).ToArray() ?? [];
+        if (current != null)
+        {
+            foreach (var old in current.ToArray())
+            {
+                if (!ReferenceEquals(old.Handler.Target, owner) || desired.Contains(old)) continue;
+                old.Event.RemoveEventHandler(target, old.Handler);
+                current.Remove(old);
+            }
+        }
+        foreach (var item in desired)
+        {
+            if (current?.Contains(item) == true) continue;
+            item.Event.AddEventHandler(target, item.Handler);
+            RecordMarkupEvent(target, item.Event, item.Handler);
+        }
+    }
+
+    // Track entries installed by markup, including the initial load. Keys added by application
+    // code must survive reloading a dictionary, including its merged and themed sections.
+    private sealed record ResourceBaseline(Dictionary<object, object?> Values,
+        HashSet<ResourceDictionary> Merged, Dictionary<object, ResourceDictionary> Themes);
+    private static readonly ConditionalWeakTable<object, ResourceBaseline> ResourceBaselines = new();
+
+    internal static void RecordMarkupResource(object owner, object key, object? value)
+    {
+        var baseline = ResourceBaselines.GetValue(owner, static _ => new(new(), new(), new()));
+        baseline.Values[key] = value;
+    }
+
+    internal static void RecordMarkupDictionary(object owner, ResourceDictionary source)
+    {
+        var baseline = ResourceBaselines.GetValue(owner, static _ => new(new(), new(), new()));
+        foreach (DictionaryEntry entry in source)
+            baseline.Values[entry.Key] = entry.Value;
+        baseline.Merged.UnionWith(source.MergedDictionaries);
+        foreach (var pair in source.ThemeDictionaries)
+            baseline.Themes[pair.Key] = pair.Value;
+    }
+
+    private static void PatchLocalResources(FrameworkElement target, FrameworkElement source)
+    {
+        ResourceBaselines.TryGetValue(target, out var previous);
+        if (previous == null && !source.HasResources) return;
+        var incoming = source.Resources;
+        var current = target.Resources;
+        var declared = MergeResourceChanges(current, incoming, previous);
+        target.Resources = incoming;
+        RemapResourceOwner(target, current, incoming, previous);
+        ResourceBaselines.AddOrUpdate(target, declared);
+    }
+
+    private static ResourceBaseline MergeResourceChanges(ResourceDictionary current, ResourceDictionary incoming, ResourceBaseline? previous)
+    {
+        var declared = new ResourceBaseline(incoming.Keys.Cast<object>().ToDictionary(k => k, k => incoming[k]),
+            incoming.MergedDictionaries.ToHashSet(), new(incoming.ThemeDictionaries));
+
+        // A runtime replacement of a markup value must survive even if the incoming
+        // markup still declares the same key.
+        foreach (var key in current.Keys.Cast<object>())
+        {
+            var value = current[key];
+            if (previous != null && previous.Values.TryGetValue(key, out var old))
+            {
+                if (ReferenceEquals(old, value)) continue;
+            }
+            else if (declared.Values.ContainsKey(key)) continue;
+            incoming[key] = value;
+        }
+
+        // Merged dictionaries are searched in reverse order. Framework themes
+        // precede application markup, runtime overrides added after it stay last.
+        int insert = 0;
+        bool pastMarkup = false;
+        foreach (var dictionary in current.MergedDictionaries)
+        {
+            if (previous?.Merged.Contains(dictionary) == true)
+            {
+                pastMarkup = true;
+                continue;
+            }
+            if (declared.Merged.Contains(dictionary)) continue;
+            if (pastMarkup) incoming.MergedDictionaries.Add(dictionary);
+            else incoming.MergedDictionaries.Insert(insert++, dictionary);
+        }
+        foreach (var pair in current.ThemeDictionaries)
+        {
+            var old = previous?.Themes.GetValueOrDefault(pair.Key);
+            if (old != null ? old != pair.Value : !declared.Themes.ContainsKey(pair.Key))
+                incoming.ThemeDictionaries[pair.Key] = pair.Value;
+        }
+        return declared;
+    }
+
+    private sealed record ComponentOrigin(Uri? Uri, Assembly Source);
+    private static readonly ConditionalWeakTable<object, ComponentOrigin> ComponentOrigins = new();
+
+    internal static void RegisterComponent(object component, Uri? uri, Assembly? assembly)
+    {
+        if (component is Application or FrameworkElement)
+            ComponentOrigins.AddOrUpdate(component, new(uri, assembly ?? component.GetType().Assembly));
+        RegisterComponent(component);
+    }
+
+    internal static (Uri? Uri, Assembly Source) GetComponentOrigin(object owner)
+        => ComponentOrigins.TryGetValue(owner, out var origin)
+            ? (origin.Uri, origin.Source) : (null, owner.GetType().Assembly);
+
     public static void RegisterComponent(object component)
     {
         // Lazily start the IDE hot-reload pipe agent on the first component registration —
         // no-op unless the JALIUM_HOTRELOAD_PIPE environment variable was injected by the IDE.
         HotReloadAgent.EnsureStarted();
+        if (component is Application app) FinishApplicationLoad(app);
 
         if (component is not FrameworkElement element)
         {
@@ -75,45 +205,77 @@ public static class HotReloadRuntime
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(xClass);
         ArgumentException.ThrowIfNullOrWhiteSpace(content);
+        if (xClass == "!one.capabilities" && content is "local-resources-v1" or "dictionary-v1" or "application-v1")
+            return new HotReloadPatchResult(0, 0, 0, content);
+        if (xClass == "!one.dictionary" || xClass.StartsWith("!one.dictionary:", StringComparison.Ordinal))
+            return PatchDictionary(xClass, filePath, content);
 
-        // Parse once up-front purely to validate the payload (fail fast on a malformed patch / wrong
-        // root type before touching any live instance). NOT reused for patching — each instance
-        // re-parses below so element grafts stay per-instance and inline event handlers bind to each
-        // instance's own code-behind.
-        object firstParsed;
+        if (Application.Current is { } app && (app.GetType().FullName == xClass || xClass == "!one.application"))
+            return PatchApplication(app, filePath, content);
+        if (xClass == "!one.application") return new(0, 0, 0, "No active application.");
+
+        List<FrameworkElement> activeInstances = [];
+        lock (SyncRoot)
+        {
+            if (ComponentsByClass.TryGetValue(xClass, out var entries))
+            {
+                CleanupDeadEntries(entries);
+                foreach (var entry in entries)
+                    if (entry.TryGetTarget(out var element) && (element.CheckAccess() || HotReloadAgent.ApplyInlineForTests))
+                        activeInstances.Add(element);
+            }
+        }
+
+        // The editor reader tolerates an incomplete final tag while typing. A saved
+        // patch must nevertheless be a whole, single-root document before it can
+        // replace a live tree. Check syntax without constructing a shadow window.
         try
         {
-            firstParsed = XamlReader.Parse(content);
+            using var reader = JalxamlParser.CreateReader(content);
+            int depth = 0, roots = 0;
+            while (reader.Read())
+            {
+                if (reader.NodeType == System.Xml.XmlNodeType.Element)
+                {
+                    if (depth == 0)
+                    {
+                        roots++;
+                        string? declared = reader.GetAttribute("Class", "http://schemas.microsoft.com/winfx/2006/xaml") ??
+                            reader.GetAttribute("Class", "https://schemas.jalium.dev/jalxaml/markup");
+                        if (declared != null && declared != xClass)
+                            throw new XamlParseException($"Unexpected class '{declared}'.");
+                    }
+                    if (!reader.IsEmptyElement) depth++;
+                }
+                else if (reader.NodeType == System.Xml.XmlNodeType.EndElement) depth--;
+            }
+            if (roots != 1 || depth != 0 || !content.AsSpan().TrimEnd().EndsWith(">", StringComparison.Ordinal))
+                throw new XamlParseException("A single complete root element is required.");
         }
         catch (Exception ex)
         {
-            return new HotReloadPatchResult(0, 0, 1, $"Failed to parse JALXAML patch: {ex.Message}");
+            return new(0, 0, 1, $"Failed to parse JALXAML patch: {ex.Message}");
         }
-
-        if (firstParsed is not FrameworkElement)
-        {
-            return new HotReloadPatchResult(0, 0, 1, "JALXAML patch root is not a FrameworkElement.");
-        }
-
-        List<FrameworkElement> activeInstances;
-        lock (SyncRoot)
-        {
-            if (!ComponentsByClass.TryGetValue(xClass, out var entries))
-            {
-                return new HotReloadPatchResult(0, 0, 0, "No active instances for target x:Class.");
-            }
-
-            CleanupDeadEntries(entries);
-            activeInstances = entries
-                .Select(static wr => wr.TryGetTarget(out var target) ? target : null)
-                .Where(static target => target != null)
-                .Cast<FrameworkElement>()
-                .ToList();
-        }
-
         if (activeInstances.Count == 0)
+            return new(0, 0, 0, "No active instances for target x:Class.");
+
+        var sources = new List<FrameworkElement>(activeInstances.Count);
+        foreach (var target in activeInstances)
         {
-            return new HotReloadPatchResult(0, 0, 0, "No active instances for target x:Class.");
+            // Stage the whole broadcast before mutating the first window. Every view has
+            // its own assembly, base URI, namescope, handlers and freshly-built subtrees.
+            try
+            {
+                if (XamlReader.ParseForHotReload(content, target) is not FrameworkElement source ||
+                    !source.GetType().IsAssignableFrom(target.GetType()))
+                    return new(0, 0, 1, $"Incompatible root for '{target.GetType().FullName}'.");
+                ValidateNames(target, source);
+                sources.Add(source);
+            }
+            catch (Exception ex)
+            {
+                return new(0, 0, 1, $"Failed to parse JALXAML patch for '{target.GetType().FullName}': {ex.Message}");
+            }
         }
 
         var updated = 0;
@@ -125,26 +287,12 @@ public static class HotReloadRuntime
         for (var i = 0; i < activeInstances.Count; i++)
         {
             var targetRoot = activeInstances[i];
-
-            // Each instance gets its OWN fresh source tree: element grafts never move objects between
-            // live instances, and inline event handlers (Click=…) are wired to THIS instance's
-            // code-behind via ParseForHotReload, so grafted new elements stay interactive (gap B4).
-            FrameworkElement incomingRoot;
+            var incomingRoot = sources[i];
             try
             {
-                incomingRoot = (FrameworkElement)XamlReader.ParseForHotReload(content, targetRoot);
-            }
-            catch (Exception ex)
-            {
-                failed++;
-                failureMessages.Add($"ParseForHotReload failed for '{targetRoot.GetType().FullName}': {ex.Message}");
-                continue;
-            }
-
-            try
-            {
-                var counters = new PatchCounters();
+                var counters = new PatchCounters(targetRoot);
                 ApplyElementPatch(targetRoot, incomingRoot, counters);
+                RemapNames(targetRoot, incomingRoot, counters);
                 updated += counters.UpdatedElements;
                 fallback += counters.FallbackReplacements;
                 // Surface elements skipped as type-incompatible — otherwise an unpatched element
@@ -223,8 +371,13 @@ public static class HotReloadRuntime
             return;
         }
 
+        counters.Matched[source] = target;
+        PatchMarkupEvents(target, source, counters.Owner);
+        PatchLocalResources(target, source);
         CopyDependencyProperties(target, source);
         CopyClrProperties(target, source);
+        UpdateAttributeMetadata(target, source);
+        RemapStaticUses(target, source);
         counters.UpdatedElements++;
 
         if (target is Panel targetPanel && source is Panel sourcePanel)
@@ -424,13 +577,10 @@ public static class HotReloadRuntime
             var named = existingChildren.FirstOrDefault(candidate =>
                 !used.Contains(candidate)
                 && candidate is FrameworkElement candidateFe
-                && AreTypesCompatible(candidate.GetType(), sourceChild.GetType())
+                && candidate.GetType() == sourceChild.GetType()
                 && string.Equals(candidateFe.Name, sourceFe.Name, StringComparison.Ordinal));
 
-            if (named != null)
-            {
-                return named;
-            }
+            return named;
         }
 
         // Positional fallback for unnamed children. NOTE: reordering unnamed same-type siblings
@@ -439,7 +589,7 @@ public static class HotReloadRuntime
         if (indexHint >= 0 && indexHint < existingChildren.Count)
         {
             var indexed = existingChildren[indexHint];
-            if (!used.Contains(indexed) && AreTypesCompatible(indexed.GetType(), sourceChild.GetType()))
+            if (!used.Contains(indexed) && CanReuseChild(indexed, sourceChild))
             {
                 return indexed;
             }
@@ -547,13 +697,10 @@ public static class HotReloadRuntime
                 candidate != null
                 && !used.Contains(candidate)
                 && candidate is FrameworkElement candidateFe
-                && AreTypesCompatible(candidate.GetType(), sourceItem.GetType())
+                && candidate.GetType() == sourceItem.GetType()
                 && string.Equals(candidateFe.Name, sourceFe.Name, StringComparison.Ordinal));
 
-            if (named != null)
-            {
-                return named;
-            }
+            return named;
         }
 
         // Positional fallback for unnamed items. Same identity caveat as FindMatchingChild:
@@ -561,7 +708,7 @@ public static class HotReloadRuntime
         if (indexHint >= 0 && indexHint < existingItems.Count)
         {
             var indexed = existingItems[indexHint];
-            if (indexed != null && !used.Contains(indexed) && AreTypesCompatible(indexed.GetType(), sourceItem.GetType()))
+            if (indexed != null && !used.Contains(indexed) && CanReuseChild(indexed, sourceItem))
             {
                 return indexed;
             }
@@ -625,7 +772,7 @@ public static class HotReloadRuntime
         }
 
         if (targetContent is FrameworkElement targetFe && sourceElement is FrameworkElement sourceFe
-            && AreTypesCompatible(targetFe.GetType(), sourceFe.GetType()))
+            && CanReuseChild(targetFe, sourceFe))
         {
             ApplyElementPatch(targetFe, sourceFe, counters);
             return;
@@ -691,7 +838,7 @@ public static class HotReloadRuntime
 
         var targetChild = getChild(target);
         if (targetChild is FrameworkElement targetFe && sourceChild is FrameworkElement sourceFe
-            && AreTypesCompatible(targetFe.GetType(), sourceFe.GetType()))
+            && CanReuseChild(targetFe, sourceFe))
         {
             ApplyElementPatch(targetFe, sourceFe, counters);
             return;
@@ -784,7 +931,7 @@ public static class HotReloadRuntime
             // scalar properties — leave them to the dedicated child-patch handlers. Blindly SetValue'ing
             // them here would call AddVisualChild on an already-parented source element and throw,
             // which is what made every ContentControl/Viewbox root fall back to a full restart.
-            if (sourceValue is UIElement)
+            if (sourceValue is UIElement || IsSameLiteral(target, source, dp.Name))
             {
                 continue;
             }
@@ -810,7 +957,7 @@ public static class HotReloadRuntime
         foreach (var entry in source.GetLocalValueEntriesInternal())
         {
             var dp = entry.Key;
-            if (ownDependencyProperties.Contains(dp) || dp == FrameworkElement.NameProperty || dp.ReadOnly)
+            if (ownDependencyProperties.Contains(dp) || dp == FrameworkElement.NameProperty || dp == NameScope.NameScopeProperty || dp.ReadOnly)
             {
                 continue;
             }
@@ -839,7 +986,7 @@ public static class HotReloadRuntime
     {
         // The DPs this patch declared on the source: its locally-set values (incl. attached DPs) plus
         // any property carrying a {Binding}. Element-valued DPs are owned by the child-patch handlers.
-        var declared = new HashSet<DependencyProperty>();
+        var declared = AuthoredProperties(source);
         foreach (var entry in source.GetLocalValueEntriesInternal())
         {
             if (entry.Value is not UIElement)
@@ -856,11 +1003,13 @@ public static class HotReloadRuntime
             }
         }
 
-        if (PatchBaseline.TryGetValue(target, out var previouslyDeclared))
+        if (!PatchBaseline.TryGetValue(target, out var previouslyDeclared))
+            previouslyDeclared = AuthoredProperties(target);
+        if (previouslyDeclared.Count > 0)
         {
             foreach (var dp in previouslyDeclared)
             {
-                if (declared.Contains(dp) || dp == FrameworkElement.NameProperty || dp.ReadOnly)
+                if (declared.Contains(dp) || dp == FrameworkElement.NameProperty || dp == NameScope.NameScopeProperty || dp.ReadOnly)
                 {
                     continue;
                 }
@@ -957,7 +1106,8 @@ public static class HotReloadRuntime
                 continue;
             }
 
-            if (dpBackedNames.Contains(property.Name))
+            if (dpBackedNames.Contains(property.Name) || target is DependencyObject oldElement &&
+                source is DependencyObject newElement && IsSameLiteral(oldElement, newElement, property.Name))
             {
                 continue;
             }
@@ -1020,8 +1170,10 @@ public static class HotReloadRuntime
                || targetType.IsAssignableFrom(sourceType);
     }
 
-    private sealed class PatchCounters
+    private sealed class PatchCounters(FrameworkElement owner)
     {
+        public FrameworkElement Owner { get; } = owner;
+        public Dictionary<object, object> Matched { get; } = new(ReferenceEqualityComparer.Instance);
         public int UpdatedElements;
         public int FallbackReplacements;
         public int FailedElements;

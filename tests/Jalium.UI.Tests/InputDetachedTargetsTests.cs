@@ -2,6 +2,7 @@ using System.Reflection;
 using Jalium.UI;
 using Jalium.UI.Controls;
 using Jalium.UI.Input;
+using Jalium.UI.Input.StylusPlugIns;
 using Jalium.UI.Media;
 using Jalium.UI.Threading;
 
@@ -10,6 +11,229 @@ namespace Jalium.UI.Tests;
 [Collection("Application")]
 public sealed class InputDetachedTargetsTests
 {
+    [Theory]
+    [InlineData("up")]
+    [InlineData("cancel")]
+    [InlineData("drag")]
+    public void HandledTouch_CancelsDelayedHoldTooltip(string end)
+    {
+        ResetInputState();
+        ToolTipService.Cleanup();
+        var (root, leaf) = CreateTree();
+        Window window = CreateWindow(root);
+        try
+        {
+            int opening = 0, closing = 0;
+            leaf.ToolTip = new ToolTip { InitialShowDelay = 60_000, Content = "Hold" };
+            leaf.ToolTipOpening += (_, _) => opening++;
+            leaf.ToolTipClosing += (_, _) => closing++;
+            // Buttons can claim the touch. There will be no promoted MouseLeave.
+            TouchEventHandler claim = (_, e) => e.Handled = true;
+            leaf.AddHandler(UIElement.TouchDownEvent, claim);
+            leaf.AddHandler(UIElement.TouchMoveEvent, claim);
+            leaf.AddHandler(UIElement.TouchUpEvent, claim);
+            var dispatcher = GetInputDispatcher(window);
+            var down = CreateTouchInput(0, new Point(10, 10), inContact: true);
+            dispatcher.HandlePointerInput(down, isDown: true, isUp: false, timestamp: 70);
+            Assert.Equal(1, opening);
+            dispatcher.HandlePointerInput(down, isDown: false, isUp: false, timestamp: 75);
+            Assert.Equal(0, closing);
+            if (end == "drag")
+            {
+                var moved = CreateTouchInput(0, new Point(47, 10), inContact: true);
+                dispatcher.HandlePointerInput(moved, isDown: false, isUp: false, timestamp: 80);
+                Assert.Equal(1, closing);
+            }
+            if (end == "cancel")
+                dispatcher.HandlePointerCancel(down, 90);
+            else
+            {
+                var up = CreateTouchInput(0, down.Position, inContact: false) with { IsInRange = false };
+                dispatcher.HandlePointerInput(up, isDown: false, isUp: true, timestamp: 90);
+            }
+            window.Dispatcher.ProcessQueue();
+            Assert.Equal(1, closing);
+        }
+        finally
+        {
+            ToolTipService.Cleanup();
+            window.Close();
+            ResetInputState();
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, false)]
+    public void PrimaryTouchUp_RetiresPromotedMouseWhenFingerLeavesRange(bool inRange, bool handled, bool cancel)
+    {
+        ResetInputState();
+        var (root, leaf) = CreateTree();
+        Window window = CreateWindow(root);
+        try
+        {
+            WindowInputDispatcher dispatcher = GetInputDispatcher(window);
+            int leaves = 0, releases = 0;
+            leaf.MouseLeave += (_, _) => leaves++;
+            leaf.AddHandler(UIElement.MouseUpEvent, new MouseButtonEventHandler((_, _) => releases++), true);
+            leaf.AddHandler(UIElement.PreviewTouchUpEvent, new TouchEventHandler((_, args) =>
+            {
+                args.Handled = handled;
+                args.Cancel = cancel;
+            }));
+            var down = CreateTouchInput(0, new Point(10, 10), inContact: true);
+            dispatcher.HandlePointerInput(down, isDown: true, isUp: false, timestamp: 70);
+            Assert.True(leaf.IsMouseOver);
+            Assert.Equal(MouseButtonState.Pressed, Mouse.LeftButton);
+
+            var up = CreateTouchInput(0, down.Position, inContact: false) with { IsInRange = inRange };
+            dispatcher.HandlePointerInput(up, isDown: false, isUp: true, timestamp: 71);
+            Assert.Equal(handled || cancel ? 0 : 1, releases);
+            Assert.Equal(MouseButtonState.Released, Mouse.LeftButton);
+            Assert.Equal(inRange, leaf.IsMouseOver);
+            Assert.Equal(inRange ? 0 : 1, leaves);
+            if (!inRange)
+            {
+                Assert.Null(dispatcher.LastMouseOverElement);
+                Assert.Null(Mouse.DirectlyOver);
+                // Stylus plug-ins retire their processed packets one turn later.
+                window.Dispatcher.ProcessQueue();
+                Assert.False(dispatcher.HasInputStateInSubtree(root));
+            }
+        }
+        finally
+        {
+            window.Close();
+            ResetInputState();
+        }
+    }
+
+    [Fact]
+    public void PrimaryTouchUp_AfterPhysicalMouseDownDoesNotReleaseNewPress()
+    {
+        ResetInputState();
+        var (root, leaf) = CreateTree();
+        Window window = CreateWindow(root);
+        try
+        {
+            WindowInputDispatcher dispatcher = GetInputDispatcher(window);
+            var down = CreateTouchInput(0, new Point(10, 10), inContact: true);
+            dispatcher.HandlePointerInput(down, isDown: true, isUp: false, timestamp: 70);
+            int releases = 0;
+            leaf.AddHandler(UIElement.MouseUpEvent, new MouseButtonEventHandler((_, _) => releases++), true);
+            dispatcher.HandleMouseDown(MouseButton.Left, down.Position, PressedButtons, ModifierKeys.None, 1, 71);
+            var up = CreateTouchInput(0, down.Position, inContact: false) with { IsInRange = false };
+            dispatcher.HandlePointerInput(up, isDown: false, isUp: true, timestamp: 72);
+            Assert.Equal(0, releases);
+            Assert.True(leaf.IsMouseOver);
+            Assert.Equal(MouseButtonState.Pressed, Mouse.LeftButton);
+            dispatcher.HandleMouseUp(MouseButton.Left, down.Position, MouseButtonStates.AllReleased, ModifierKeys.None, 73);
+            Assert.Equal(1, releases);
+            Assert.Equal(MouseButtonState.Released, Mouse.LeftButton);
+        }
+        finally
+        {
+            window.Close();
+            ResetInputState();
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void TouchPromotion_ReleasesStylusHoverAfterContact(bool cancel, bool realTime)
+    {
+        ResetInputState();
+        var (root, leaf) = CreateTree();
+        Window window = CreateWindow(root);
+        try
+        {
+            const uint id = 707;
+            WindowInputDispatcher dispatcher = GetInputDispatcher(window);
+            if (realTime)
+                leaf.GetStylusPlugIns(createIfMissing: true)!.Add(new BackgroundPlugIn());
+
+            IInputElement? upTarget = null;
+            leaf.AddHandler(UIElement.StylusUpEvent,
+                new StylusEventHandler((_, e) => upTarget = e.StylusDevice.DirectlyOver));
+            Assert.True(leaf.CaptureMouse());
+            var down = CreateTouchInput(id, new Point(10, 10), inContact: true);
+            dispatcher.HandlePointerInput(down, isDown: true, isUp: false, timestamp: 70);
+            leaf.ReleaseMouseCapture();
+            Assert.Same(leaf, dispatcher.ActiveStylusDevices[id].DirectlyOver);
+            if (cancel)
+            {
+                dispatcher.HandlePointerCancel(down, timestamp: 71);
+                Assert.Equal(MouseButtonState.Released, Mouse.LeftButton);
+                Assert.False(dispatcher.HasInputStateInSubtree(root));
+            }
+            else
+            {
+                var up = CreateTouchInput(id, new Point(10, 10), inContact: false);
+                dispatcher.HandlePointerInput(up, isDown: false, isUp: true, timestamp: 71);
+                Assert.True(SpinWait.SpinUntil(() =>
+                {
+                    window.Dispatcher.ProcessQueue();
+                    return upTarget != null;
+                }, TimeSpan.FromSeconds(3)));
+                Assert.Same(leaf, upTarget);
+            }
+            Assert.False(dispatcher.ActiveStylusDevices.ContainsKey(id));
+            Assert.False(leaf.IsStylusDirectlyOver);
+            Assert.False(window.IsStylusOver);
+        }
+        finally
+        {
+            window.Close();
+            ResetInputState();
+        }
+    }
+
+    [Fact]
+    public void TouchPromotion_DoesNotStealAnotherWindowsPenCapture()
+    {
+        ResetInputState();
+        var (root, leaf) = CreateTree();
+        Window window = CreateWindow(root);
+        var (otherRoot, penTarget) = CreateTree();
+        Window other = CreateWindow(otherRoot);
+        try
+        {
+            var pen = new StylusDevice(710) { DirectlyOver = penTarget };
+            Tablet.CurrentStylusDevice = pen;
+            Assert.True(pen.Capture(penTarget));
+            WindowInputDispatcher dispatcher = GetInputDispatcher(window);
+            foreach (uint id in new uint[] { 708, 709 })
+            {
+                Assert.True(leaf.CaptureMouse());
+                var down = CreateTouchInput(id, new Point(10, 10), inContact: true);
+                dispatcher.HandlePointerInput(down, isDown: true, isUp: false, timestamp: 70);
+                leaf.ReleaseMouseCapture();
+                Assert.Same(leaf, dispatcher.ActiveStylusDevices[id].DirectlyOver);
+                Assert.True(penTarget.IsStylusDirectlyOver);
+                Assert.True(penTarget.IsStylusCaptured);
+            }
+            window.Content = null;
+            Assert.False(leaf.IsStylusDirectlyOver);
+            Assert.True(penTarget.IsStylusDirectlyOver);
+            Assert.True(penTarget.IsStylusCaptured);
+        }
+        finally
+        {
+            window.Close();
+            other.Close();
+            ResetInputState();
+        }
+    }
+
+    private sealed class BackgroundPlugIn : StylusPlugIn
+    {
+        public BackgroundPlugIn() => IsRealTimeCapable = true;
+    }
+
     [Fact]
     public void ReplacingContent_ReleasesDetachedHoverPressedCaptureAndPointerState()
     {
@@ -133,7 +357,7 @@ public sealed class InputDetachedTargetsTests
     }
 
     [Fact]
-    public void ReplacingContent_AfterPointerCancel_CleansStaleTouchOverWithoutSecondCancel()
+    public void PointerCancel_ClearsTouchImmediatelyAndDoesNotCancelAgainOnReplacement()
     {
         ResetInputState();
         Window? window = null;
@@ -167,6 +391,10 @@ public sealed class InputDetachedTargetsTests
 
             Assert.Equal(1, pointerCancelCount);
             Assert.Null(Touch.GetDevice(unchecked((int)PointerId)));
+            Assert.Equal(1, touchLeaveCount);
+            Assert.False(oldLeaf.AreAnyTouchesDirectlyOver);
+            Assert.False(window.AreAnyTouchesOver);
+            Assert.False(dispatcher.HasInputStateInSubtree(oldRoot));
 
             window.Content = newRoot;
 
@@ -180,6 +408,46 @@ public sealed class InputDetachedTargetsTests
         finally
         {
             window?.Close();
+            ResetInputState();
+        }
+    }
+
+    [Fact]
+    public void PointerCancel_LostCaptureCanStartAnotherTouchWithTheSameId()
+    {
+        ResetInputState();
+        var (root, leaf) = CreateTree();
+        Window window = CreateWindow(root);
+        try
+        {
+            const uint id = 0;
+            WindowInputDispatcher dispatcher = GetInputDispatcher(window);
+            var down = CreateTouchInput(id, new Point(10, 10), inContact: true);
+            leaf.AddHandler(UIElement.PreviewTouchDownEvent,
+                new TouchEventHandler((_, e) => e.Handled = true));
+            void StartContact()
+            {
+                Assert.True(leaf.CaptureMouse());
+                dispatcher.HandlePointerInput(down, isDown: true, isUp: false, timestamp: 70);
+                leaf.ReleaseMouseCapture();
+            }
+
+            StartContact();
+            TouchDevice first = Assert.Single(leaf.TouchesDirectlyOver);
+            Assert.True(leaf.CaptureTouch(first));
+            leaf.AddHandler(UIElement.LostTouchCaptureEvent, new TouchEventHandler((_, _) => StartContact()));
+            dispatcher.HandlePointerCancel(down, timestamp: 71);
+            var next = Assert.Single(leaf.TouchesDirectlyOver);
+            Assert.NotSame(first, next);
+            Assert.Same(next, Touch.GetDevice((int)id));
+            Assert.Same(leaf, dispatcher.ActivePointerTargets[id]);
+            dispatcher.HandlePointerCancel(down, timestamp: 72);
+            Assert.Empty(leaf.TouchesDirectlyOver);
+            Assert.False(dispatcher.HasInputStateInSubtree(root));
+        }
+        finally
+        {
+            window.Close();
             ResetInputState();
         }
     }
@@ -693,6 +961,10 @@ public sealed class InputDetachedTargetsTests
             Height = 90,
             Content = content,
         };
+        // A macOS window starts collapsed. Make the test tree eligible for
+        // hit testing and capture without opening a native window.
+        if (OperatingSystem.IsMacOS())
+            InvokeWindowMethod(window, "SetMacOSVisibilityForDisplay", Visibility.Visible);
         Layout(window);
         return window;
     }
@@ -722,13 +994,13 @@ public sealed class InputDetachedTargetsTests
         return (T)field.GetValue(window)!;
     }
 
-    private static void InvokeWindowMethod(Window window, string name)
+    private static void InvokeWindowMethod(Window window, string name, params object[] arguments)
     {
         MethodInfo method = typeof(Window).GetMethod(
             name,
             BindingFlags.Instance | BindingFlags.NonPublic)
             ?? throw new InvalidOperationException($"Window method '{name}' was not found.");
-        method.Invoke(window, null);
+        method.Invoke(window, arguments);
     }
 
     private static void ResetInputState()

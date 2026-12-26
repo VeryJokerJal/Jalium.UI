@@ -57,8 +57,17 @@ internal sealed class JaliumInputConnection : BaseInputConnection
     private int SelMin => Math.Min(_selStart, _selEnd);
     private int SelMax => Math.Max(_selStart, _selEnd);
 
+    public override void CloseConnection()
+    {
+        // Let the system finish composition while this editor is still
+        // current. Closing an older connection cannot retire a newer one.
+        try { base.CloseConnection(); }
+        finally { _owner.Release(this); }
+    }
+
     public override bool SetComposingText(Java.Lang.ICharSequence? text, int newCursorPosition)
     {
+        if (!_owner.IsCurrent(this)) return false;
         string ins = text?.ToString() ?? string.Empty;
         int start = _composingStart >= 0 ? _composingStart : SelMin;
         int end = _composingStart >= 0 ? _composingEnd : SelMax;
@@ -78,6 +87,7 @@ internal sealed class JaliumInputConnection : BaseInputConnection
 
     public override bool CommitText(Java.Lang.ICharSequence? text, int newCursorPosition)
     {
+        if (!_owner.IsCurrent(this)) return false;
         string ins = text?.ToString() ?? string.Empty;
         int start = _composingStart >= 0 ? _composingStart : SelMin;
         int end = _composingStart >= 0 ? _composingEnd : SelMax;
@@ -97,6 +107,7 @@ internal sealed class JaliumInputConnection : BaseInputConnection
 
     public override bool FinishComposingText()
     {
+        if (!_owner.IsCurrent(this)) return false;
         _composingStart = -1;
         _composingEnd = -1;
         AndroidActivityBridge.InjectImeFinishComposing();
@@ -105,6 +116,7 @@ internal sealed class JaliumInputConnection : BaseInputConnection
 
     public override bool DeleteSurroundingText(int beforeLength, int afterLength)
     {
+        if (!_owner.IsCurrent(this)) return false;
         // Match the editor's collapsed-caret-only delete policy: with an active
         // selection the managed side keeps the selection (it deletes via key
         // events), so mutating the mirror here would desync it from the editor.
@@ -134,6 +146,7 @@ internal sealed class JaliumInputConnection : BaseInputConnection
 
     public override bool SendKeyEvent(KeyEvent? e)
     {
+        if (!_owner.IsCurrent(this)) return false;
         if (e == null)
             return true;
 
@@ -162,6 +175,7 @@ internal sealed class JaliumInputConnection : BaseInputConnection
 
     public override bool SetSelection(int start, int end)
     {
+        if (!_owner.IsCurrent(this)) return false;
         _selStart = Clamp(start, _text.Length);
         _selEnd = Clamp(end, _text.Length);
         return true;
@@ -169,6 +183,7 @@ internal sealed class JaliumInputConnection : BaseInputConnection
 
     public override bool SetComposingRegion(int start, int end)
     {
+        if (!_owner.IsCurrent(this)) return false;
         _composingStart = Clamp(Math.Min(start, end), _text.Length);
         _composingEnd = Clamp(Math.Max(start, end), _text.Length);
         return true;
@@ -176,12 +191,14 @@ internal sealed class JaliumInputConnection : BaseInputConnection
 
     public override bool PerformEditorAction([GeneratedEnum] ImeAction actionCode)
     {
+        if (!_owner.IsCurrent(this)) return false;
         _owner.PerformImeAction(actionCode);
         return true;
     }
 
     public override Java.Lang.ICharSequence? GetTextBeforeCursorFormatted(int length, [GeneratedEnum] GetTextFlags flags)
     {
+        if (!_owner.IsCurrent(this)) return null;
         int selMin = SelMin;
         int start = Math.Max(0, selMin - Math.Max(0, length));
         return new Java.Lang.String(_text.ToString(start, selMin - start));
@@ -189,6 +206,7 @@ internal sealed class JaliumInputConnection : BaseInputConnection
 
     public override Java.Lang.ICharSequence? GetTextAfterCursorFormatted(int length, [GeneratedEnum] GetTextFlags flags)
     {
+        if (!_owner.IsCurrent(this)) return null;
         int selMax = SelMax;
         // Clamp the request to available length before adding, so a very large
         // `length` cannot overflow selMax + length into a negative substring.
@@ -198,6 +216,7 @@ internal sealed class JaliumInputConnection : BaseInputConnection
 
     public override Java.Lang.ICharSequence? GetSelectedTextFormatted([GeneratedEnum] GetTextFlags flags)
     {
+        if (!_owner.IsCurrent(this)) return null;
         if (SelMax <= SelMin)
             return null;
         return new Java.Lang.String(_text.ToString(SelMin, SelMax - SelMin));
@@ -205,6 +224,7 @@ internal sealed class JaliumInputConnection : BaseInputConnection
 
     public override ExtractedText? GetExtractedText(ExtractedTextRequest? request, [GeneratedEnum] GetTextFlags flags)
     {
+        if (!_owner.IsCurrent(this)) return null;
         return new ExtractedText
         {
             Text = new Java.Lang.String(_text.ToString()),

@@ -62,6 +62,7 @@ public abstract partial class CompositionTarget
                 _macOSFrameTimer = null;
                 _frameTimer?.Dispose();
                 _frameTimer = null;
+                _fallbackFrameTimer = null;
                 _macOSFrameTimerRate = 0;
                 return;
             }
@@ -71,14 +72,21 @@ public abstract partial class CompositionTarget
                 if (_macOSFrameTimerRate != 0)
                 {
                     _macOSFrameTimer?.Disarm();
-                    _frameTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+                    DisarmFallbackTimerLocked();
                     _macOSFrameTimerRate = 0;
                 }
 
                 return;
             }
 
-            int rate = _refreshRate;
+            int rate = TargetFrameRate;
+            if (_frameTimer is not null)
+            {
+                ArmFallbackTimerLocked(reset: _macOSFrameTimerRate != rate);
+                _macOSFrameTimerRate = rate;
+                return;
+            }
+
             // The display link stays attached to the screen that created it,
             // including when the next screen reports the same refresh rate.
             if (_macOSFrameTimerRate == rate && (!displayChanged || _macOSFrameTimer is null))
@@ -103,11 +111,10 @@ public abstract partial class CompositionTarget
                     System.Diagnostics.Debug.WriteLine($"Unable to start the macOS display link: {ex}");
                     _macOSFrameTimer?.Dispose();
                     _macOSFrameTimer = null;
-                    _frameTimer = new Timer(static _ => OnMacOSFrameTick());
+                    StartFallbackTimerLocked();
                 }
             }
 
-            _frameTimer?.Change(FrameIntervalMs, FrameIntervalMs);
             _macOSFrameTimerRate = rate;
         }
     }

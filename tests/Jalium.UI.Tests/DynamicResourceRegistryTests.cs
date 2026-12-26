@@ -56,6 +56,70 @@ public sealed class DynamicResourceRegistryTests
         }
     }
 
+    private static readonly DependencyProperty[] SnapshotProperties = Enumerable.Range(0, 13)
+        .Select(i => DependencyProperty.Register(
+            "SnapshotValue" + i, typeof(object), typeof(RegistryProbe), new PropertyMetadata(null)))
+        .ToArray();
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(12)]
+    public void RefreshElement_AllowsSubscriptionChangesAndNestedRefresh(int count)
+    {
+        var target = new RegistryProbe();
+        var keys = Enumerable.Range(0, count).Select(_ => new object()).ToArray();
+        var replacement = new object();
+        var extra = new object();
+        var initialValue = new object();
+        var updatedValue = new object();
+        var originalLookup = ResourceLookup.ApplicationResourceLookup;
+        bool refreshing = false;
+        bool nested = false;
+        ResourceLookup.ApplicationResourceLookup = key =>
+        {
+            if (ReferenceEquals(key, replacement) || ReferenceEquals(key, extra))
+                return key;
+            if (Array.IndexOf(keys, key) < 0)
+                return originalLookup?.Invoke(key);
+
+            if (refreshing && !nested && ReferenceEquals(key, keys[0]))
+            {
+                nested = true;
+                DynamicResourceBindingOperations.SetDynamicResource(target, SnapshotProperties[0], replacement);
+                DynamicResourceBindingOperations.SetDynamicResource(target, SnapshotProperties[count], extra);
+                DynamicResourceBindingOperations.RefreshElement(target);
+            }
+
+            return refreshing ? updatedValue : initialValue;
+        };
+
+        try
+        {
+            ResourceLookup.InvalidateResourceCache();
+            for (int i = 0; i < count; i++)
+                DynamicResourceBindingOperations.SetDynamicResource(target, SnapshotProperties[i], keys[i]);
+
+            refreshing = true;
+            ResourceLookup.InvalidateResourceCache();
+            DynamicResourceBindingOperations.RefreshElement(target);
+
+            Assert.True(nested);
+            Assert.Same(replacement, target.GetValue(SnapshotProperties[0]));
+            Assert.Same(extra, target.GetValue(SnapshotProperties[count]));
+            for (int i = 1; i < count; i++)
+                Assert.Same(updatedValue, target.GetValue(SnapshotProperties[i]));
+        }
+        finally
+        {
+            ResourceLookup.ApplicationResourceLookup = originalLookup;
+            for (int i = 0; i <= count; i++)
+                DynamicResourceBindingOperations.ClearDynamicResource(target, SnapshotProperties[i]);
+            ResourceLookup.InvalidateResourceCache();
+        }
+    }
+
     [Fact]
     public void Registry_DeduplicatesTargetAndUnregistersLastProperty()
     {

@@ -1,4 +1,5 @@
 #include "vulkan_resources.h"
+#include "vulkan_host_memory.h"
 #include "vulkan_ink_layer.h"
 #include "vulkan_capabilities.h"
 #include "vulkan_video_format.h"
@@ -1022,7 +1023,8 @@ std::shared_ptr<std::vector<uint8_t>> VulkanImportedVideoSurface::ReadbackPixels
     }
     ReleaseForFrame();
     auto pixels = std::make_shared<std::vector<uint8_t>>(packed.packedBytes);
-    if (!ok(MapMemory(context.device, bufferMemory, 0, packed.packedBytes, 0, &mapped))) return {};
+    if (!ok(vulkan_memory::MapHostBuffer(MapMemory, UnmapMemory,
+            context.device, bufferMemory, packed.packedBytes, &mapped))) return {};
     const auto* rgba = static_cast<const uint8_t*>(mapped);
     for (size_t i = 0; i < packed.packedBytes; i += 4) {
         (*pixels)[i] = rgba[i + 2]; (*pixels)[i + 1] = rgba[i + 1];

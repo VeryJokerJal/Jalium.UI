@@ -87,6 +87,9 @@ internal static class CssEvaluationScheduler
     private static SubtreeWalk? t_subtreeWalk;
 
     [ThreadStatic]
+    private static SubtreeWalk? t_spareWalk;
+
+    [ThreadStatic]
     private static PendingEvaluation? t_pendingEvaluation;
 
     private static readonly ConditionalWeakTable<Dispatcher, DispatcherState> s_states = new();
@@ -213,10 +216,26 @@ internal static class CssEvaluationScheduler
     }
 
     internal static void EvaluateSubtree(CssNode root)
+        => VisitSubtree(root, CssEngine.EvaluateElement);
+
+    internal static void VisitStyleSheets(CssNode root, Action<CssStyleSheetCollection> visit)
+    {
+        if (CssEngine.ApplicationStyleSheetsProvider?.Invoke() is { } application) visit(application);
+        VisitSubtree(root, node =>
+        {
+            if (node.CssRuntimeState?.ScopedStyleSheets is { } sheets) visit(sheets);
+        });
+    }
+
+    // Both rule evaluation and document-wide lookups require document order,
+    // including duplicate suppression across authored, logical and visual children.
+    internal static void VisitSubtree(CssNode root, Action<CssNode> visit)
     {
         var walk = t_subtreeWalk ?? new SubtreeWalk();
-        // Evaluation can invoke application callbacks that start another walk.
-        t_subtreeWalk = null;
+        // First use of a document rule can scan style sheets inside evaluation.
+        // A nested walk must never share the active traversal's visited set.
+        t_subtreeWalk = t_spareWalk;
+        t_spareWalk = null;
         try
         {
             walk.Pending.Push(root);
@@ -225,7 +244,7 @@ internal static class CssEvaluationScheduler
                 if (!walk.Visited.Add(node))
                     continue;
 
-                CssEngine.EvaluateElement(node);
+                visit(node);
                 walk.Children.Clear();
                 foreach (var child in node.EnumerateChildren(walk.SiblingIdentities))
                     walk.Children.Add(child);
@@ -245,7 +264,10 @@ internal static class CssEvaluationScheduler
                 walk.Pending.EnsureCapacity(0) <= MaxReusableWalkCapacity &&
                 walk.Children.Capacity <= MaxReusableWalkCapacity &&
                 walk.SiblingIdentities.EnsureCapacity(0) <= MaxReusableWalkCapacity)
+            {
+                t_spareWalk = t_subtreeWalk;
                 t_subtreeWalk = walk;
+            }
         }
     }
 }

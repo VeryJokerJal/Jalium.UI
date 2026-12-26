@@ -1,4 +1,5 @@
 #include "font_face.h"
+#include "font_file_bytes.h"
 #include "opentype_cmap.h"
 #include "glyf_outline.h"
 #include "cff_charstring.h"
@@ -28,10 +29,16 @@ std::unique_ptr<FontFace> FontFace::Parse(std::vector<uint8_t> bytes, int faceIn
 }
 
 std::unique_ptr<FontFace> FontFace::Parse(std::shared_ptr<const std::vector<uint8_t>> bytes, int faceIndex) {
-    if (!bytes || bytes->size() < 12 ||
-        bytes->size() > kMaxFontFileBytes) {
+    if (!bytes || bytes->size() < 12 || bytes->size() > kMaxFontFileBytes) return nullptr;
+    try {
+        return ParseShared(std::make_shared<FontFileBytes>(bytes), faceIndex);
+    } catch (const std::exception&) {
         return nullptr;
     }
+}
+
+std::unique_ptr<FontFace> FontFace::ParseShared(std::shared_ptr<const FontFileBytes> bytes, int faceIndex) {
+    if (!bytes || !bytes->data || bytes->size < 12 || bytes->size > kMaxFontFileBytes) return nullptr;
     try {
         auto face = std::unique_ptr<FontFace>(new FontFace());
         face->bytes_ = std::move(bytes);
@@ -46,9 +53,12 @@ std::unique_ptr<FontFace> FontFace::Parse(std::shared_ptr<const std::vector<uint
 
 FontFace::~FontFace() = default;
 
+const uint8_t* FontFace::RawData() const noexcept { return bytes_->data.get(); }
+size_t FontFace::RawSize() const noexcept { return bytes_->size; }
+
 bool FontFace::ParseInternal(int faceIndex) {
     faceIndex_ = faceIndex;
-    ByteReader file(bytes_->data(), bytes_->size());
+    ByteReader file(RawData(), RawSize());
     if (!tables_.Parse(file, faceIndex)) return false;
 
     ByteReader head = tables_.Table(font::kTag_head);
@@ -83,14 +93,27 @@ bool FontFace::ParseInternal(int faceIndex) {
         ByteReader locaT = tables_.Table(font::kTag_loca);
         auto g = std::make_unique<font::GlyfOutlineSource>();
         if (g->Init(glyfT, locaT, indexToLocFormat_, numGlyphs_)) glyf_ = std::move(g);
-    } else if (tables_.outlineFormat == font::OutlineFormat::CFF) {
-        ByteReader cffT = tables_.Table(font::kTag_CFF);
-        auto p = std::make_unique<font::CffFontProgram>();
-        if (p->Parse(cffT, numGlyphs_)) cff_ = std::move(p);
-    } else if (tables_.outlineFormat == font::OutlineFormat::CFF2) {
-        ByteReader cff2T = tables_.Table(font::kTag_CFF2);
-        auto p = std::make_unique<font::CffFontProgram>();
-        if (p->Parse(cff2T, numGlyphs_, /*isCff2*/ true)) cff_ = std::move(p);
+    } else if (tables_.outlineFormat == font::OutlineFormat::CFF ||
+               tables_.outlineFormat == font::OutlineFormat::CFF2) {
+        const bool cff2 = tables_.outlineFormat == font::OutlineFormat::CFF2;
+        const ByteReader table = tables_.Table(cff2 ? font::kTag_CFF2 : font::kTag_CFF);
+#if defined(__ANDROID__)
+        // NotoSansCJK TTC members can share the same large CFF table while
+        // keeping different cmaps and metrics. Serialize only initial parsing
+        // in this file. Glyph interpretation reads immutable data lock-free.
+        std::lock_guard<std::mutex> lock(bytes_->cffMutex);
+        auto cached = bytes_->lastCff.lock();
+        if (cached && cached->Matches(table, numGlyphs_, cff2)) cff_ = std::move(cached);
+#endif
+        if (!cff_) {
+            auto program = std::make_shared<font::CffFontProgram>();
+            if (program->Parse(table, numGlyphs_, cff2)) {
+                cff_ = std::move(program);
+#if defined(__ANDROID__)
+                bytes_->lastCff = cff_;
+#endif
+            }
+        }
     }
 
     // A face with no outline source and no color-bitmap tables can never draw

@@ -6,6 +6,16 @@
         <DataTemplate x:Key="data">
             <Border x:Name="DataRoot" Background="{StaticResource LifetimeBrush}" />
         </DataTemplate>
+        <DataTemplate x:Key="section">
+            <StackPanel x:Name="SectionContainer">
+                @section TemplateLifetimeSample {
+                    <Border Background="{StaticResource LifetimeBrush}">
+                        <TextBlock x:Name="SectionCaption" Text="Content" />
+                    </Border>
+                }
+                @RenderSection("TemplateLifetimeSample")
+            </StackPanel>
+        </DataTemplate>
         <ControlTemplate x:Key="control" TargetType="Button">
             <Border x:Name="ControlRoot" Background="{StaticResource LifetimeBrush}" />
         </ControlTemplate>

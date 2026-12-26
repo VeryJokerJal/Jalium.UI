@@ -32,6 +32,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <string_view>
 
@@ -70,7 +71,7 @@ using Microsoft::WRL::ComPtr;
 #endif
 
 #ifdef __ANDROID__
-#include <android/native_window.h>
+#include "software_android_present.h"
 #include <android/hardware_buffer.h>
 #include <android/log.h>
 #define LOGI_SW(...) __android_log_print(ANDROID_LOG_INFO, "JaliumSoftware", __VA_ARGS__)
@@ -182,6 +183,27 @@ static void ReleaseSoftwareResourceCache(size_t bytes)
 {
     if (bytes > 0)
         gSoftwareResourceCacheBytes.fetch_sub(bytes, std::memory_order_relaxed);
+}
+
+// A completed raster belongs to the current draw. Retaining it for a later
+// draw is optional: a full cache must not trigger a second sampling pass.
+template <typename Raster>
+static void TryCacheSoftwareRaster(
+    std::vector<std::shared_ptr<Raster>>& cache, size_t& cachedBytes,
+    const std::shared_ptr<Raster>& raster, bool trackGlobalCache = true)
+{
+    // Grow the vector before charging either budget.
+    try {
+        cache.push_back(raster);
+    } catch (const std::bad_alloc&) {
+        return;
+    }
+    const size_t bytes = raster->pixels.size();
+    if (trackGlobalCache && !TryReserveSoftwareResourceCache(bytes)) {
+        cache.pop_back();
+        return;
+    }
+    cachedBytes += bytes;
 }
 
 static size_t SoftwareResourceCacheBytes()
@@ -624,6 +646,15 @@ public:
         float innerBottomRight, float innerBottomLeft,
         bool stroke)
     {
+        constexpr size_t kBudget = 8u * 1024u * 1024u;
+        constexpr size_t kMaxMasks = 128;
+        // The cache builds the entire shape even if just a sliver is visible.
+        // Fall back to clipped scanlines before reserving an oversized mask.
+        if (width <= 0 || height <= 0 || !(innerOffset >= 0.f) ||
+            !std::isfinite(shapeWidth) || !std::isfinite(shapeHeight) ||
+            static_cast<size_t>(height) > (kBudget - sizeof(Mask)) / (8 * sizeof(SoftwareCoverageSpan)) ||
+            static_cast<uint64_t>(width) * height > kBudget * 8u) return nullptr;
+
         for (auto& mask : masks_) {
             if (Matches(mask, width, height, originX, originY,
                     shapeWidth, shapeHeight,
@@ -658,8 +689,6 @@ public:
         mask.lastUse = ++clock_;
         Build(mask);
 
-        constexpr size_t kBudget = 8u * 1024u * 1024u;
-        constexpr size_t kMaxMasks = 128;
         const size_t bytes = mask.ByteSize();
         if (bytes > kBudget) return nullptr;
         while (!masks_.empty() &&
@@ -719,78 +748,100 @@ private:
             NearlyEqual(mask.innerBottomLeft, innerBottomLeft);
     }
 
-    static bool InsideRoundedRect(
-        float x, float y, float width, float height,
-        float topLeft, float topRight, float bottomRight, float bottomLeft)
+    // A convex rounded rectangle covers one interval of the 4x sample grid
+    // at each sub-row. Keep endpoints on that grid so even fractional strokes
+    // preserve exactly the coverage of the per-pixel 4x4 predicate.
+    struct Range { int32_t first, end; }; // end is exclusive
+    static constexpr int kSub = 4;
+
+    static Range IntersectRow(const Mask& mask, float y, float offset, float w, float h,
+                              float tl, float tr, float br, float bl)
     {
-        if (x < 0.0f || x > width || y < 0.0f || y > height) return false;
-        if (topLeft > 0.0f && x < topLeft && y < topLeft) {
-            const float dx = (x - topLeft) / topLeft;
-            const float dy = (y - topLeft) / topLeft;
-            return dx * dx + dy * dy <= 1.0f;
-        }
-        if (topRight > 0.0f && x > width - topRight && y < topRight) {
-            const float dx = (x - (width - topRight)) / topRight;
-            const float dy = (y - topRight) / topRight;
-            return dx * dx + dy * dy <= 1.0f;
-        }
-        if (bottomRight > 0.0f && x > width - bottomRight && y > height - bottomRight) {
-            const float dx = (x - (width - bottomRight)) / bottomRight;
-            const float dy = (y - (height - bottomRight)) / bottomRight;
-            return dx * dx + dy * dy <= 1.0f;
-        }
-        if (bottomLeft > 0.0f && x < bottomLeft && y > height - bottomLeft) {
-            const float dx = (x - bottomLeft) / bottomLeft;
-            const float dy = (y - (height - bottomLeft)) / bottomLeft;
-            return dx * dx + dy * dy <= 1.0f;
-        }
-        return true;
+        y -= offset;
+        if (y < 0 || y > h) return {};
+
+        // Start with the analytic intersection, then use the original
+        // floating-point circle test on either side of the rounded index.
+        // This also handles samples lying exactly on the boundary.
+        auto cut = [&](bool left, float top, float bottom) {
+            const bool above = y < top;
+            const float r = above ? top : (y > h - bottom ? bottom : 0.f);
+            const float center = left ? r : w - r;
+            const float dy = r > 0 ? (y - (above ? r : h - r)) / r : 0;
+            const float reach = r * std::sqrt(std::max(0.f, 1.f - dy * dy));
+            const float edge = left ? center - reach : center + reach;
+            const int32_t count = mask.width * kSub;
+            int32_t q = std::clamp(static_cast<int32_t>(
+                (mask.originX + offset + edge) * kSub), 0, count);
+            // Before the left edge means outside. Before the right edge
+            // includes the last covered sample. Both predicates are monotone.
+            auto before = [&](int32_t sample) {
+                const float x = static_cast<float>(sample / kSub) +
+                    (sample % kSub + .5f) / kSub - mask.originX - offset;
+                if (x < 0) return true;
+                if (x > w) return false;
+                if (left ? x >= center : x <= center) return !left;
+                const float dx = (x - center) / r;
+                const bool inside = dx * dx + dy * dy <= 1.f;
+                return left ? !inside : inside;
+            };
+            while (q > 0 && !before(q - 1)) --q;
+            while (q < count && before(q)) ++q;
+            return q;
+        };
+        return {cut(true, tl, bl), cut(false, tr, br)};
     }
 
     static void Build(Mask& mask)
     {
-        constexpr int kSub = 4;
-        constexpr float kStep = 1.0f / static_cast<float>(kSub);
+        const bool hasInner = mask.stroke && mask.innerWidth > 0 && mask.innerHeight > 0;
         mask.spans.reserve(static_cast<size_t>(mask.height) * 8u);
         for (int32_t py = 0; py < mask.height; ++py) {
-            int32_t runStart = 0;
-            int runHits = -1;
-            auto flushRun = [&](int32_t runEnd) {
-                if (runHits <= 0 || runEnd <= runStart) return;
-                mask.spans.push_back({
-                    py, runStart, runEnd - runStart,
-                    static_cast<uint8_t>(runHits)
-                });
+            Range rows[2 * kSub];
+            int n = 0;
+            auto append = [&](int first, int end) {
+                if (first < end) rows[n++] = {first, end};
             };
-            for (int32_t px = 0; px < mask.width; ++px) {
-                int hits = 0;
-                for (int sy = 0; sy < kSub; ++sy) {
-                    const float y = static_cast<float>(py) +
-                        (sy + 0.5f) * kStep - mask.originY;
-                    for (int sx = 0; sx < kSub; ++sx) {
-                        const float x = static_cast<float>(px) +
-                            (sx + 0.5f) * kStep - mask.originX;
-                        if (!InsideRoundedRect(
-                                x, y, mask.shapeWidth, mask.shapeHeight,
-                                mask.topLeft, mask.topRight,
-                                mask.bottomRight, mask.bottomLeft)) continue;
-                        const bool insideInner = mask.stroke &&
-                            mask.innerWidth > 0.0f && mask.innerHeight > 0.0f &&
-                            InsideRoundedRect(
-                                x - mask.innerOffset, y - mask.innerOffset,
-                                mask.innerWidth, mask.innerHeight,
-                                mask.innerTopLeft, mask.innerTopRight,
-                                mask.innerBottomRight, mask.innerBottomLeft);
-                        if (!insideInner) ++hits;
+            for (int sy = 0; sy < kSub; ++sy) {
+                const float y = py + (sy + .5f) / kSub - mask.originY;
+                const auto outer = IntersectRow(mask, y, 0, mask.shapeWidth, mask.shapeHeight,
+                    mask.topLeft, mask.topRight, mask.bottomRight, mask.bottomLeft);
+                if (outer.first >= outer.end) continue;
+                if (hasInner) {
+                    const auto inner = IntersectRow(mask, y, mask.innerOffset,
+                        mask.innerWidth, mask.innerHeight, mask.innerTopLeft, mask.innerTopRight,
+                        mask.innerBottomRight, mask.innerBottomLeft);
+                    if (inner.first < inner.end) {
+                        append(outer.first, std::min(inner.first, outer.end));
+                        append(std::max(inner.end, outer.first), outer.end);
+                        continue;
                     }
                 }
-                if (hits != runHits) {
-                    flushRun(px);
-                    runStart = px;
-                    runHits = hits;
-                }
+                append(outer.first, outer.end);
             }
-            flushRun(mask.width);
+
+            // No coverage change is possible before the next interval edge.
+            for (int32_t px = 0; px < mask.width; ) {
+                const int x = px * kSub;
+                int next = mask.width, hits = 0;
+                for (int i = 0; i < n; ++i) {
+                    const auto [first, end] = rows[i];
+                    if (x >= end) continue;
+                    hits += std::clamp(end - x, 0, kSub) - std::clamp(first - x, 0, kSub);
+                    next = std::min(next, (x < first ? first : end) / kSub);
+                }
+                next = std::max(px + 1, next);
+                if (hits > 0) {
+                    if (!mask.spans.empty() && mask.spans.back().y == py &&
+                        mask.spans.back().x + mask.spans.back().width == px &&
+                        mask.spans.back().hits == hits) {
+                        mask.spans.back().width += next - px;
+                    } else {
+                        mask.spans.push_back({py, px, next - px, static_cast<uint8_t>(hits)});
+                    }
+                }
+                px = next;
+            }
         }
     }
 
@@ -1644,6 +1695,20 @@ private:
     uint64_t clock_ = 0;
 };
 
+static bool ShouldCachePanelPixels(int32_t width, int32_t height)
+{
+    // A transparent panel needs a full copy both before and after blending.
+    // On mobile keep these copies for small reusable elements only. At 32
+    // entries this bounds each composite cache to 8 MiB of pixel storage.
+#ifdef __ANDROID__
+    constexpr size_t kMaxPanelBytes = 256u * 1024u;
+#else
+    constexpr size_t kMaxPanelBytes = 32u * 1024u * 1024u;
+#endif
+    return width > 0 && height > 0 &&
+        static_cast<uint64_t>(width) * height <= kMaxPanelBytes / 8u;
+}
+
 class SoftwareEffectResultCache {
 public:
     struct Entry {
@@ -1891,10 +1956,14 @@ static inline float Lerp(float a, float b, float t) {
     return a + (b - a) * t;
 }
 
-static void InterpolateGradientStops(const std::vector<JaliumGradientStop>& stops, float t,
-    float& r, float& g, float& b, float& a, uint32_t mode)
+struct GradientSegment {
+    const JaliumGradientStop& left;
+    const JaliumGradientStop& right;
+    float local;
+};
+
+static inline GradientSegment FindGradientSegment(const std::vector<JaliumGradientStop>& stops, float t)
 {
-    if (stops.empty()) { r = g = b = a = 0; return; }
     t = std::clamp(t, 0.0f, 1.0f);
     auto upper = std::upper_bound(stops.begin(), stops.end(), t,
         [](float value, const JaliumGradientStop& stop) { return value < stop.position; });
@@ -1902,63 +1971,161 @@ static void InterpolateGradientStops(const std::vector<JaliumGradientStop>& stop
     const auto& right = upper == stops.end() ? stops.back() : *upper;
     const float span = right.position - left.position;
     const float local = span > 0 ? std::clamp((t - left.position) / span, 0.0f, 1.0f) : 0;
+    return {left, right, local};
+}
+
+static void InterpolateGradientStops(const std::vector<JaliumGradientStop>& stops, float t,
+    float& r, float& g, float& b, float& a, uint32_t mode)
+{
+    if (stops.empty()) { r = g = b = a = 0; return; }
+    const auto [left, right, local] = FindGradientSegment(stops, t);
     r = InterpolateGradientChannel(left.r, right.r, local, mode);
     g = InterpolateGradientChannel(left.g, right.g, local, mode);
     b = InterpolateGradientChannel(left.b, right.b, local, mode);
     a = Lerp(left.a, right.a, local);
 }
 
-static void InterpolateGradientStops8(const std::vector<JaliumGradientStop>& stops, float t,
+// A fixed grid in position space can lose narrow or repeated stops. Cache
+// only their decoded colors and still select the exact segment per pixel.
+static JaliumGradientStop DecodeGradientStop(const JaliumGradientStop& stop)
+{
+    return {stop.position, GradientSrgbToLinear(stop.r), GradientSrgbToLinear(stop.g),
+            GradientSrgbToLinear(stop.b), stop.a};
+}
+
+static std::vector<JaliumGradientStop> DecodeGradientStops(
+    const std::vector<JaliumGradientStop>& stops)
+{
+    // At most 5 KiB extra per brush. Larger gradients use the original sampler.
+    if (stops.size() > 256) return {};
+    std::vector<JaliumGradientStop> linear(stops.size());
+    std::transform(stops.begin(), stops.end(), linear.begin(), DecodeGradientStop);
+    return linear;
+}
+
+static inline uint8_t LinearToSrgbByte(float value)
+{
+    // Each bucket that lies entirely inside one output byte can skip pow.
+    // Evaluate the original transfer function near quantization boundaries.
+    constexpr size_t intervals = 16384;
+    static const auto encoded = [] {
+        std::array<uint8_t, intervals + 1> table;
+        for (size_t i = 0; i <= intervals; ++i)
+            table[i] = FloatToU8(GradientLinearToSrgb(static_cast<float>(i) / intervals));
+        return table;
+    }();
+    if (!(value > 0)) return 0;
+    if (value >= 1) return 255;
+    const auto i = static_cast<size_t>(value * intervals);
+    // Include a neighboring bin on both sides so that rounding in the
+    // platform powf does not decide a byte near the edge of a bucket.
+    if (i > 0 && i + 2 <= intervals && encoded[i - 1] == encoded[i + 2])
+        return encoded[i];
+    return FloatToU8(GradientLinearToSrgb(value));
+}
+
+// RGB values are already in the interpolation space. Alpha is always linear.
+template <bool LinearLight>
+static inline void SamplePreparedStops8(const std::vector<JaliumGradientStop>& stops,
+    float t, uint8_t& r, uint8_t& g, uint8_t& b, float& a)
+{
+    const auto [left, right, local] = FindGradientSegment(stops, t);
+    auto channel = [local](float from, float to) {
+        const float value = Lerp(from, to, local);
+        return LinearLight ? LinearToSrgbByte(value) : FloatToU8(value);
+    };
+    r = channel(left.r, right.r);
+    g = channel(left.g, right.g);
+    b = channel(left.b, right.b);
+    a = Lerp(left.a, right.a, local);
+}
+
+static void InterpolateGradientStops8(const std::vector<JaliumGradientStop>& stops,
+    const std::vector<JaliumGradientStop>& linearStops, float t,
     uint8_t& r, uint8_t& g, uint8_t& b, float& a, uint32_t mode)
 {
-    float fr, fg, fb;
-    InterpolateGradientStops(stops, t, fr, fg, fb, a, mode);
-    r = FloatToU8(fr); g = FloatToU8(fg); b = FloatToU8(fb);
+    if (mode != 0 && !stops.empty()) {
+        SamplePreparedStops8<false>(stops, t, r, g, b, a);
+    } else if (!linearStops.empty()) {
+        SamplePreparedStops8<true>(linearStops, t, r, g, b, a);
+    } else {
+        float fr, fg, fb;
+        InterpolateGradientStops(stops, t, fr, fg, fb, a, mode);
+        r = FloatToU8(fr); g = FloatToU8(fg); b = FloatToU8(fb);
+    }
 }
 
 static constexpr size_t kGradientLutIntervals = 4096;
 
-static void BuildGradientLut(
-    const std::vector<JaliumGradientStop>& stops,
-    std::vector<uint32_t>& colors,
-    std::vector<float>& alphas, uint32_t mode)
+struct SoftwareGradientLut {
+    std::once_flag initialized;
+    std::array<uint32_t, kGradientLutIntervals + 1> colors;
+    std::array<float, kGradientLutIntervals + 1> alphas;
+};
+
+static std::unique_ptr<SoftwareGradientLut> CreateGradientLut(
+    const std::vector<JaliumGradientStop>& stops)
 {
-    colors.resize(kGradientLutIntervals + 1u);
-    alphas.resize(kGradientLutIntervals + 1u);
-    for (size_t index = 0; index <= kGradientLutIntervals; ++index) {
-        uint8_t r, g, b;
-        float a;
-        InterpolateGradientStops8(
-            stops,
-            static_cast<float>(index) / static_cast<float>(kGradientLutIntervals),
-            r, g, b, a, mode);
-        colors[index] = static_cast<uint32_t>(r) |
-            (static_cast<uint32_t>(g) << 8) |
-            (static_cast<uint32_t>(b) << 16);
-        alphas[index] = a;
-    }
+    // Hard transitions in complex ramps may be narrower than one table
+    // interval. Those brushes always sample the original stops directly.
+    if (stops.size() != 2 || stops.front().position != 0 || stops.back().position != 1)
+        return {};
+    return std::make_unique<SoftwareGradientLut>();
 }
 
-static void SampleGradientLut(
-    const std::vector<uint32_t>& colors,
-    const std::vector<float>& alphas,
-    float t,
+static const SoftwareGradientLut& PrepareGradientLut(
+    SoftwareGradientLut& lut, const std::vector<JaliumGradientStop>& stops, uint32_t mode)
+{
+    // The managed factory sets the interpolation mode just after creating
+    // the brush. Compute only the ramp that is actually used. Parallel rows
+    // may reach the first sample together, so publish the whole table once.
+    std::call_once(lut.initialized, [&] {
+        const auto first = mode == 0 ? DecodeGradientStop(stops.front()) : stops.front();
+        const auto last = mode == 0 ? DecodeGradientStop(stops.back()) : stops.back();
+        for (size_t index = 0; index <= kGradientLutIntervals; ++index) {
+            const float t = static_cast<float>(index) / kGradientLutIntervals;
+            // At the final sample upper_bound selects the last stop as
+            // both endpoints. Preserve it exactly for extended RGB values.
+            auto value = [&](float a, float b) {
+                return index == kGradientLutIntervals ? b : Lerp(a, b, t);
+            };
+            auto channel = [&](float a, float b) -> uint32_t {
+                const float v = value(a, b);
+                return mode == 0 ? LinearToSrgbByte(v) : FloatToU8(v);
+            };
+            lut.colors[index] = channel(first.r, last.r) | (channel(first.g, last.g) << 8) |
+                (channel(first.b, last.b) << 16);
+            lut.alphas[index] = value(first.a, last.a);
+        }
+    });
+    return lut;
+}
+
+static inline float GradientLutPosition(float t)
+{
+    // A NaN from a degenerate transform must not become an array index.
+    return std::min(1.0f, std::max(0.0f, t)) * kGradientLutIntervals;
+}
+
+static inline void SampleGradientLut(const SoftwareGradientLut& lut, float t,
     uint8_t& r, uint8_t& g, uint8_t& b, float& a)
 {
-    if (colors.size() != kGradientLutIntervals + 1u ||
-        alphas.size() != kGradientLutIntervals + 1u) {
-        r = g = b = 0;
-        a = 0.0f;
-        return;
-    }
-    const float position = std::clamp(t, 0.0f, 1.0f) *
-        static_cast<float>(kGradientLutIntervals);
+    const auto& colors = lut.colors;
+    const auto& alphas = lut.alphas;
+    const float position = GradientLutPosition(t);
     const size_t lower = std::min(
         static_cast<size_t>(position), kGradientLutIntervals);
     const size_t upper = std::min(lower + 1u, kGradientLutIntervals);
     const float fraction = position - static_cast<float>(lower);
     const uint32_t c0 = colors[lower];
     const uint32_t c1 = colors[upper];
+    if (c0 == c1) {
+        r = static_cast<uint8_t>(c0);
+        g = static_cast<uint8_t>(c0 >> 8);
+        b = static_cast<uint8_t>(c0 >> 16);
+        a = Lerp(alphas[lower], alphas[upper], fraction);
+        return;
+    }
     auto interpolateByte = [&](int shift) {
         const float left = static_cast<float>((c0 >> shift) & 0xFFu);
         const float right = static_cast<float>((c1 >> shift) & 0xFFu);
@@ -1982,7 +2149,8 @@ SoftwareLinearGradientBrush::SoftwareLinearGradientBrush(
     const float lengthSquared = deltaX * deltaX + deltaY * deltaY;
     inverseLengthSquared = lengthSquared > 0.0f ? 1.0f / lengthSquared : 0.0f;
     std::stable_sort(stops.begin(), stops.end(), [](const auto& a, const auto& b) { return a.position < b.position; });
-    BuildGradientLut(stops, colorLut, alphaLut, colorInterpolationMode);
+    lut = CreateGradientLut(stops);
+    if (!lut) linearStops_ = DecodeGradientStops(stops);
 }
 
 SoftwareRadialGradientBrush::SoftwareRadialGradientBrush(
@@ -1993,7 +2161,8 @@ SoftwareRadialGradientBrush::SoftwareRadialGradientBrush(
       stops(sourceStops, sourceStops + count)
 {
     std::stable_sort(stops.begin(), stops.end(), [](const auto& a, const auto& b) { return a.position < b.position; });
-    BuildGradientLut(stops, colorLut, alphaLut, colorInterpolationMode);
+    lut = CreateGradientLut(stops);
+    if (!lut) linearStops_ = DecodeGradientStops(stops);
     AverageGradientStops(stops.data(), static_cast<uint32_t>(stops.size()), colorInterpolationMode,
         averageR, averageG, averageB, averageA);
 }
@@ -2002,12 +2171,12 @@ JaliumResult SoftwareLinearGradientBrush::SetColorInterpolationMode(uint32_t mod
 {
     if (mode > 1) return JALIUM_ERROR_INVALID_ARGUMENT;
     if (mode == colorInterpolationMode) return JALIUM_OK;
-    std::vector<uint32_t> colors; std::vector<float> alphas;
-    BuildGradientLut(stops, colors, alphas, mode);
+    auto nextLut = CreateGradientLut(stops);
     std::lock_guard<std::mutex> lock(rasterCacheMutex_);
     ReleaseSoftwareResourceCache(rasterCacheBytes_);
     rasterCache_.clear(); rasterCacheBytes_ = 0;
-    colorInterpolationMode = mode; colorLut.swap(colors); alphaLut.swap(alphas);
+    colorInterpolationMode = mode;
+    lut = std::move(nextLut);
     return JALIUM_OK;
 }
 
@@ -2015,12 +2184,12 @@ JaliumResult SoftwareRadialGradientBrush::SetColorInterpolationMode(uint32_t mod
 {
     if (mode > 1) return JALIUM_ERROR_INVALID_ARGUMENT;
     if (mode == colorInterpolationMode) return JALIUM_OK;
-    std::vector<uint32_t> colors; std::vector<float> alphas;
-    BuildGradientLut(stops, colors, alphas, mode);
+    auto nextLut = CreateGradientLut(stops);
     std::lock_guard<std::mutex> lock(rasterCacheMutex_);
     ReleaseSoftwareResourceCache(rasterCacheBytes_);
     rasterCache_.clear(); rasterCacheBytes_ = 0;
-    colorInterpolationMode = mode; colorLut.swap(colors); alphaLut.swap(alphas);
+    colorInterpolationMode = mode;
+    lut = std::move(nextLut);
     AverageGradientStops(stops.data(), static_cast<uint32_t>(stops.size()), mode,
         averageR, averageG, averageB, averageA);
     return JALIUM_OK;
@@ -2500,23 +2669,39 @@ void SoftwareFramebuffer::SetPixel(int32_t x, int32_t y, uint8_t r, uint8_t g, u
 std::shared_ptr<const SoftwareScaledBitmap> SoftwareBitmap::GetOrCreateScaled(
     uint32_t width, uint32_t height,
     float destinationWidth, float destinationHeight,
-    float phaseX, float phaseY, float opacity)
+    float phaseX, float phaseY, float opacity, SoftwareBitmapRegion visible)
 {
     if (dynamic_ || width == 0 || height == 0 || width_ == 0 || height_ == 0 ||
         destinationWidth <= 0.0f || destinationHeight <= 0.0f) return {};
     const uint64_t byteCount64 = static_cast<uint64_t>(width) * height * 4u;
     if (byteCount64 > scaledCacheBudgetBytes_ || byteCount64 > SIZE_MAX) return {};
 
+    // A moving image rarely reuses the exact same subpixel phase. Avoid
+    // filtering a large offscreen area on a miss. Keep the full raster for
+    // small images or a narrow clipped edge to allow reuse as the clip moves.
+    SoftwareBitmapRegion region{0, 0, width, height};
+    if (!region.Contains(visible) || !visible.width || !visible.height) return {};
+    const uint64_t visibleBytes = static_cast<uint64_t>(visible.width) * visible.height * 4u;
+    constexpr uint64_t minSavedBytes = 64u * 1024u;
+    const uint64_t savedBytes = byteCount64 - visibleBytes;
+    if (savedBytes >= minSavedBytes && savedBytes >= byteCount64 / 4u)
+        region = visible;
+    auto matches = [&](const auto& candidate) {
+        // A previously wider raster is reusable when it contains the
+        // requested crop at the same scale, phase and opacity.
+        return candidate->region.Contains(visible) &&
+            std::abs(candidate->destinationWidth - destinationWidth) < 1e-6f &&
+            std::abs(candidate->destinationHeight - destinationHeight) < 1e-6f &&
+            std::abs(candidate->phaseX - phaseX) < 1e-6f &&
+            std::abs(candidate->phaseY - phaseY) < 1e-6f &&
+            std::abs(candidate->opacity - opacity) < 1e-6f;
+    };
+
     {
         std::lock_guard<std::mutex> lock(scaledCacheMutex_);
         for (size_t index = 0; index < scaledCache_.size(); ++index) {
             const auto& candidate = scaledCache_[index];
-            if (candidate->width != width || candidate->height != height ||
-                std::abs(candidate->destinationWidth - destinationWidth) >= 1e-6f ||
-                std::abs(candidate->destinationHeight - destinationHeight) >= 1e-6f ||
-                std::abs(candidate->phaseX - phaseX) >= 1e-6f ||
-                std::abs(candidate->phaseY - phaseY) >= 1e-6f ||
-                std::abs(candidate->opacity - opacity) >= 1e-6f) continue;
+            if (!matches(candidate)) continue;
             auto hit = candidate;
             if (index + 1u != scaledCache_.size()) {
                 scaledCache_.erase(scaledCache_.begin() + index);
@@ -2527,95 +2712,131 @@ std::shared_ptr<const SoftwareScaledBitmap> SoftwareBitmap::GetOrCreateScaled(
     }
 
     auto scaled = std::make_shared<SoftwareScaledBitmap>();
-    scaled->width = width;
-    scaled->height = height;
+    scaled->region = region;
     scaled->opaque = true;
     scaled->destinationWidth = destinationWidth;
     scaled->destinationHeight = destinationHeight;
     scaled->phaseX = phaseX;
     scaled->phaseY = phaseY;
     scaled->opacity = opacity;
-    scaled->pixels.resize(static_cast<size_t>(byteCount64));
+    scaled->pixels.resize(static_cast<size_t>(region.width) * region.height * 4u);
 
+    const auto* input = pixels_.data();
+    auto* output = scaled->pixels.data();
+#if defined(__ANDROID__) && defined(__aarch64__)
+    const bool useNeon = SoftwareSimdEnabled();
+    auto loadPixel = [](const uint8_t* ptr) {
+        uint32_t word;
+        std::memcpy(&word, ptr, sizeof(word));
+        const uint8x8_t bytes = vreinterpret_u8_u32(vcreate_u32(word));
+        return vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(bytes))));
+    };
+#endif
+    // Retain the original subpixel phase and edge coverage even when
+    // storing a crop. The same columns apply to every destination row.
+    struct AxisSample { int32_t first, second; float fraction, coverage; };
+    auto sampleAxis = [](uint32_t index, float phase, float extent, int32_t length) -> AxisSample {
+        const float pixel = static_cast<float>(index);
+        const float coverage = std::clamp(
+            std::min(pixel + 1.0f, phase + extent) - std::max(pixel, phase), 0.0f, 1.0f);
+        const float position = ((pixel + 0.5f - phase) / extent) * static_cast<float>(length) - 0.5f;
+        const float start = std::floor(position);
+        const int32_t first = static_cast<int32_t>(start);
+        return {std::clamp(first, 0, length - 1), std::clamp(first + 1, 0, length - 1),
+                position - start, coverage};
+    };
+
+    // Bound temporary storage independently of the image width.
+    constexpr uint32_t block = 128;
+    AxisSample columns[block];
     const int32_t sourceWidth = static_cast<int32_t>(width_);
     const int32_t sourceHeight = static_cast<int32_t>(height_);
-    for (uint32_t y = 0; y < height; ++y) {
-        const float coverageY = std::clamp(
-            std::min(static_cast<float>(y) + 1.0f, phaseY + destinationHeight) -
-            std::max(static_cast<float>(y), phaseY),
-            0.0f, 1.0f);
-        const float sourceY =
-            ((static_cast<float>(y) + 0.5f - phaseY) / destinationHeight) *
-            static_cast<float>(height_) - 0.5f;
-        const float sourceYFloor = std::floor(sourceY);
-        const int32_t y0 = std::clamp(static_cast<int32_t>(sourceYFloor), 0, sourceHeight - 1);
-        const int32_t y1 = std::clamp(static_cast<int32_t>(sourceYFloor) + 1, 0, sourceHeight - 1);
-        const float fy = sourceY - sourceYFloor;
-        for (uint32_t x = 0; x < width; ++x) {
-            const float coverageX = std::clamp(
-                std::min(static_cast<float>(x) + 1.0f, phaseX + destinationWidth) -
-                std::max(static_cast<float>(x), phaseX),
-                0.0f, 1.0f);
-            const float sourceX =
-                ((static_cast<float>(x) + 0.5f - phaseX) / destinationWidth) *
-                static_cast<float>(width_) - 0.5f;
-            const float sourceXFloor = std::floor(sourceX);
-            const int32_t x0 = std::clamp(static_cast<int32_t>(sourceXFloor), 0, sourceWidth - 1);
-            const int32_t x1 = std::clamp(static_cast<int32_t>(sourceXFloor) + 1, 0, sourceWidth - 1);
-            const float fx = sourceX - sourceXFloor;
-            const float w00 = (1.0f - fx) * (1.0f - fy);
-            const float w10 = fx * (1.0f - fy);
-            const float w01 = (1.0f - fx) * fy;
-            const float w11 = fx * fy;
-            const size_t i00 = (static_cast<size_t>(y0) * sourceWidth + x0) * 4u;
-            const size_t i10 = (static_cast<size_t>(y0) * sourceWidth + x1) * 4u;
-            const size_t i01 = (static_cast<size_t>(y1) * sourceWidth + x0) * 4u;
-            const size_t i11 = (static_cast<size_t>(y1) * sourceWidth + x1) * 4u;
-            const size_t destination = (static_cast<size_t>(y) * width + x) * 4u;
-            const float a00 = pixels_[i00 + 3] * w00, a10 = pixels_[i10 + 3] * w10;
-            const float a01 = pixels_[i01 + 3] * w01, a11 = pixels_[i11 + 3] * w11;
-            const float sourceAlpha = a00 + a10 + a01 + a11;
-            const float inverseAlpha = sourceAlpha > 0 ? 1.0f / sourceAlpha : 0;
-            for (int channel = 0; channel < 3; ++channel) {
-                // Interpolate premultiplied colors, then store straight BGRA
-                // for BlendPixel. RGB under zero alpha must not tint an edge.
-                const float value =
-                    (pixels_[i00 + channel] * a00 + pixels_[i10 + channel] * a10 +
-                    pixels_[i01 + channel] * a01 + pixels_[i11 + channel] * a11) * inverseAlpha;
-                scaled->pixels[destination + channel] = static_cast<uint8_t>(
-                    std::clamp(value + 0.5f, 0.0f, 255.0f));
+    for (uint32_t base = 0; base < region.width; base += block) {
+        const uint32_t count = std::min(block, region.width - base);
+        for (uint32_t j = 0; j < count; ++j)
+            columns[j] = sampleAxis(region.x + base + j, phaseX, destinationWidth, sourceWidth);
+        for (uint32_t row = 0; row < region.height; ++row) {
+            const auto [y0, y1, fy, coverageY] =
+                sampleAxis(region.y + row, phaseY, destinationHeight, sourceHeight);
+            for (uint32_t j = 0; j < count; ++j) {
+                const uint32_t col = base + j;
+                const auto& [x0, x1, fx, coverageX] = columns[j];
+                const float w00 = (1.0f - fx) * (1.0f - fy);
+                const float w10 = fx * (1.0f - fy);
+                const float w01 = (1.0f - fx) * fy;
+                const float w11 = fx * fy;
+                const size_t i00 = (static_cast<size_t>(y0) * sourceWidth + x0) * 4u;
+                const size_t i10 = (static_cast<size_t>(y0) * sourceWidth + x1) * 4u;
+                const size_t i01 = (static_cast<size_t>(y1) * sourceWidth + x0) * 4u;
+                const size_t i11 = (static_cast<size_t>(y1) * sourceWidth + x1) * 4u;
+                const size_t destination = (static_cast<size_t>(row) * region.width + col) * 4u;
+                const float a00 = input[i00 + 3] * w00, a10 = input[i10 + 3] * w10;
+                const float a01 = input[i01 + 3] * w01, a11 = input[i11 + 3] * w11;
+                const float sourceAlpha = a00 + a10 + a01 + a11;
+                const float inverseAlpha = sourceAlpha > 0 ? 1.0f / sourceAlpha : 0;
+                uint8_t bgra[4];
+#if defined(__ANDROID__) && defined(__aarch64__)
+                if (useNeon) {
+                    // Match the Android compiler's contraction order in the
+                    // scalar loop, keeping the independent coverage alpha below.
+                    auto sum = vmulq_n_f32(loadPixel(input + i10), a10);
+                    sum = vfmaq_n_f32(sum, loadPixel(input + i00), a00);
+                    sum = vfmaq_n_f32(sum, loadPixel(input + i01), a01);
+                    sum = vfmaq_n_f32(sum, loadPixel(input + i11), a11);
+                    const auto value = vmulq_n_f32(sum, inverseAlpha);
+                    const auto channels = vcvtq_u32_f32(vaddq_f32(value, vdupq_n_f32(0.5f)));
+                    const auto half = vqmovn_u32(channels);
+                    const auto bytes = vqmovn_u16(vcombine_u16(half,half));
+                    const uint32_t packed = vget_lane_u32(vreinterpret_u32_u8(bytes), 0);
+                    std::memcpy(bgra, &packed, 4);
+                } else
+#endif
+                {
+                    for (int channel = 0; channel < 3; ++channel) {
+                        // Interpolate premultiplied colors, then store straight BGRA
+                        // for BlendPixel. RGB under zero alpha must not tint an edge.
+                        const float value =
+                            (input[i00 + channel] * a00 + input[i10 + channel] * a10 +
+                             input[i01 + channel] * a01 + input[i11 + channel] * a11) * inverseAlpha;
+                        bgra[channel] = static_cast<uint8_t>(
+                            std::clamp(value + 0.5f, 0.0f, 255.0f));
+                    }
+                }
+                const uint8_t alpha = static_cast<uint8_t>(std::clamp(
+                    sourceAlpha * opacity * coverageX * coverageY + 0.5f,
+                    0.0f, 255.0f));
+                bgra[3] = alpha;
+                std::memcpy(output + destination, bgra, sizeof(bgra));
+                if (alpha != 255) scaled->opaque = false;
             }
-            const uint8_t alpha = static_cast<uint8_t>(std::clamp(
-                sourceAlpha * opacity * coverageX * coverageY + 0.5f,
-                0.0f, 255.0f));
-            scaled->pixels[destination + 3] = alpha;
-            if (alpha != 255) scaled->opaque = false;
         }
     }
 
     std::lock_guard<std::mutex> lock(scaledCacheMutex_);
     for (const auto& candidate : scaledCache_) {
-        if (candidate->width == width && candidate->height == height &&
-            std::abs(candidate->destinationWidth - destinationWidth) < 1e-6f &&
-            std::abs(candidate->destinationHeight - destinationHeight) < 1e-6f &&
-            std::abs(candidate->phaseX - phaseX) < 1e-6f &&
-            std::abs(candidate->phaseY - phaseY) < 1e-6f &&
-            std::abs(candidate->opacity - opacity) < 1e-6f) {
-            return candidate;
-        }
+        if (matches(candidate)) return candidate;
     }
     const size_t bytes = scaled->pixels.size();
+    // Tiny dirty rectangles must not turn the byte budget into an
+    // unbounded number of metadata entries and linear key comparisons.
+    size_t maxScaledEntries = 64;
+#if defined(__ANDROID__)
+    // Subpixel positions during a pan rarely repeat. Keep the two most
+    // recent samples for large bitmaps, leaving small icons and retained
+    // layers on their own existing budgets.
+    if (trackGlobalCache_ && byteCount64 >= 128u * 1024u)
+        maxScaledEntries = 2;
+#endif
     while (!scaledCache_.empty() &&
-           scaledCacheBytes_ + bytes > scaledCacheBudgetBytes_) {
+           (scaledCache_.size() >= maxScaledEntries ||
+            scaledCacheBytes_ + bytes > scaledCacheBudgetBytes_)) {
         if (trackGlobalCache_)
             ReleaseSoftwareResourceCache(scaledCache_.front()->pixels.size());
         scaledCacheBytes_ -= scaledCache_.front()->pixels.size();
         scaledCache_.erase(scaledCache_.begin());
     }
-    if (trackGlobalCache_ && !TryReserveSoftwareResourceCache(bytes)) return {};
-    scaledCacheBytes_ += bytes;
-    scaledCache_.push_back(std::move(scaled));
-    return scaledCache_.back();
+    TryCacheSoftwareRaster(scaledCache_, scaledCacheBytes_, scaled, trackGlobalCache_);
+    return scaled;
 }
 
 SoftwareBitmap::~SoftwareBitmap()
@@ -2660,28 +2881,30 @@ static inline float ApplyGradientSpread(float t, uint32_t spreadMethod)
     }
 }
 
+static inline float LinearGradientPosition(const SoftwareLinearGradientBrush& brush,
+    float px, float py)
+{
+    const float t = brush.inverseLengthSquared > 0.0f
+        ? ((px - brush.startX) * brush.deltaX + (py - brush.startY) * brush.deltaY)
+            * brush.inverseLengthSquared
+        : 0.0f;
+    return ApplyGradientSpread(t, brush.spreadMethod);
+}
+
 void SoftwareLinearGradientBrush::SampleColor(float px, float py,
     float& outR, float& outG, float& outB, float& outA) const
 {
-    float t = inverseLengthSquared > 0.0f
-        ? ((px - startX) * deltaX + (py - startY) * deltaY) * inverseLengthSquared
-        : 0.0f;
-    t = ApplyGradientSpread(t, spreadMethod);
+    const float t = LinearGradientPosition(*this, px, py);
     InterpolateGradientStops(stops, t, outR, outG, outB, outA, colorInterpolationMode);
 }
 
 void SoftwareLinearGradientBrush::SampleColor8(
     float px, float py, uint8_t& outR, uint8_t& outG, uint8_t& outB, float& outA) const
 {
-    float t = inverseLengthSquared > 0.0f
-        ? ((px - startX) * deltaX + (py - startY) * deltaY) * inverseLengthSquared
-        : 0.0f;
-    t = ApplyGradientSpread(t, spreadMethod);
-    // Complex ramps can have transitions narrower than one LUT interval.
-    // Evaluate those stops directly so hard transitions remain sharp.
-    if (stops.size() != 2 || stops.front().position != 0 || stops.back().position != 1)
-        InterpolateGradientStops8(stops, t, outR, outG, outB, outA, colorInterpolationMode);
-    else SampleGradientLut(colorLut, alphaLut, t, outR, outG, outB, outA);
+    const float t = LinearGradientPosition(*this, px, py);
+    if (lut) SampleGradientLut(PrepareGradientLut(*lut, stops, colorInterpolationMode),
+                               t, outR, outG, outB, outA);
+    else InterpolateGradientStops8(stops, linearStops_, t, outR, outG, outB, outA, colorInterpolationMode);
 }
 
 void SoftwareRadialGradientBrush::SampleColor(float px, float py,
@@ -2753,11 +2976,9 @@ void SoftwareRadialGradientBrush::SampleColor8(
         t = intersection > 1e-12f ? 1.0f / intersection : 0.0f;
     }
     t = ApplyGradientSpread(t, spreadMethod);
-    // Complex ramps can have transitions narrower than one LUT interval.
-    // Evaluate those stops directly so hard transitions remain sharp.
-    if (stops.size() != 2 || stops.front().position != 0 || stops.back().position != 1)
-        InterpolateGradientStops8(stops, t, outR, outG, outB, outA, colorInterpolationMode);
-    else SampleGradientLut(colorLut, alphaLut, t, outR, outG, outB, outA);
+    if (lut) SampleGradientLut(PrepareGradientLut(*lut, stops, colorInterpolationMode),
+                               t, outR, outG, outB, outA);
+    else InterpolateGradientStops8(stops, linearStops_, t, outR, outG, outB, outA, colorInterpolationMode);
 }
 
 static bool GradientRasterMatches(
@@ -2765,15 +2986,24 @@ static bool GradientRasterMatches(
     float left, float top, float right, float bottom, float opacity, const float* deviceToBrush)
 {
     for (int i = 0; i < 6; ++i) if (raster.deviceToBrush[i] != deviceToBrush[i]) return false;
-    constexpr float kTolerance = 1e-6f;
-    return std::abs(raster.left - left) < kTolerance &&
-        std::abs(raster.top - top) < kTolerance &&
-        std::abs(raster.right - right) < kTolerance &&
-        std::abs(raster.bottom - bottom) < kTolerance &&
-        std::abs(raster.opacity - opacity) < kTolerance;
+    // Even a one-ULP difference can cross an integer edge. Reusing the
+    // previous floor/ceil bounds would give the sampler a negative offset
+    // or one extra pixel at the right/bottom edge.
+    return raster.left == left && raster.top == top && raster.right == right &&
+        raster.bottom == bottom && raster.opacity == opacity;
 }
 
 static constexpr size_t kMaxGradientRasterCacheBytes = 8u * 1024u * 1024u;
+// A one-row ramp can take only a few bytes. Scrolling through distinct
+// subpixel positions must also bound metadata and linear search time.
+static constexpr size_t kMaxGradientRastersPerBrush = 64;
+
+// Require independence of each term, avoiding approximate cancellation
+// between rotated or sheared axes. The resulting bytes match SampleColor8.
+static bool ConstantAlongAxis(const SoftwareLinearGradientBrush& brush, float dx, float dy)
+{
+    return (brush.deltaX == 0 || dx == 0) && (brush.deltaY == 0 || dy == 0);
+}
 
 template <typename GradientBrush>
 static std::shared_ptr<SoftwareGradientRaster> BuildGradientRaster(
@@ -2786,18 +3016,28 @@ static std::shared_ptr<SoftwareGradientRaster> BuildGradientRaster(
     const int32_t height = static_cast<int32_t>(std::ceil(bottom)) - y;
     if (width <= 0 || height <= 0) return {};
 
-    // A single brush is allowed one bounded raster. Larger gradients continue
-    // through the incremental scanline sampler instead of consuming an
-    // unbounded amount of the renderer's 128 MiB cache budget.
-    const uint64_t byteCount = static_cast<uint64_t>(width) *
-        static_cast<uint64_t>(height) * 4u;
+    // Axis-aligned gradients only need one row or column. Keep logical
+    // bounds in the key, with width and height describing stored pixels.
+    int32_t storedWidth = width, storedHeight = height;
+    if constexpr (std::is_same_v<GradientBrush, SoftwareLinearGradientBrush>) {
+        if (ConstantAlongAxis(brush, deviceToBrush[0], deviceToBrush[1])) storedWidth = 1;
+        if (ConstantAlongAxis(brush, deviceToBrush[2], deviceToBrush[3])) storedHeight = 1;
+    }
+    const uint64_t byteCount = static_cast<uint64_t>(storedWidth) * storedHeight * 4u;
     if (byteCount > kMaxGradientRasterCacheBytes || byteCount > SIZE_MAX) return {};
 
-    auto raster = std::make_shared<SoftwareGradientRaster>();
+    std::shared_ptr<SoftwareGradientRaster> raster;
+    try {
+        raster = std::make_shared<SoftwareGradientRaster>();
+        raster->pixels.resize(static_cast<size_t>(byteCount));
+    } catch (const std::bad_alloc&) {
+        // Fall back to sampling the brush without an intermediate image.
+        return {};
+    }
     raster->x = x;
     raster->y = y;
-    raster->width = width;
-    raster->height = height;
+    raster->width = storedWidth;
+    raster->height = storedHeight;
     raster->left = left;
     raster->top = top;
     raster->right = right;
@@ -2805,13 +3045,12 @@ static std::shared_ptr<SoftwareGradientRaster> BuildGradientRaster(
     raster->opacity = opacity;
     raster->opaque = true;
     std::copy_n(deviceToBrush, 6, raster->deviceToBrush);
-    raster->pixels.resize(static_cast<size_t>(byteCount));
 
-    for (int32_t row = 0; row < height; ++row) {
+    for (int32_t row = 0; row < storedHeight; ++row) {
         const float sampleY = static_cast<float>(y + row) + 0.5f;
         uint8_t* destination = raster->pixels.data() +
-            static_cast<size_t>(row) * static_cast<size_t>(width) * 4u;
-        for (int32_t column = 0; column < width; ++column, destination += 4) {
+            static_cast<size_t>(row) * static_cast<size_t>(storedWidth) * 4u;
+        for (int32_t column = 0; column < storedWidth; ++column, destination += 4) {
             uint8_t red, green, blue;
             float alpha;
             const float sampleX = static_cast<float>(x + column) + 0.5f;
@@ -2861,15 +3100,14 @@ SoftwareLinearGradientBrush::GetOrCreateRaster(
     }
     const size_t bytes = raster->pixels.size();
     while (!rasterCache_.empty() &&
-           rasterCacheBytes_ + bytes > kMaxGradientRasterCacheBytes) {
+           (rasterCache_.size() >= kMaxGradientRastersPerBrush ||
+            rasterCacheBytes_ + bytes > kMaxGradientRasterCacheBytes)) {
         ReleaseSoftwareResourceCache(rasterCache_.front()->pixels.size());
         rasterCacheBytes_ -= rasterCache_.front()->pixels.size();
         rasterCache_.erase(rasterCache_.begin());
     }
-    if (!TryReserveSoftwareResourceCache(bytes)) return {};
-    rasterCacheBytes_ += bytes;
-    rasterCache_.push_back(std::move(raster));
-    return rasterCache_.back();
+    TryCacheSoftwareRaster(rasterCache_, rasterCacheBytes_, raster);
+    return raster;
 }
 
 std::shared_ptr<const SoftwareGradientRaster>
@@ -2903,15 +3141,14 @@ SoftwareRadialGradientBrush::GetOrCreateRaster(
     }
     const size_t bytes = raster->pixels.size();
     while (!rasterCache_.empty() &&
-           rasterCacheBytes_ + bytes > kMaxGradientRasterCacheBytes) {
+           (rasterCache_.size() >= kMaxGradientRastersPerBrush ||
+            rasterCacheBytes_ + bytes > kMaxGradientRasterCacheBytes)) {
         ReleaseSoftwareResourceCache(rasterCache_.front()->pixels.size());
         rasterCacheBytes_ -= rasterCache_.front()->pixels.size();
         rasterCache_.erase(rasterCache_.begin());
     }
-    if (!TryReserveSoftwareResourceCache(bytes)) return {};
-    rasterCacheBytes_ += bytes;
-    rasterCache_.push_back(std::move(raster));
-    return rasterCache_.back();
+    TryCacheSoftwareRaster(rasterCache_, rasterCacheBytes_, raster);
+    return raster;
 }
 
 // ============================================================================
@@ -4811,6 +5048,7 @@ JaliumResult SoftwareRenderTarget::EndDraw()
             fullInvalidation_ ? width_ : std::clamp(dirtyRight_, 0, width_),
             fullInvalidation_ ? height_ : std::clamp(dirtyBottom_, 0, height_)
         };
+        dirtyBounds = AndroidPresentRegion(dirtyBounds, width_, height_);
         ANativeWindow_Buffer buffer;
         int lockResult = ANativeWindow_lock(nativeWindow, &buffer, &dirtyBounds);
         if (lockResult < 0)
@@ -4831,33 +5069,17 @@ JaliumResult SoftwareRenderTarget::EndDraw()
                     lockResult, buffer.width, buffer.height, buffer.stride);
         }
 
-        auto* dst = static_cast<uint8_t*>(buffer.bits);
-        const auto* src = fb_.pixels.data();
-        int32_t copyHeight = std::min(height_, buffer.height);
-        int32_t copyWidth = std::min(width_, buffer.width);
-        uint32_t dstStride = buffer.stride * 4; // stride is in pixels
-        const int32_t copyLeft = std::clamp(dirtyBounds.left, 0, copyWidth);
-        const int32_t copyTop = std::clamp(dirtyBounds.top, 0, copyHeight);
-        const int32_t copyRight = std::clamp(dirtyBounds.right, copyLeft, copyWidth);
-        const int32_t copyBottom = std::clamp(dirtyBounds.bottom, copyTop, copyHeight);
-
-        // ANativeWindow may expand the requested damage. Convert only the
-        // returned rectangle; Android preserves the remainder of the buffer.
-        // BGRA -> RGBA channel swap + copy (ANativeWindow uses RGBA).
-        for (int32_t y = copyTop; y < copyBottom; y++)
-        {
-            const uint8_t* srcRow = src + y * width_ * 4;
-            uint8_t* dstRow = dst + y * dstStride;
-            for (int32_t x = copyLeft; x < copyRight; x++)
-            {
-                dstRow[x * 4 + 0] = srcRow[x * 4 + 2]; // R ← B
-                dstRow[x * 4 + 1] = srcRow[x * 4 + 1]; // G ← G
-                dstRow[x * 4 + 2] = srcRow[x * 4 + 0]; // B ← R
-                dstRow[x * 4 + 3] = srcRow[x * 4 + 3]; // A ← A
-            }
-        }
-
+        const bool copied = CopyAndroidSoftwareDamage(buffer, dirtyBounds,
+            fb_.pixels.data(), fb_.pixels.size(), fb_.width, fb_.height);
+        // Even an invalid buffer must be returned to the native window.
         int unlockResult = ANativeWindow_unlockAndPost(nativeWindow);
+        if (!copied)
+        {
+            if (logPresent)
+                LOGE_SW("Unsupported buffer %dx%d, stride=%d, format=%d",
+                        buffer.width, buffer.height, buffer.stride, buffer.format);
+            return JALIUM_ERROR_PRESENT_FAILED;
+        }
         if (unlockResult < 0)
         {
             // Same fake-success hazard as a failed lock: the buffer was never
@@ -5099,7 +5321,7 @@ void SoftwareRenderTarget::Clear(float r, float g, float b, float a)
     int32_t clearTop = 0;
     int32_t clearRight = width_;
     int32_t clearBottom = height_;
-    if (!fullInvalidation_ && hasDirtyRect_) {
+    if (ShouldClipToDamage()) {
         clearLeft = std::clamp(dirtyLeft_, 0, width_);
         clearTop = std::clamp(dirtyTop_, 0, height_);
         clearRight = std::clamp(dirtyRight_, clearLeft, width_);
@@ -5287,24 +5509,78 @@ void SoftwareRenderTarget::CompositeSpan(
     x1 = std::min(x1, width_);
     if (x1 <= x0 || y < 0 || y >= height_) return;
 
-    if (paint.IsSolid()) {
-        const uint8_t alpha = coverage == 255
-            ? paint.a
-            : static_cast<uint8_t>(
-                (static_cast<uint32_t>(paint.a) * coverage + 127u) / 255u);
-        fb_.BlendSolidSpan(y, x0, x1, paint.r, paint.g, paint.b, alpha);
+    if (paint.IsSolid() || (paint.linear &&
+        ConstantAlongAxis(*paint.linear, paint.deviceToBrush.m[0], paint.deviceToBrush.m[1]))) {
+        uint8_t r = paint.r, g = paint.g, b = paint.b, alpha = paint.a;
+        if (!paint.IsSolid())
+            SamplePaint(paint, x0 + .5f, y + .5f, r, g, b, alpha);
+        if (coverage != 255)
+            alpha = static_cast<uint8_t>((static_cast<uint32_t>(alpha) * coverage + 127u) / 255u);
+        fb_.BlendSolidSpan(y, x0, x1, r, g, b, alpha);
         return;
     }
 
-    for (int32_t x = x0; x < x1; ++x) {
-        uint8_t r, g, b, a;
-        SamplePaint(paint, static_cast<float>(x) + 0.5f,
-                    static_cast<float>(y) + 0.5f, r, g, b, a);
-        if (coverage != 255) {
-            a = static_cast<uint8_t>(
-                (static_cast<uint32_t>(a) * coverage + 127u) / 255u);
-        }
+    // Select the gradient sampler once per span, before entering the pixel loop.
+    auto blend = [&](int32_t x, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        if (coverage != 255)
+            a = static_cast<uint8_t>((static_cast<uint32_t>(a) * coverage + 127u) / 255u);
         fb_.BlendPixelUnchecked(x, y, r, g, b, a);
+    };
+    const auto* linear = paint.linear;
+    auto drawLinear = [&](auto sample) {
+        for (int32_t x = x0; x < x1; ++x) {
+            uint8_t r, g, b;
+            float bx, by, alpha;
+            paint.deviceToBrush.Apply(x + .5f, y + .5f, bx, by);
+            sample(LinearGradientPosition(*linear, bx, by), r, g, b, alpha);
+            blend(x, r, g, b, FloatToU8(alpha * currentOpacity_));
+        }
+    };
+    if (linear && linear->lut) {
+        const auto& ramp = PrepareGradientLut(*linear->lut, linear->stops, linear->colorInterpolationMode);
+        // A fully covered two-stop gradient with unit endpoint alphas
+        // overwrites the destination. Sample the same ramp at the same
+        // pixel centres without reading or blending the previous pixels.
+        if (coverage == 255 && currentOpacity_ == 1.0f &&
+            ramp.alphas.front() == 1.0f && ramp.alphas.back() == 1.0f) {
+            auto* out = fb_.pixels.data() + (static_cast<size_t>(y) * fb_.width + x0) * 4u;
+            const float cy = y + .5f;
+            for (int32_t x = x0; x < x1; ++x, out += 4) {
+                float bx, by;
+                paint.deviceToBrush.Apply(x + .5f, cy, bx, by);
+                const float t = LinearGradientPosition(*linear, bx, by);
+                const float pos = GradientLutPosition(t);
+                const uint32_t i = static_cast<uint32_t>(pos);
+                const uint32_t color = ramp.colors[i];
+                // Only a transition between two different bytes needs
+                // interpolation. Preserve the exact original sample there.
+                if (i < kGradientLutIntervals && color != ramp.colors[i + 1]) {
+                    float alpha;
+                    SampleGradientLut(ramp, t, out[2], out[1], out[0], alpha);
+                    out[3] = 255;
+                } else {
+                    const uint8_t bgra[] = {
+                        static_cast<uint8_t>(color >> 16), static_cast<uint8_t>(color >> 8),
+                        static_cast<uint8_t>(color), 255
+                    };
+                    std::memcpy(out, bgra, sizeof(bgra));
+                }
+            }
+            return;
+        }
+        drawLinear([&](float t, uint8_t& r, uint8_t& g, uint8_t& b, float& a) {
+            SampleGradientLut(ramp, t, r, g, b, a);
+        });
+    } else if (linear && linear->colorInterpolationMode != 0 && !linear->stops.empty()) {
+        drawLinear([&](float t, uint8_t& r, uint8_t& g, uint8_t& b, float& a) {
+            SamplePreparedStops8<false>(linear->stops, t, r, g, b, a);
+        });
+    } else {
+        for (int32_t x = x0; x < x1; ++x) {
+            uint8_t r, g, b, a;
+            SamplePaint(paint, x + .5f, y + .5f, r, g, b, a);
+            blend(x, r, g, b, a);
+        }
     }
 }
 
@@ -5320,7 +5596,7 @@ bool SoftwareRenderTarget::TightenToRectClip(
     x1 = std::min(x1, width_);
     y1 = std::min(y1, height_);
 
-    if (!fullInvalidation_ && hasDirtyRect_) {
+    if (ShouldClipToDamage()) {
         x0 = std::max(x0, dirtyLeft_);
         y0 = std::max(y0, dirtyTop_);
         x1 = std::min(x1, dirtyRight_);
@@ -5569,7 +5845,7 @@ void SoftwareRenderTarget::FillScanlineRect(float x, float y, float w, float h, 
         std::vector<uint8_t> destinationBefore;
         const int32_t panelWidth = px1 - px0;
         const int32_t panelHeight = py1 - py0;
-        if (!gradientRaster->opaque && panelWidth > 0 && panelHeight > 0) {
+        if (!gradientRaster->opaque && ShouldCachePanelPixels(panelWidth, panelHeight)) {
             try {
                 auto appendValue = [&](const auto& value) {
                     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&value);
@@ -5640,13 +5916,14 @@ void SoftwareRenderTarget::FillScanlineRect(float x, float y, float w, float h, 
                 const int32_t rowFullX0 = std::max(rowX0, fullX0);
                 const int32_t rowFullX1 = std::min(rowX1, fullX1);
                 const size_t rasterRow = static_cast<size_t>(
-                    row - gradientRaster->y) *
+                    gradientRaster->height == 1 ? 0 : row - gradientRaster->y) *
                     static_cast<size_t>(gradientRaster->width) * 4u;
 
+                const size_t columnStride = gradientRaster->width == 1 ? 0u : 4u;
                 auto compositePixel = [&](int32_t column, uint8_t alpha) {
                     if (alpha == 0) return;
                     const size_t source = rasterRow +
-                        static_cast<size_t>(column - gradientRaster->x) * 4u;
+                        static_cast<size_t>(column - gradientRaster->x) * columnStride;
                     fb_.BlendPixelUnchecked(
                         column, row,
                         gradientRaster->pixels[source + 2],
@@ -5657,8 +5934,14 @@ void SoftwareRenderTarget::FillScanlineRect(float x, float y, float w, float h, 
                 const uint8_t rowCoverage = FloatToU8(coverageY);
                 if (rowFullX1 > rowFullX0) {
                     const size_t source = rasterRow +
-                        static_cast<size_t>(rowFullX0 - gradientRaster->x) * 4u;
-                    if (rowCoverage == 255 && gradientRaster->opaque) {
+                        static_cast<size_t>(rowFullX0 - gradientRaster->x) * columnStride;
+                    if (columnStride == 0) {
+                        const auto* color = gradientRaster->pixels.data() + source;
+                        const uint8_t alpha = static_cast<uint8_t>(
+                            (static_cast<uint32_t>(color[3]) * rowCoverage + 127u) / 255u);
+                        fb_.BlendSolidSpan(row, rowFullX0, rowFullX1,
+                            color[2], color[1], color[0], alpha);
+                    } else if (rowCoverage == 255 && gradientRaster->opaque) {
                         uint8_t* destination = fb_.pixels.data() +
                             (static_cast<size_t>(row) * fb_.width + rowFullX0) * 4u;
                         std::memcpy(destination,
@@ -5668,7 +5951,7 @@ void SoftwareRenderTarget::FillScanlineRect(float x, float y, float w, float h, 
                         for (int32_t column = rowFullX0;
                              column < rowFullX1; ++column) {
                             const size_t pixel = rasterRow +
-                                static_cast<size_t>(column - gradientRaster->x) * 4u;
+                                static_cast<size_t>(column - gradientRaster->x) * columnStride;
                             uint8_t alpha = gradientRaster->pixels[pixel + 3];
                             if (rowCoverage != 255) {
                                 alpha = static_cast<uint8_t>(
@@ -5688,7 +5971,7 @@ void SoftwareRenderTarget::FillScanlineRect(float x, float y, float w, float h, 
                     if (coverageX <= 0.0f) return;
                     coverageX = std::min(coverageX, 1.0f);
                     const size_t pixel = rasterRow +
-                        static_cast<size_t>(column - gradientRaster->x) * 4u;
+                        static_cast<size_t>(column - gradientRaster->x) * columnStride;
                     uint8_t alpha = gradientRaster->pixels[pixel + 3];
                     const float coverage = coverageX * coverageY;
                     if (coverage < 1.0f) {
@@ -5995,6 +6278,56 @@ void SoftwareRenderTarget::DrawRectangle(float x, float y, float w, float h, Bru
         x, y, w, h, 0.0f, 0.0f, 0.0f, 0.0f, brush, strokeWidth);
 }
 
+void SoftwareRenderTarget::CompositeRoundedMask(
+    const std::vector<SoftwareCoverageSpan>& spans, int32_t maskX, int32_t maskY,
+    int32_t px0, int32_t py0, int32_t px1, int32_t py1, const PreparedPaint& paint)
+{
+    for (const auto& span : spans) {
+        const int32_t destinationY = maskY + span.y;
+        if (destinationY < py0 || destinationY >= py1) continue;
+        int32_t destinationX0 = std::max(px0, maskX + span.x);
+        int32_t destinationX1 = std::min(
+            px1, maskX + span.x + span.width);
+        if (!roundedClipStack_.empty() &&
+            !TightenSpanToRoundedClips(
+                destinationY, destinationX0, destinationX1)) continue;
+        if (destinationX1 <= destinationX0) continue;
+
+        if (paint.IsSolid()) {
+            const uint8_t alpha = span.hits == 16
+                ? paint.a
+                : static_cast<uint8_t>(
+                    static_cast<float>(paint.a) *
+                    (static_cast<float>(span.hits) / 16.0f) + 0.5f);
+            fb_.BlendSolidSpan(
+                destinationY, destinationX0, destinationX1,
+                paint.r, paint.g, paint.b, alpha);
+        } else if (span.hits == 16) {
+            CompositeSpan(
+                destinationY, destinationX0, destinationX1, paint);
+        } else {
+            const float coverage =
+                static_cast<float>(span.hits) / 16.0f;
+            for (int32_t destinationX = destinationX0;
+                 destinationX < destinationX1; ++destinationX) {
+                uint8_t red, green, blue, alpha;
+                SamplePaint(
+                    paint,
+                    static_cast<float>(destinationX) + 0.5f,
+                    static_cast<float>(destinationY) + 0.5f,
+                    red, green, blue, alpha);
+                alpha = static_cast<uint8_t>(
+                    static_cast<float>(alpha) * coverage + 0.5f);
+                if (alpha != 0) {
+                    fb_.BlendPixelUnchecked(
+                        destinationX, destinationY,
+                        red, green, blue, alpha);
+                }
+            }
+        }
+    }
+}
+
 void SoftwareRenderTarget::FillRoundedRectangle(float x, float y, float w, float h, float rx, float ry, Brush* brush)
 {
     // Two opposite corners do not bound a rotated/sheared rectangle. Reuse
@@ -6058,50 +6391,7 @@ void SoftwareRenderTarget::FillRoundedRectangle(float x, float y, float w, float
             ty - static_cast<float>(maskY),
             tw, th, trx, try_);
         if (mask) {
-            for (const auto& span : mask->spans) {
-                const int32_t destinationY = maskY + span.y;
-                if (destinationY < py0 || destinationY >= py1) continue;
-                int32_t destinationX0 = std::max(px0, maskX + span.x);
-                int32_t destinationX1 = std::min(
-                    px1, maskX + span.x + span.width);
-                if (!roundedClipStack_.empty() &&
-                    !TightenSpanToRoundedClips(
-                        destinationY, destinationX0, destinationX1)) continue;
-                if (destinationX1 <= destinationX0) continue;
-
-                if (paint.IsSolid()) {
-                    const uint8_t alpha = span.hits == 16
-                        ? paint.a
-                        : static_cast<uint8_t>(
-                            static_cast<float>(paint.a) *
-                            (static_cast<float>(span.hits) / 16.0f) + 0.5f);
-                    fb_.BlendSolidSpan(
-                        destinationY, destinationX0, destinationX1,
-                        paint.r, paint.g, paint.b, alpha);
-                } else if (span.hits == 16) {
-                    CompositeSpan(
-                        destinationY, destinationX0, destinationX1, paint);
-                } else {
-                    const float coverage =
-                        static_cast<float>(span.hits) / 16.0f;
-                    for (int32_t destinationX = destinationX0;
-                         destinationX < destinationX1; ++destinationX) {
-                        uint8_t red, green, blue, alpha;
-                        SamplePaint(
-                            paint,
-                            static_cast<float>(destinationX) + 0.5f,
-                            static_cast<float>(destinationY) + 0.5f,
-                            red, green, blue, alpha);
-                        alpha = static_cast<uint8_t>(
-                            static_cast<float>(alpha) * coverage + 0.5f);
-                        if (alpha != 0) {
-                            fb_.BlendPixelUnchecked(
-                                destinationX, destinationY,
-                                red, green, blue, alpha);
-                        }
-                    }
-                }
-            }
+            CompositeRoundedMask(mask->spans, maskX, maskY, px0, py0, px1, py1, paint);
             return;
         }
     } catch (const std::bad_alloc&) {
@@ -6266,7 +6556,7 @@ void SoftwareRenderTarget::FillPerCornerRoundedRectangle(float x, float y, float
     int32_t py1 = static_cast<int32_t>(std::ceil(ty + th));
     if (!TightenToRectClip(px0, py0, px1, py1)) return;
 
-    if (paint.IsSolid()) {
+    if (paint.IsSolid() || !roundedClipStack_.empty()) {
         const int32_t maskX = static_cast<int32_t>(std::floor(tx));
         const int32_t maskY = static_cast<int32_t>(std::floor(ty));
         const int32_t maskWidth = static_cast<int32_t>(std::ceil(tx + tw)) - maskX;
@@ -6282,25 +6572,7 @@ void SoftwareRenderTarget::FillPerCornerRoundedRectangle(float x, float y, float
                 0.0f, 0.0f, 0.0f, 0.0f,
                 false);
             if (mask) {
-                for (const auto& span : mask->spans) {
-                    const int32_t destinationY = maskY + span.y;
-                    if (destinationY < py0 || destinationY >= py1) continue;
-                    int32_t destinationX0 = std::max(px0, maskX + span.x);
-                    int32_t destinationX1 = std::min(
-                        px1, maskX + span.x + span.width);
-                    if (!roundedClipStack_.empty() &&
-                        !TightenSpanToRoundedClips(
-                            destinationY, destinationX0, destinationX1)) continue;
-                    if (destinationX1 <= destinationX0) continue;
-                    const uint8_t alpha = span.hits == 16
-                        ? paint.a
-                        : static_cast<uint8_t>(
-                            static_cast<float>(paint.a) *
-                            (static_cast<float>(span.hits) / 16.0f) + 0.5f);
-                    fb_.BlendSolidSpan(
-                        destinationY, destinationX0, destinationX1,
-                        paint.r, paint.g, paint.b, alpha);
-                }
+                CompositeRoundedMask(mask->spans, maskX, maskY, px0, py0, px1, py1, paint);
                 return;
             }
         } catch (const std::bad_alloc&) {
@@ -6471,7 +6743,7 @@ void SoftwareRenderTarget::DrawPerCornerRoundedRectangle(float x, float y, float
     int32_t py1 = static_cast<int32_t>(std::ceil(ty + th));
     if (!TightenToRectClip(px0, py0, px1, py1)) return;
 
-    if (paint.IsSolid()) {
+    if (paint.IsSolid() || !roundedClipStack_.empty()) {
         const int32_t maskX = static_cast<int32_t>(std::floor(tx));
         const int32_t maskY = static_cast<int32_t>(std::floor(ty));
         const int32_t maskWidth = static_cast<int32_t>(std::ceil(tx + tw)) - maskX;
@@ -6487,25 +6759,7 @@ void SoftwareRenderTarget::DrawPerCornerRoundedRectangle(float x, float y, float
                 iTl, iTr, iBr, iBl,
                 true);
             if (mask) {
-                for (const auto& span : mask->spans) {
-                    const int32_t destinationY = maskY + span.y;
-                    if (destinationY < py0 || destinationY >= py1) continue;
-                    int32_t destinationX0 = std::max(px0, maskX + span.x);
-                    int32_t destinationX1 = std::min(
-                        px1, maskX + span.x + span.width);
-                    if (!roundedClipStack_.empty() &&
-                        !TightenSpanToRoundedClips(
-                            destinationY, destinationX0, destinationX1)) continue;
-                    if (destinationX1 <= destinationX0) continue;
-                    const uint8_t alpha = span.hits == 16
-                        ? paint.a
-                        : static_cast<uint8_t>(
-                            static_cast<float>(paint.a) *
-                            (static_cast<float>(span.hits) / 16.0f) + 0.5f);
-                    fb_.BlendSolidSpan(
-                        destinationY, destinationX0, destinationX1,
-                        paint.r, paint.g, paint.b, alpha);
-                }
+                CompositeRoundedMask(mask->spans, maskX, maskY, px0, py0, px1, py1, paint);
                 return;
             }
         } catch (const std::bad_alloc&) {
@@ -7023,10 +7277,12 @@ void SoftwareRenderTarget::FillPath(float startX, float startY, const float* com
         }
 
         uncachedRects.reserve(256);
-        RasterizePathToRects(contours, rule, uncachedRects);
+        const PixelRect viewport{0, 0, width_, height_, 1};
+        bool clipped;
+        RasterizePathToRects(contours, rule, uncachedRects, &viewport, false, &clipped);
         if (uncachedRects.empty()) return;
 
-        if (pathRasterCache_) {
+        if (pathRasterCache_ && !clipped) {
             try {
                 cachedRaster = pathRasterCache_->Store(
                     startX, startY, commands, commandLength,
@@ -7051,7 +7307,7 @@ void SoftwareRenderTarget::FillPath(float startX, float startY, const float* com
         int32_t y0 = std::max(0, rect.y);
         int32_t x1 = std::min(width_,  rect.x + rect.w);
         int32_t y1 = std::min(height_, rect.y + rect.h);
-        if (!fullInvalidation_ && hasDirtyRect_) {
+        if (ShouldClipToDamage()) {
             x0 = std::max(x0, dirtyLeft_);
             y0 = std::max(y0, dirtyTop_);
             x1 = std::min(x1, dirtyRight_);
@@ -7227,7 +7483,7 @@ void SoftwareRenderTarget::StrokePath(float startX, float startY, const float* c
             int32_t y0 = std::max(0, rect.y);
             int32_t x1 = std::min(width_, rect.x + rect.w);
             int32_t y1 = std::min(height_, rect.y + rect.h);
-            if (!fullInvalidation_ && hasDirtyRect_) {
+            if (ShouldClipToDamage()) {
                 x0 = std::max(x0, dirtyLeft_);
                 y0 = std::max(y0, dirtyTop_);
                 x1 = std::min(x1, dirtyRight_);
@@ -9363,7 +9619,8 @@ void SoftwareRenderTarget::DrawBitmap(Bitmap* bitmap, float x, float y, float w,
     }
     if (!std::isfinite(left) || !std::isfinite(top) ||
         !std::isfinite(right) || !std::isfinite(bottom) ||
-        right <= left || bottom <= top)
+        right <= left || bottom <= top || right <= 0 || bottom <= 0 ||
+        left >= width_ || top >= height_)
         return;
 
     // Device pixels are mapped back into the untransformed destination before
@@ -9382,22 +9639,28 @@ void SoftwareRenderTarget::DrawBitmap(Bitmap* bitmap, float x, float y, float w,
         (m[2] * m[5] - m[3] * m[4]) * invDeterminant,
         (m[1] * m[4] - m[0] * m[5]) * invDeterminant
     }};
-    int32_t px0 = std::max(0, (int32_t)std::floor(left));
-    int32_t py0 = std::max(0, (int32_t)std::floor(top));
-    int32_t px1 = std::min(width_, (int32_t)std::ceil(right));
-    int32_t py1 = std::min(height_, (int32_t)std::ceil(bottom));
+    // Clip before narrowing. A valid transform can place a bitmap edge
+    // far outside the range of a signed pixel coordinate.
+    int32_t px0 = static_cast<int32_t>(std::floor(std::max(left, 0.0f)));
+    int32_t py0 = static_cast<int32_t>(std::floor(std::max(top, 0.0f)));
+    int32_t px1 = right >= width_ ? width_ : static_cast<int32_t>(std::ceil(right));
+    int32_t py1 = bottom >= height_ ? height_ : static_cast<int32_t>(std::ceil(bottom));
 
     const int32_t sw = (int32_t)sb->width_;
     const int32_t shh = (int32_t)sb->height_;
     if (sw <= 0 || shh <= 0) return;
     const float invW = 1.0f / w, invH = 1.0f / h;
     const float globalOpacity = opacity * currentOpacity_;
-    if (globalOpacity <= 0.0f) return;
+    if (!(globalOpacity > 0.0f) || !std::isfinite(globalOpacity)) return;
     const bool axisAligned = std::abs(m[1]) < 1.0e-6f && std::abs(m[2]) < 1.0e-6f;
 
-    const bool pixelAlignedAxis = axisAligned && m[0] > 0.0f && m[3] > 0.0f &&
+    constexpr float maxEdge = static_cast<float>(INT32_MAX);
+    const bool canRasterize = axisAligned && m[0] > 0.0f && m[3] > 0.0f &&
+        right < maxEdge && bottom < maxEdge && right - left < maxEdge && bottom - top < maxEdge;
+    const bool pixelAlignedAxis = canRasterize &&
         std::abs(left - std::round(left)) < 1.0e-4f &&
         std::abs(top - std::round(top)) < 1.0e-4f;
+    if (!TightenToRectClip(px0, py0, px1, py1)) return;
     std::shared_ptr<const SoftwareScaledBitmap> scaledBitmap;
     const uint8_t* fastPixels = nullptr;
     int32_t fastWidth = 0;
@@ -9419,7 +9682,7 @@ void SoftwareRenderTarget::DrawBitmap(Bitmap* bitmap, float x, float y, float w,
             fastDestinationTop = static_cast<int32_t>(std::round(top));
         }
     }
-    if (!fastPixels && axisAligned && m[0] > 0.0f && m[3] > 0.0f && !sb->dynamic_ &&
+    if (!fastPixels && canRasterize && !sb->dynamic_ &&
         scalingMode != 3 && scalingMode != 6) {
         const int32_t rasterLeft = static_cast<int32_t>(std::floor(left));
         const int32_t rasterTop = static_cast<int32_t>(std::floor(top));
@@ -9433,15 +9696,18 @@ void SoftwareRenderTarget::DrawBitmap(Bitmap* bitmap, float x, float y, float w,
                 bottom - top,
                 left - static_cast<float>(rasterLeft),
                 top - static_cast<float>(rasterTop),
-                globalOpacity);
+                globalOpacity,
+                {static_cast<uint32_t>(px0 - rasterLeft), static_cast<uint32_t>(py0 - rasterTop),
+                 static_cast<uint32_t>(px1 - px0), static_cast<uint32_t>(py1 - py0)});
             if (scaledBitmap) {
                 fastPixels = scaledBitmap->pixels.data();
-                fastWidth = static_cast<int32_t>(scaledBitmap->width);
-                fastHeight = static_cast<int32_t>(scaledBitmap->height);
+                const auto& region = scaledBitmap->region;
+                fastWidth = static_cast<int32_t>(region.width);
+                fastHeight = static_cast<int32_t>(region.height);
                 fastOpaque = scaledBitmap->opaque;
                 fastAlphaPrecomposited = true;
-                fastDestinationLeft = rasterLeft;
-                fastDestinationTop = rasterTop;
+                fastDestinationLeft = rasterLeft + static_cast<int32_t>(region.x);
+                fastDestinationTop = rasterTop + static_cast<int32_t>(region.y);
             }
         } catch (const std::bad_alloc&) {
             scaledBitmap.reset();
@@ -9455,14 +9721,14 @@ void SoftwareRenderTarget::DrawBitmap(Bitmap* bitmap, float x, float y, float w,
         int32_t fastY0 = std::max(py0, fastDestinationTop);
         int32_t fastX1 = std::min(px1, fastDestinationLeft + fastWidth);
         int32_t fastY1 = std::min(py1, fastDestinationTop + fastHeight);
-        if (!TightenToRectClip(fastX0, fastY0, fastX1, fastY1)) return;
+        if (fastX1 <= fastX0 || fastY1 <= fastY0) return;
         const bool hasRoundedClip = !roundedClipStack_.empty();
 
         std::vector<uint8_t> bitmapCompositeKey;
         std::vector<uint8_t> destinationBefore;
         const int32_t panelWidth = fastX1 - fastX0;
         const int32_t panelHeight = fastY1 - fastY0;
-        if (scaledBitmap && !fastOpaque && panelWidth > 0 && panelHeight > 0) {
+        if (scaledBitmap && !fastOpaque && ShouldCachePanelPixels(panelWidth, panelHeight)) {
             try {
                 auto appendValue = [&](const auto& value) {
                     const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&value);
@@ -9471,6 +9737,9 @@ void SoftwareRenderTarget::DrawBitmap(Bitmap* bitmap, float x, float y, float w,
                 };
                 constexpr uint32_t kBitmapCompositeTag = 0x424D5043u; // "BMPC"
                 appendValue(kBitmapCompositeTag);
+                // The same translucent bitmap can scroll beneath a fixed clip.
+                // Equal destination bounds need not sample the same pixels.
+                appendValue(fastDestinationLeft); appendValue(fastDestinationTop);
                 appendValue(fastX0); appendValue(fastY0);
                 appendValue(fastX1); appendValue(fastY1);
                 const uint32_t roundedCount =
@@ -9888,7 +10157,7 @@ void SoftwareRenderTarget::DrawBackdropMaterial(const JaliumBackdropMaterialDesc
     // Clamp the panel to the framebuffer.
     int32_t x0 = std::max(0, ix), y0 = std::max(0, iy);
     int32_t x1 = std::min(fb_.width, ix + iw), y1 = std::min(fb_.height, iy + ih);
-    if (!fullInvalidation_ && hasDirtyRect_) {
+    if (ShouldClipToDamage()) {
         x0 = std::max(x0, dirtyLeft_);
         y0 = std::max(y0, dirtyTop_);
         x1 = std::min(x1, dirtyRight_);

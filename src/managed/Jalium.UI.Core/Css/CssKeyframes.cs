@@ -35,17 +35,7 @@ internal static class CssKeyframes
 
         // Media preferences and pointing capabilities can change without a cascade-version
         // or viewport change. Resolve conditions against current document state each time.
-        if (CssEngine.ApplicationStyleSheetsProvider?.Invoke() is { } application)
-            Add(application);
-        var pending = new Stack<CssNode>();
-        var seen = new HashSet<CssNode>();
-        pending.Push(root);
-        while (pending.TryPop(out var current))
-        {
-            if (!seen.Add(current)) continue;
-            if (current.CssRuntimeState?.ScopedStyleSheets is { } sheets) Add(sheets);
-            foreach (var child in current.EnumerateChildren().Reverse()) pending.Push(child);
-        }
+        CssEvaluationScheduler.VisitStyleSheets(root, Add);
         return winner;
     }
 

@@ -36,6 +36,59 @@ public class ScrollViewerInertiaTests : IDisposable
         Assert.InRange(Math.Abs(offset60Fps - offset20Fps), 0, 3.0);
     }
 
+    [Theory]
+    [InlineData(90)]
+    [InlineData(120)]
+    [InlineData(144)]
+    [InlineData(165)]
+    [InlineData(240)]
+    [InlineData(360)]
+    [InlineData(480)]
+    public void SmoothScroll_DisplayRefreshRate_DoesNotAccelerateTheTail(int refreshRate)
+    {
+        foreach (var (start, target, totalMs) in new[]
+        {
+            (0d, 160d, 300d),
+            (160d, 0d, 300d),
+            (100d, 110d, 100d),
+            (110d, 100d, 100d),
+        })
+        {
+            double reference = SimulateSmoothTickProgress(1000d / 60, totalMs, target, start);
+            double actual = SimulateSmoothTickProgress(1000d / refreshRate, totalMs, target, start);
+            Assert.InRange(Math.Abs(reference - actual), 0, 1.0);
+        }
+    }
+
+    [Fact]
+    public void SmoothScroll_SubPixelFrames_AccumulateWithoutStoppingOrSpeedingUp()
+    {
+        var viewer = CreateConfiguredViewer(initialVerticalOffset: 100);
+        viewer.ScrollInertiaDurationMs = 3000;
+        SetPrivateField(viewer, "_smoothTargetY", 110d);
+        SetPrivateField(viewer, "_isSmoothScrolling", true);
+
+        InvokePrivateMethod(viewer, "AdvanceSmoothScrollByMilliseconds", 1000d / 240);
+        Assert.Equal(100d, viewer.VerticalOffset);
+        Assert.True(GetPrivateField<bool>(viewer, "_isSmoothScrolling"));
+
+        for (int frame = 1; frame < 4; frame++)
+            InvokePrivateMethod(viewer, "AdvanceSmoothScrollByMilliseconds", 1000d / 240);
+
+        Assert.Equal(101d, viewer.VerticalOffset);
+        Assert.True(GetPrivateField<bool>(viewer, "_isSmoothScrolling"));
+    }
+
+    [Fact]
+    public void SmoothScroll_LongFrameGap_UsesTheBoundedResumeStep()
+    {
+        double reference = SimulateSmoothTickProgress(100d, 100d);
+        double resumed = SimulateSmoothTickProgress(5000d, 5000d);
+
+        Assert.Equal(reference, resumed);
+        Assert.InRange(resumed, 1d, 599d);
+    }
+
     [Fact]
     public void ScrollViewerInertia_DurationZero_ShouldSnapToImmediateWheelPath()
     {
@@ -291,25 +344,27 @@ public class ScrollViewerInertiaTests : IDisposable
         Assert.False(GetPrivateField<bool>(viewer, "_hasPendingDragVerticalScroll"));
     }
 
-    private static double SimulateSmoothTickProgress(int frameMs, int totalMs)
+    private static double SimulateSmoothTickProgress(double frameMs, double totalMs,
+        double target = 600, double initialOffset = 0)
     {
-        var viewer = CreateConfiguredViewer(initialVerticalOffset: 0);
+        var viewer = CreateConfiguredViewer(initialVerticalOffset: initialOffset);
         viewer.ScrollInertiaDurationMs = 300;
 
-        SetPrivateField(viewer, "_smoothTargetY", 600.0);
+        SetPrivateField(viewer, "_smoothTargetY", target);
         SetPrivateField(viewer, "_smoothTargetX", 0.0);
         SetPrivateField(viewer, "_isSmoothScrolling", true);
 
         var tickMethod = typeof(ScrollViewer).GetMethod("AdvanceSmoothScrollByMilliseconds", BindingFlags.Instance | BindingFlags.NonPublic);
         Assert.NotNull(tickMethod);
 
-        int steps = (int)Math.Ceiling(totalMs / (double)frameMs);
+        int steps = (int)Math.Ceiling(totalMs / frameMs);
         for (int i = 0; i < steps; i++)
         {
             if (!GetPrivateField<bool>(viewer, "_isSmoothScrolling"))
                 break;
 
-            tickMethod!.Invoke(viewer, new object?[] { (long)frameMs });
+            double elapsedMs = Math.Min(frameMs, totalMs - i * frameMs);
+            tickMethod!.Invoke(viewer, new object?[] { elapsedMs });
         }
 
         return viewer.VerticalOffset;

@@ -4,6 +4,7 @@ using Android.Content;
 using Android.Graphics;
 using Android.Graphics.Drawables;
 using Android.Views;
+using Android.Views.InputMethods;
 using Android.Widget;
 using Jalium.UI.Controls.Platform;
 
@@ -27,15 +28,32 @@ internal sealed class JaliumKeyboardObserver : Java.Lang.Object, View.IOnApplyWi
 {
     private readonly Activity _activity;
     private readonly View _contentView;
+    private readonly long _activityGeneration;
     private JaliumKeyboardHeightProvider? _legacyProvider;
     private int _lastKeyboardPx = -1;
+    private long _pendingShowUntil;
     private (int Top, int Bottom, int Left, int Right) _lastSafeArea = (-1, -1, -1, -1);
     private bool _attached;
 
-    public JaliumKeyboardObserver(Activity activity, View contentView)
+    internal bool CanRequestShow =>
+        _attached && _lastKeyboardPx <= 0 && Environment.TickCount64 >= _pendingShowUntil;
+
+    internal void ShowIfHidden(InputMethodManager manager, View editor)
+    {
+        // The system can accept a show several display ticks before it reports
+        // the inset. Do not re-request it for the same tap. A changed inset
+        // clears the guard immediately; a rejected/floating IME can be retried.
+        if (CanRequestShow && manager.ShowSoftInput(editor, ShowFlags.Implicit))
+            _pendingShowUntil = Environment.TickCount64 + 300;
+    }
+
+    internal void CancelPendingShow() => _pendingShowUntil = 0;
+
+    public JaliumKeyboardObserver(Activity activity, View contentView, long activityGeneration)
     {
         _activity = activity;
         _contentView = contentView;
+        _activityGeneration = activityGeneration;
     }
 
     public void Attach()
@@ -104,8 +122,9 @@ internal sealed class JaliumKeyboardObserver : Java.Lang.Object, View.IOnApplyWi
     {
         if (px < 0)
             px = 0;
-        if (px == _lastKeyboardPx)
+        if (px == _lastKeyboardPx || !_attached || !AndroidActivityBridge.IsCurrentActivity(_activityGeneration))
             return;
+        CancelPendingShow();
         _lastKeyboardPx = px;
         AndroidActivityBridge.OnKeyboardVisibilityChanged(px > 0, px);
     }
@@ -113,7 +132,7 @@ internal sealed class JaliumKeyboardObserver : Java.Lang.Object, View.IOnApplyWi
     private void ReportSafeArea(int top, int bottom, int left, int right)
     {
         var next = (top, bottom, left, right);
-        if (next == _lastSafeArea)
+        if (next == _lastSafeArea || !_attached || !AndroidActivityBridge.IsCurrentActivity(_activityGeneration))
             return;
         _lastSafeArea = next;
         AndroidActivityBridge.OnSafeAreaInsetsChanged(top, bottom, left, right);

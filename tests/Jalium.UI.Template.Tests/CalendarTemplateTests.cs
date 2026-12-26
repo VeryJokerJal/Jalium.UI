@@ -12,6 +12,36 @@ namespace Jalium.UI.Tests;
 public sealed class CalendarTemplateTests
 {
     [Fact]
+    public void FirstTemplateKeepsTheDateModelsAlreadyBoundToItsPanels()
+    {
+        var item = new CalendarItem { DisplayDate = new DateTime(2026, 7, 11) };
+        var days = item.DayItems;
+        var periods = item.PeriodItems;
+        item.Style = (Style)Defaults.Value[typeof(CalendarItem)];
+        item.ApplyTemplate();
+        Layout(item);
+
+        Assert.Same(days, item.DayItems);
+        Assert.Same(periods, item.PeriodItems);
+        var day = days.Single(d => d.Date == new DateTime(2026, 7, 15));
+        Assert.True(day.SelectCommand.CanExecute(day));
+        Assert.Single(Walk(item).OfType<CalendarDayButton>(), b => ReferenceEquals(b.DataContext, day));
+
+        item.DisplayMode = CalendarMode.Year;
+        Layout(item);
+        Assert.Same(periods, item.PeriodItems);
+        var july = periods.Single(d => d.Date.Month == 7);
+        Assert.True(july.SelectCommand.CanExecute(july));
+        Assert.Single(Walk(item).OfType<CalendarButton>(), b => ReferenceEquals(b.DataContext, july));
+
+        item.Template = Blank(typeof(CalendarItem));
+        item.ApplyTemplate();
+        Assert.NotSame(days, item.DayItems);
+        Assert.NotSame(periods, item.PeriodItems);
+        Assert.False(july.SelectCommand.CanExecute(july));
+    }
+
+    [Fact]
     public void DefaultMonthUsesRealDateButtonsAndStableDateModels()
     {
         var calendar = Create();

@@ -22,7 +22,7 @@ namespace Jalium.UI.Controls;
 [TemplateVisualState(Name = "Disabled", GroupName = "CommonStates")]
 [TemplateVisualState(Name = "Focused", GroupName = "FocusStates")]
 [TemplateVisualState(Name = "Unfocused", GroupName = "FocusStates")]
-public partial class Terminal : Control, IImeSupport
+public partial class Terminal : Control, IImeSupport, Styling.ICssCaretAnimationHost
 {
     #region Automation
 
@@ -144,35 +144,8 @@ public partial class Terminal : Control, IImeSupport
     /// </summary>
     private bool _isDragging;
 
-    /// <summary>
-    /// Whether the caret is currently visible (opacity > 0).
-    /// </summary>
-    private bool _caretVisible = true;
-
-    /// <summary>
-    /// Current caret opacity (0.0 to 1.0) for smooth fade animation.
-    /// </summary>
-    private double _caretOpacity = 1.0;
-
-    /// <summary>
-    /// The last time the caret blink cycle started.
-    /// </summary>
-    private DateTime _lastCaretBlink;
-
-    /// <summary>
-    /// Caret blink interval in milliseconds.
-    /// </summary>
-    private const int CaretBlinkInterval = 530;
-
-    /// <summary>
-    /// Duration of the fade in/out animation in milliseconds.
-    /// </summary>
-    private const int CaretFadeDuration = 150;
-
-    /// <summary>
-    /// Tick interval during fade phases (ms).
-    /// </summary>
-    private const int CaretAnimationTickMs = 33;
+    private DispatcherTimer? _caretTimer;
+    private long _lastCaretBlink;
 
     // IME support
     private bool _isImeComposing;
@@ -299,12 +272,12 @@ public partial class Terminal : Control, IImeSupport
 
     /// <summary>
     /// Identifies the AutoStartShell dependency property.
-    /// When true, the shell is started automatically when the control is loaded.
+    /// When true, the shell is started on load on supported platforms.
     /// </summary>
     [DevToolsPropertyCategory(DevToolsPropertyCategory.Behavior)]
     public static readonly DependencyProperty AutoStartShellProperty =
         DependencyProperty.Register(nameof(AutoStartShell), typeof(bool), typeof(Terminal),
-            new PropertyMetadata(true));
+            new PropertyMetadata(IsShellSupported));
 
     /// <summary>
     /// Identifies the CursorStyle dependency property.
@@ -429,7 +402,13 @@ public partial class Terminal : Control, IImeSupport
     }
 
     /// <summary>
-    /// Gets or sets whether to automatically start the shell on load.
+    /// Gets whether the current platform has a local shell backend. Programmatic
+    /// terminal output is also available without a local shell.
+    /// </summary>
+    public static bool IsShellSupported => TerminalProcess.IsSupported;
+
+    /// <summary>
+    /// Gets or sets whether to start the local shell on load when supported.
     /// </summary>
     [DevToolsPropertyCategory(DevToolsPropertyCategory.Behavior)]
     public bool AutoStartShell
@@ -523,7 +502,7 @@ public partial class Terminal : Control, IImeSupport
 
         Focusable = true;
         Cursor = Cursors.IBeam;
-        _lastCaretBlink = DateTime.Now;
+        _lastCaretBlink = Environment.TickCount64;
 
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
@@ -547,11 +526,12 @@ public partial class Terminal : Control, IImeSupport
         LostFocus += OnLostFocusHandler;
 
         // Start caret blink timer
-        _lastCaretBlink = DateTime.Now;
+        _lastCaretBlink = Environment.TickCount64;
         StartCaretAnimation();
 
-        // Auto-start shell
-        if (AutoStartShell && _process == null)
+        // Shared templates may explicitly request a desktop shell on Android.
+        // Loading the emulator must still complete so it can receive output.
+        if (AutoStartShell && IsShellSupported && _process == null)
         {
             StartShell();
         }
@@ -571,7 +551,7 @@ public partial class Terminal : Control, IImeSupport
 
     /// <summary>
     /// Gets or sets the character encoding used to decode shell output and encode
-    /// terminal input. Defaults to UTF-8. Assign before <see cref="StartShell"/>
+    /// terminal input. Defaults to UTF-8. Assign before <see cref="StartShell()"/>
     /// (or restart the shell) for a change to take effect — e.g. a legacy Chinese
     /// console may need <c>Encoding.GetEncoding(936)</c> (GBK). Non-Unicode code
     /// pages are available because the framework registers
@@ -593,7 +573,19 @@ public partial class Terminal : Control, IImeSupport
     /// <summary>
     /// Starts the shell process.
     /// </summary>
-    public void StartShell()
+    public void StartShell() => StartShellCore(null, null);
+
+    /// <summary>
+    /// Starts <see cref="Shell"/> with an explicit argument vector and per-process environment overrides.
+    /// An empty vector starts the executable without arguments. <see cref="ShellArguments"/> is ignored.
+    /// </summary>
+    public void StartShell(IReadOnlyList<string> arguments, IReadOnlyDictionary<string, string>? environment = null)
+    {
+        ArgumentNullException.ThrowIfNull(arguments);
+        StartShellCore(arguments, environment);
+    }
+
+    private void StartShellCore(IReadOnlyList<string>? arguments, IReadOnlyDictionary<string, string>? environment)
     {
         if (AutoSize && _view != null && _view.RenderSize.Width > 0 && _view.RenderSize.Height > 0)
         {
@@ -601,16 +593,25 @@ public partial class Terminal : Control, IImeSupport
         }
 
         _process?.Dispose();
-        _process = new TerminalProcess();
-        _process.OutputReceived += OnProcessOutput;
-        _process.ProcessExited += OnProcessExited;
-        _process.Encoding = _encoding;
+        var session = _process = new TerminalProcess { Encoding = _encoding };
+        session.OutputReceived += data => OnProcessOutput(session, data);
+        session.ProcessExited += code => OnProcessExited(session, code);
 
         string workDir = string.IsNullOrEmpty(WorkingDirectory)
             ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
             : WorkingDirectory;
 
-        _process.Start(Shell, ShellArguments, workDir, columns: _buffer.Columns, rows: _buffer.Rows);
+        try
+        {
+            session.Start(Shell, arguments == null ? ShellArguments : null, workDir, environment,
+                columns: _buffer.Columns, rows: _buffer.Rows, argumentList: arguments);
+        }
+        catch
+        {
+            _process = null;
+            session.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -618,7 +619,9 @@ public partial class Terminal : Control, IImeSupport
     /// </summary>
     public void StopShell()
     {
-        _process?.Stop();
+        var session = _process;
+        _process = null;
+        session?.Dispose();
     }
 
     /// <summary>
@@ -1113,7 +1116,11 @@ public partial class Terminal : Control, IImeSupport
 
     private void RenderCursor(DrawingContext dc, Rect contentRect)
     {
-        double opacity = UpdateCaretAnimation();
+        // A DECTCEM show sequence or returning from scrollback may be the
+        // first visible cursor paint since the timer was stopped.
+        StartCaretAnimation();
+        double opacity = Styling.CssCaretAnimationProperties.SuppressBlinking(this)
+            ? 1.0 : CaretBlinkTiming.Sample(Environment.TickCount64 - _lastCaretBlink).Opacity;
         if (opacity <= 0.01) return;
 
         var baseBrush = CaretBrush
@@ -1193,22 +1200,25 @@ public partial class Terminal : Control, IImeSupport
     private double FractionalY => _view?.FractionalY ?? 0;
 
     /// <summary>
-    /// Resolves the effective font family, falling back to a monospace
-    /// font (Cascadia Code → Consolas → Courier New) rather than Segoe UI
-    /// when the theme resource fails to resolve. A proportional fallback
-    /// breaks the grid-based hit-test / rendering contract because M is
-    /// much wider than the average glyph.
+    /// The theme may not be loaded yet, leaving the inherited UI typeface on the control.
+    /// Use the current platform monospace fallback so measurement and the character grid agree.
     /// </summary>
     private string ResolveFontFamily()
     {
-        var ff = FontFamily?.GetRenderingSource(this);
-        if (!string.IsNullOrEmpty(ff) && !string.Equals(ff, "Segoe UI", StringComparison.OrdinalIgnoreCase))
-            return ff;
-        // Consolas ships with every supported version of Windows and is
-        // guaranteed monospace — safest fallback when the theme resource
-        // fails to resolve (which would otherwise drop us onto Segoe UI,
-        // a proportional font that breaks the monospace grid contract).
-        return "Consolas";
+        var family = FontFamily;
+        var name = family?.Source;
+        // Compare the actual family name. A rendering source can include optical
+        // size/width/feature descriptors, even on the default inherited UI font.
+        if (!string.IsNullOrWhiteSpace(name) && (HasLocalValue(FontFamilyProperty) ||
+            (!string.Equals(name, FrameworkElement.DefaultFontFamilyName, StringComparison.OrdinalIgnoreCase) &&
+             !string.Equals(name, ThemeManager.CurrentBodyFontFamily, StringComparison.OrdinalIgnoreCase) &&
+             !string.Equals(name, "Segoe UI", StringComparison.OrdinalIgnoreCase))))
+            return family!.GetRenderingSource(this);
+
+        string mono = ThemeManager.CurrentMonospaceFontFamily;
+        if (OperatingSystem.IsLinux() && mono == "Cascadia Code")
+            mono = "monospace";
+        return FontFeatureRenderingSource.ForOwner(FontWidthRenderingSource.ForOwner(mono, this), this);
     }
 
     private void EnsureCellMetrics()
@@ -1781,11 +1791,12 @@ public partial class Terminal : Control, IImeSupport
 
     #region Process I/O
 
-    private void OnProcessOutput(string data)
+    private void OnProcessOutput(TerminalProcess session, string data)
     {
         // Process output comes on a background thread; dispatch to UI thread
         Dispatcher.InvokeAsync(() =>
         {
+            if (!ReferenceEquals(session, _process)) return;
             _parser.Feed(data);
             AutomationBufferChanged();
 
@@ -1802,10 +1813,11 @@ public partial class Terminal : Control, IImeSupport
         });
     }
 
-    private void OnProcessExited(int exitCode)
+    private void OnProcessExited(TerminalProcess session, int exitCode)
     {
         Dispatcher.InvokeAsync(() =>
         {
+            if (!ReferenceEquals(session, _process)) return;
             var args = new TerminalProcessExitedEventArgs(ProcessExitedEvent, this, exitCode);
             RaiseEvent(args);
         });
@@ -1834,75 +1846,67 @@ public partial class Terminal : Control, IImeSupport
 
     #region Caret Blinking
 
-    /// <summary>
-    /// Whether we are subscribed to CompositionTarget.Rendering for caret animation.
-    /// </summary>
-    private bool _caretAnimationActive;
+    private bool CanBlinkCaret => IsLoaded && IsFocused && IsVisible && _view is { IsVisible: true } &&
+        _parser.CursorVisible && TopLine >= _buffer.ScrollbackCount &&
+        !Styling.CssCaretAnimationProperties.SuppressBlinking(this);
 
     private void StartCaretAnimation()
     {
-        if (_caretAnimationActive) return;
-        _caretAnimationActive = true;
-        CompositionTarget.Rendering += OnCompositionTargetRendering;
-        CompositionTarget.Subscribe();
-    }
-
-    private void StopCaretAnimation()
-    {
-        if (!_caretAnimationActive) return;
-        _caretAnimationActive = false;
-        CompositionTarget.Rendering -= OnCompositionTargetRendering;
-        CompositionTarget.Unsubscribe();
-    }
-
-    private void OnCompositionTargetRendering(object? sender, EventArgs e)
-    {
-        if (!IsFocused || !_parser.CursorVisible)
+        // Do not hold the whole window's frame clock open during a caret
+        // hold, in an unfocused preview or while the shell hides its cursor.
+        if (_caretTimer?.IsEnabled == true || !CanBlinkCaret)
             return;
-
-        var prevOpacity = _caretOpacity;
-        UpdateCaretAnimation();
-
-        // Only invalidate when opacity changes (hold phases skip redraw)
-        if (Math.Abs(_caretOpacity - prevOpacity) > 0.005)
-            InvalidateView();
+        if (_caretTimer == null)
+        {
+            _caretTimer = new DispatcherTimer(DispatcherPriority.Background);
+            _caretTimer.Tick += OnCaretTick;
+        }
+        ScheduleCaretTick();
+        _caretTimer.Start();
     }
 
-    private double UpdateCaretAnimation()
+    private void StopCaretAnimation() => _caretTimer?.Stop();
+
+    private void ScheduleCaretTick()
     {
-        var elapsed = (DateTime.Now - _lastCaretBlink).TotalMilliseconds;
-        var fullCycleTime = (CaretBlinkInterval + CaretFadeDuration) * 2.0;
-        var timeInCycle = elapsed % fullCycleTime;
-
-        double visibleEnd = CaretBlinkInterval;
-        double fadeOutEnd = CaretBlinkInterval + CaretFadeDuration;
-        double hiddenEnd = CaretBlinkInterval * 2 + CaretFadeDuration;
-
-        if (timeInCycle < visibleEnd)
-            _caretOpacity = 1.0;
-        else if (timeInCycle < fadeOutEnd)
-            _caretOpacity = 1.0 - EaseInOutQuad((timeInCycle - visibleEnd) / CaretFadeDuration);
-        else if (timeInCycle < hiddenEnd)
-            _caretOpacity = 0.0;
-        else
-            _caretOpacity = EaseInOutQuad((timeInCycle - hiddenEnd) / CaretFadeDuration);
-
-        _caretVisible = _caretOpacity > 0.01;
-        return _caretOpacity;
+        _caretTimer!.Interval = CaretBlinkTiming.TimerInterval(Environment.TickCount64 - _lastCaretBlink);
     }
 
-    private static double EaseInOutQuad(double t)
+    private void OnCaretTick(object? sender, EventArgs e)
     {
-        t = Math.Clamp(t, 0.0, 1.0);
-        return t < 0.5 ? 2.0 * t * t : 1.0 - Math.Pow(-2.0 * t + 2.0, 2) / 2.0;
+        if (!CanBlinkCaret)
+        {
+            StopCaretAnimation();
+            return;
+        }
+
+        // Blinking does not change selection or text. Only the cursor cell,
+        // including a small allowance for the stroke, needs to be repainted.
+        if (_view != null && _cellWidth > 0 && _cellHeight > 0 && CaretBlinkTiming.ShouldRepaint(this))
+        {
+            var x = _buffer.CursorCol * _cellWidth;
+            var y = (_buffer.ScrollbackCount + _buffer.CursorRow - TopLine) * _cellHeight - FractionalY;
+            _view.InvalidateVisual(new Rect(x - 2, y - 2, _cellWidth + 4, _cellHeight + 4));
+        }
+        ScheduleCaretTick();
+    }
+
+    void Styling.ICssCaretAnimationHost.OnCssCaretAnimationChanged()
+    {
+        StopCaretAnimation();
+        if (!IsFocused) return;
+        _lastCaretBlink = Environment.TickCount64;
+        StartCaretAnimation();
+        _view?.InvalidateVisual();
     }
 
     private void ResetCaretBlink()
     {
-        _caretVisible = true;
-        _caretOpacity = 1.0;
-        _lastCaretBlink = DateTime.Now;
-        StartCaretAnimation();
+        _lastCaretBlink = Environment.TickCount64;
+        if (_caretTimer?.IsEnabled == true)
+            ScheduleCaretTick();
+        else
+            StartCaretAnimation();
         NotifyLinuxImeContextChanged();
     }
 
@@ -1917,8 +1921,6 @@ public partial class Terminal : Control, IImeSupport
     {
         UpdateTemplateStates();
         StopCaretAnimation();
-        _caretVisible = false;
-        _caretOpacity = 0.0;
         InvalidateView();
     }
 

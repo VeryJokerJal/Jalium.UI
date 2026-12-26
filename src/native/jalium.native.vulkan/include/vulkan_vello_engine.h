@@ -129,7 +129,10 @@ public:
     uint32_t GetEncodedPathCount() const override;
 
     const std::vector<VkVelloDrawBatch>& GetBatches() const { return batches_; }
-    void ClearBatches() { batches_.clear(); subScenes_.clear(); }
+    void ClearBatches() { batches_.clear(); subScenes_.clear(); sealedBatchCount_ = 0; }
+
+    // CPU batches obey the same painter-order boundary as Impeller.
+    size_t SealBatchesForReplay() noexcept { return sealedBatchCount_ = batches_.size(); }
 
     // ── Real Vello GPU compute path ────────────────────────────────────────
     // When the render target's VelloComputePipeline is live (the device exposes
@@ -205,7 +208,7 @@ public:
 
         if (VkBatchMergeEnabled()
             && batch.pipelineType == 0 && batch.stencilContours.empty()
-            && !batches_.empty())
+            && batches_.size() > sealedBatchCount_)
         {
             auto& last = batches_.back();
             const bool scissorEq = (last.hasScissor == batch.hasScissor) &&
@@ -337,6 +340,7 @@ private:
     std::vector<float> flatPoints_;
 
     std::vector<VkVelloDrawBatch> batches_;
+    size_t sealedBatchCount_ = 0;
     uint32_t encodedPathCount_ = 0;
 
     // ── Transform-independent local-space stroke MESH cache ──────────────────

@@ -215,7 +215,6 @@ public partial class EditControl : Control, IImeSupport, IEditorViewMetrics, Sty
     private const double SmoothScrollSnapThreshold = 0.5;
     private const double SmoothScrollMinSpeedPixelsPerSecond = 60.0;
     private const double SmoothScrollMaxDeltaTimeSeconds = 0.1;
-    private static int SmoothScrollIntervalMs => CompositionTarget.FrameIntervalMs;
     private bool _isFollowingBottom;
 
     // Caret blink timer
@@ -1909,7 +1908,7 @@ public partial class EditControl : Control, IImeSupport, IEditorViewMetrics, Sty
         InputMethod.SetTarget(this);
         StartCaretTimer();
         _caret.ResetBlink();
-        if (Styling.CssCaretAnimationProperties.IsManual(this))
+        if (Styling.CssCaretAnimationProperties.SuppressBlinking(this))
             _caret.StopBlinking();
         else
             _caret.StartBlinking();
@@ -1938,11 +1937,15 @@ public partial class EditControl : Control, IImeSupport, IEditorViewMetrics, Sty
 
     private void StartCaretTimer()
     {
-        if (_caretTimer != null || Styling.CssCaretAnimationProperties.IsManual(this)) return;
+        if (_caretTimer != null || Styling.CssCaretAnimationProperties.SuppressBlinking(this)) return;
 
         _caretTimer = new DispatcherTimer(DispatcherPriority.Background);
         _caretTimer.Interval = _caret.BlinkInterval;
-        _caretTimer.Tick += (_, _) => InvalidateEditorView();
+        _caretTimer.Tick += (_, _) =>
+        {
+            if (CaretBlinkTiming.ShouldRepaint(this))
+                InvalidateEditorView();
+        };
         _caretTimer.Start();
     }
 
@@ -1954,7 +1957,7 @@ public partial class EditControl : Control, IImeSupport, IEditorViewMetrics, Sty
 
     void Styling.ICssCaretAnimationHost.OnCssCaretAnimationChanged()
     {
-        if (Styling.CssCaretAnimationProperties.IsManual(this))
+        if (Styling.CssCaretAnimationProperties.SuppressBlinking(this))
         {
             StopCaretTimer();
             _caret.StopBlinking();
@@ -5904,14 +5907,16 @@ public partial class EditControl : Control, IImeSupport, IEditorViewMetrics, Sty
         _isScrollAnimating = true;
         if (_scrollAnimationTimer == null)
         {
-            _scrollAnimationTimer = new DispatcherTimer();
-            _scrollAnimationTimer.Interval = TimeSpan.FromMilliseconds(SmoothScrollIntervalMs);
+            _scrollAnimationTimer = new DispatcherTimer(DispatcherPriority.Render, Dispatcher)
+            {
+                Interval = TimeSpan.Zero
+            };
             _scrollAnimationTimer.Tick += OnScrollAnimationTick;
         }
 
         if (!_scrollAnimationTimer.IsEnabled)
         {
-            _lastScrollAnimationTickTime = Environment.TickCount64;
+            _lastScrollAnimationTickTime = Jalium.UI.Animation.AnimationManager.CurrentFrameTimestampOrNow;
             _scrollAnimationTimer.Start();
         }
 
@@ -5964,17 +5969,17 @@ public partial class EditControl : Control, IImeSupport, IEditorViewMetrics, Sty
         if (!_isScrollAnimating)
             return;
 
+        long now = Jalium.UI.Animation.AnimationManager.CurrentFrameTimestampOrNow;
+        if (now <= _lastScrollAnimationTickTime)
+            return;
+        double elapsedMs = System.Diagnostics.Stopwatch.GetElapsedTime(_lastScrollAnimationTickTime, now).TotalMilliseconds;
+        _lastScrollAnimationTickTime = now;
+
         EnsureViewLayoutMetrics();
         UpdateScrollBarLayout(RenderSize);
 
         _scrollAnimationTargetVerticalOffset = Math.Clamp(_scrollAnimationTargetVerticalOffset, 0, GetMaxVerticalOffset());
         _scrollAnimationTargetHorizontalOffset = Math.Clamp(_scrollAnimationTargetHorizontalOffset, 0, GetMaxHorizontalOffset());
-
-        long now = Environment.TickCount64;
-        long elapsedMs = now - _lastScrollAnimationTickTime;
-        if (elapsedMs <= 0)
-            elapsedMs = Math.Max(1, SmoothScrollIntervalMs);
-        _lastScrollAnimationTickTime = now;
 
         double dtSeconds = Math.Min(elapsedMs / 1000.0, SmoothScrollMaxDeltaTimeSeconds);
         double alpha = ComputeSmoothAlpha(dtSeconds);

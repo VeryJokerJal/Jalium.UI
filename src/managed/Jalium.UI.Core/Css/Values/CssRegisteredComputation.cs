@@ -24,11 +24,14 @@ internal sealed class CssRegisteredComputation : IReadOnlyDictionary<string, str
     internal HashSet<string> AttrTaintedProperties { get; } = new(StringComparer.Ordinal);
     private readonly HashSet<string> _cyclic = new(StringComparer.Ordinal);
     private readonly List<string> _visiting = [];
-    private readonly Dictionary<string, HashSet<string>> _dependencies;
+    private readonly Dictionary<string, HashSet<string>>? _dependencies;
+    private bool _dependenciesChanged;
     private readonly string[] _names;
     private double? _fontSize;
     private double? _lineHeight;
     private Color? _foreground;
+    private CssPropertyValueContext? _initialContext;
+    private CssPropertyValueContext? _valueContext;
     internal Dictionary<string, CssTypedValue> TypedValues { get; } = new(StringComparer.Ordinal);
     internal bool FontCycle => _cyclic.Contains(FontNode);
     internal bool ColorCycle => _cyclic.Contains(ColorNode);
@@ -46,6 +49,11 @@ internal sealed class CssRegisteredComputation : IReadOnlyDictionary<string, str
         _lengths = lengths; _font = font; _color = color;
         _line = line; _faces = faces ?? new Dictionary<string, CssCompiledValue>();
         _names = (inherited?.Keys ?? []).Concat(registrations.Keys).Concat(declarations.Keys).Distinct(StringComparer.Ordinal).ToArray();
+        // Descendants still compute inherited and initial values, but without
+        // any local declarations there are no dependency edges to discover.
+        if (declarations.Count == 0 && font is null && color is null && line is null && _faces.Count == 0)
+            return;
+
         _dependencies = declarations.ToDictionary(pair => pair.Key,
             pair => CssCustomProperties.References(pair.Value.RawValue, candidate =>
                 !registrations.TryGetValue(pair.Key, out var registration) || registration.Syntax.Universal ||
@@ -66,9 +74,11 @@ internal sealed class CssRegisteredComputation : IReadOnlyDictionary<string, str
     {
         for (var pass = 0; pass < 8; pass++)
         {
+            _dependenciesChanged = false;
             foreach (var name in _names) Resolve(name);
             // Unit/color computation discovers implicit edges. Revisit earlier branches
             // if those edges join a larger component than the recursive back-edge path.
+            if (!_dependenciesChanged || _dependencies is null) break;
             var completeCycles = CssCustomProperties.CyclicNames(_dependencies);
             if (completeCycles.All(_cyclic.Contains)) break;
             _cyclic.UnionWith(completeCycles);
@@ -81,14 +91,16 @@ internal sealed class CssRegisteredComputation : IReadOnlyDictionary<string, str
 
     private void AddOrdinaryDependencies(string name, string propertyName, CssCompiledValue? value)
     {
-        var property = FontProperty(propertyName);
-        _dependencies[name] = value is CssPendingSubstitution pending && (property is null || !_element.HasLocalOrAnimatedValue(property))
+        _dependencies![name] = value is CssPendingSubstitution pending &&
+            (FontProperty(propertyName) is not { } property || !_element.HasLocalOrAnimatedValue(property))
             ? CssCustomProperties.References(pending.RawValue).ToHashSet(StringComparer.Ordinal) : [];
     }
 
     private void AddImplicitDependency(string name)
     {
-        if (_visiting.Count > 0 && _dependencies.TryGetValue(_visiting[^1], out var dependencies)) dependencies.Add(name);
+        if (_visiting.Count > 0 && _dependencies is not null &&
+            _dependencies.TryGetValue(_visiting[^1], out var dependencies) && dependencies.Add(name))
+            _dependenciesChanged = true;
     }
 
     private void MarkCycle(string name)
@@ -193,8 +205,15 @@ internal sealed class CssRegisteredComputation : IReadOnlyDictionary<string, str
     }
 
     private CssPropertyValueContext Context(Uri? baseUri, bool initial = false)
-        => new(_lengths, FontSize, ReferenceEquals(CssMatcher.Root(_element), _element), initial, baseUri, LineHeight, Font)
-            { CurrentColor = Foreground };
+    {
+        // Resolve font and color lazily against this computation, without creating
+        // four delegates per node. Keep initial values and URL bases distinct.
+        ref var cached = ref (initial ? ref _initialContext : ref _valueContext);
+        if (cached is not null && ReferenceEquals(cached.BaseUri, baseUri))
+            return cached;
+
+        return cached = new(_lengths, this, CssMatcher.CssAncestor(_element) is null, initial, baseUri);
+    }
 
     private static readonly string[] FontProperties = ["font-family", "font-weight", "font-style", "font-stretch", "font-variation-settings", "font-optical-sizing", "font-size-adjust"];
     private static string NativeFontName(string name) => name switch
@@ -211,7 +230,7 @@ internal sealed class CssRegisteredComputation : IReadOnlyDictionary<string, str
         _ => CssDependencyPropertyLookup.Find(_element.GetType(), name),
     };
 
-    private CssFontInfo Font()
+    internal CssFontInfo Font()
     {
         var result = (_lengths.Fonts ?? CssFontContext.Initial).Element;
         foreach (var name in FontProperties)
@@ -249,7 +268,7 @@ internal sealed class CssRegisteredComputation : IReadOnlyDictionary<string, str
         return result;
     }
 
-    private double LineHeight()
+    internal double LineHeight()
     {
         AddImplicitDependency(LineNode);
         if (_lineHeight is { } cached) return cached;
@@ -273,7 +292,7 @@ internal sealed class CssRegisteredComputation : IReadOnlyDictionary<string, str
         return _lineHeight.Value;
     }
 
-    private double FontSize()
+    internal double FontSize()
     {
         AddImplicitDependency(FontNode);
         if (_fontSize is { } cached) return cached;
@@ -291,7 +310,7 @@ internal sealed class CssRegisteredComputation : IReadOnlyDictionary<string, str
         return _fontSize.Value;
     }
 
-    private Color Foreground()
+    internal Color Foreground()
     {
         AddImplicitDependency(ColorNode);
         if (_foreground is { } cached) return cached;

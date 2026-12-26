@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using Jalium.UI.Controls;
+using Jalium.UI.Markup;
 using Jalium.UI.Styling;
 
 namespace Jalium.UI.Tests;
@@ -19,6 +20,35 @@ public sealed class MacOSGeneratedTemplateLifetimeTests
         GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
         Assert.False(weak.Visual.IsAlive); Assert.False(weak.Data.IsAlive);
         GC.KeepAlive(template); GC.KeepAlive(owner);
+    }
+
+    [Fact]
+    public void RegisteredSectionKeepsResourcesWithoutRetainingTemplateInstances()
+    {
+        const string name = "TemplateLifetimeSample";
+        var owner = new GeneratedTemplateLifetimeView();
+        try
+        {
+            var template = Assert.IsAssignableFrom<FrameworkTemplate>(owner.Resources["section"]);
+            var weak = CreateAndRelease(template);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            Assert.False(weak.Visual.IsAlive);
+            Assert.False(weak.Data.IsAlive);
+
+            var first = Assert.IsType<Border>(new RazorSectionHost { SectionName = name }.Content);
+            var second = Assert.IsType<Border>(new RazorSectionHost { SectionName = name }.Content);
+            Assert.Same(owner.Resources["LifetimeBrush"], first.Background);
+            Assert.Same(first.Child, first.FindName("SectionCaption"));
+            Assert.Same(second.Child, second.FindName("SectionCaption"));
+            Assert.NotSame(first.Child, second.Child);
+            Assert.Null(owner.FindName("SectionCaption"));
+        }
+        finally
+        {
+            RazorExpressionRegistry.UnregisterSection(name);
+        }
     }
 
     [Fact]

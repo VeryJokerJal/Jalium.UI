@@ -1,6 +1,14 @@
+using System.Collections.Concurrent;
 using Jalium.UI.Media;
 
 namespace Jalium.UI;
+
+// Only the target that owns a native layer may retire it. Share the queue
+// across its drawing contexts without keeping the target alive from a visual.
+internal interface ITargetLayerLifetime
+{
+    ConcurrentQueue<nint>? PendingLayerReleases { get; }
+}
 
 /// <summary>
 /// Interface for drawing contexts that support offset-based positioning.

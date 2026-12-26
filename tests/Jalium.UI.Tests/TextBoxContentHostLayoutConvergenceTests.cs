@@ -1,6 +1,9 @@
 using Jalium.UI;
 using Jalium.UI.Controls;
 using Jalium.UI.Controls.Primitives;
+using Jalium.UI.Media;
+using Jalium.UI.Media.Effects;
+using Jalium.UI.Styling;
 using Xunit;
 
 namespace Jalium.UI.Tests;
@@ -16,6 +19,85 @@ namespace Jalium.UI.Tests;
 /// </summary>
 public class TextBoxContentHostLayoutConvergenceTests
 {
+    [Fact]
+    public void CaretDamage_UsesTheTextRendererOriginAndRequiresAStablePaintedBox()
+    {
+        var textBox = new TextBox { Text = "123" };
+        var host = new TextBoxContentHost(textBox);
+        host.Measure(new Size(240, 48));
+        host.Arrange(new Rect(16, 12, 240, 48));
+        var bounds = host.GetDirtyRenderBounds();
+        var caret = new Rect(48, 4, 5, 20);
+
+        Assert.False(host.CanLimitCaretDamage(bounds, bounds));
+        textBox.UpdateIsKeyboardFocused(true);
+        try
+        {
+            Assert.True(host.CanLimitCaretDamage(bounds, bounds));
+            Assert.Equal(new Rect(bounds.Left + 48, bounds.Top + 4, 5, 20),
+                host.MapLocalRectToScreen(caret));
+            Assert.False(host.CanLimitCaretDamage(bounds, Rect.Empty));
+            Assert.False(host.CanLimitCaretDamage(Rect.Empty, Rect.Empty));
+
+            host.Arrange(new Rect(16, 40, 240, 48));
+            var moved = host.GetDirtyRenderBounds();
+            Assert.NotEqual(bounds, moved);
+            Assert.False(host.CanLimitCaretDamage(bounds, bounds));
+            Assert.False(host.CanLimitCaretDamage(moved, bounds));
+            Assert.True(host.CanLimitCaretDamage(moved, moved));
+
+            host.Arrange(new Rect(16, 40, 180, 48));
+            Assert.False(host.CanLimitCaretDamage(moved, moved));
+        }
+        finally
+        {
+            textBox.UpdateIsKeyboardFocused(false);
+        }
+    }
+
+    [Fact]
+    public void CaretDamage_RejectsAncestorTransformsAndEffectsEvenWithMatchingBounds()
+    {
+        var textBox = new TextBox();
+        var host = new TextBoxContentHost(textBox);
+        var panel = new Border { Child = host };
+        panel.Measure(new Size(250, 60));
+        panel.Arrange(new Rect(0, 0, 250, 60));
+        bool AllowsLocalDamage()
+        {
+            var bounds = host.GetDirtyRenderBounds();
+            return host.CanLimitCaretDamage(bounds, bounds);
+        }
+
+        textBox.UpdateIsKeyboardFocused(true);
+        try
+        {
+            Assert.True(AllowsLocalDamage());
+            panel.RenderTransform = new ScaleTransform(2, 2);
+            Assert.False(AllowsLocalDamage());
+            panel.RenderTransform = null;
+            panel.Effect = new BlurEffect(3);
+            Assert.False(AllowsLocalDamage());
+            panel.Effect = null;
+            Assert.True(AllowsLocalDamage());
+            CssTransform3D.SetPerspective(panel, 600);
+            Assert.False(AllowsLocalDamage());
+        }
+        finally
+        {
+            textBox.UpdateIsKeyboardFocused(false);
+        }
+    }
+
+    [Fact]
+    public void CaretDamage_DoesNotAssumeCustomControlsUseContentHostCoordinates()
+    {
+        Assert.True(new TextBoxContentHost(new TextBox()).UsesLocalCaret);
+        Assert.False(new TextBoxContentHost(new CustomTextBox()).UsesLocalCaret);
+    }
+
+    private sealed class CustomTextBox : TextBox { }
+
     [Fact]
     public void UnboundedNoWrapMeasure_UsesTextExtentAfterAWideArrange()
     {

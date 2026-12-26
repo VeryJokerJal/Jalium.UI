@@ -181,10 +181,10 @@ public class XamlUICommand : DependencyObject, ICommand
         if (d is not XamlUICommand self) return;
 
         if (e.OldValue is ICommand oldCommand)
-            oldCommand.CanExecuteChanged -= self.OnInnerCanExecuteChanged;
+            CanExecuteChangedEventManager.RemoveHandler(oldCommand, self.OnInnerCanExecuteChanged);
 
         if (e.NewValue is ICommand newCommand)
-            newCommand.CanExecuteChanged += self.OnInnerCanExecuteChanged;
+            CanExecuteChangedEventManager.AddHandler(newCommand, self.OnInnerCanExecuteChanged);
 
         self.NotifyCanExecuteChanged();
     }

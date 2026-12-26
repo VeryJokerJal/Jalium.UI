@@ -12,6 +12,34 @@ public class ScrollViewerAutoHideTests : IDisposable
     public ScrollViewerAutoHideTests() => ScrollBarTemplateTestHelper.Register();
 
     [Fact]
+    public void CollapsedScrollBarReachesItsAutoHideTargetWithoutRequestingFrames()
+    {
+        var bar = new ScrollBar { UseMacOSScrollBarBehavior = false, Visibility = Visibility.Collapsed };
+        try
+        {
+            bar.StartAutoHideTransition(0.0, 0.0);
+            Assert.Equal(0.0, GetPrivateField<double>(bar, "_autoHideVisibilityProgress"));
+            Assert.Null(typeof(ScrollBar).GetField("_autoHideVisualTimer", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(bar));
+
+            bar.Visibility = Visibility.Visible;
+            bar.StartAutoHideTransition(0.0, 1.0);
+            var timer = GetPrivateField<Jalium.UI.Threading.DispatcherTimer>(bar, "_autoHideVisualTimer");
+            Assert.True(timer.IsEnabled);
+
+            bar.Visibility = Visibility.Collapsed;
+            bar.StartAutoHideTransition(1.0, 0.0);
+            Assert.False(timer.IsEnabled);
+            Assert.Equal(1.0, GetPrivateField<double>(bar, "_autoHideCollapseProgress"));
+            Assert.Equal(0.0, GetPrivateField<double>(bar, "_autoHideVisibilityProgress"));
+        }
+        finally
+        {
+            bar.CompleteInteractionForDetach();
+        }
+    }
+
+    [Fact]
     public void ScrollViewer_AutoHide_Default_ShouldBeEnabled()
     {
         var viewer = new ScrollViewer();

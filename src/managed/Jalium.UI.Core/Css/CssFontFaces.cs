@@ -177,20 +177,37 @@ internal static class CssFontFaces
         private int _version = -1;
         private Size _viewport;
         private bool _refreshing;
+        private int _dirty;
+        private int _refreshScheduled;
 
         internal void Invalidate()
         {
-            _version = -1;
             if (!_root.TryGetTarget(out var node) || node.Dispatcher.HasShutdownStarted) return;
-            if (node.Dispatcher.CheckAccess()) Refresh();
-            else node.Dispatcher.BeginInvoke(DispatcherPriority.Render, Refresh);
+            Interlocked.Exchange(ref _dirty, 1);
+            // Removing an active rule must still cancel its request immediately.
+            // Otherwise a template adding children would rescan the document
+            // on each insertion. For() also refreshes before any intervening read.
+            if (node.Dispatcher.CheckAccess() && !_refreshing && _entries.Count != 0)
+            {
+                Refresh();
+                return;
+            }
+            if (Interlocked.Exchange(ref _refreshScheduled, 1) == 0)
+                node.Dispatcher.BeginInvoke(DispatcherPriority.Render, RefreshPending);
+        }
+
+        private void RefreshPending()
+        {
+            Interlocked.Exchange(ref _refreshScheduled, 0);
+            if (Volatile.Read(ref _dirty) != 0) Refresh();
         }
 
         internal void Refresh()
         {
             if (_refreshing || !_root.TryGetTarget(out var root)) return;
             var viewport = CssEngine.ViewportSize(root);
-            if (_version == CssEngine.CascadeVersion && _viewport == viewport) return;
+            if (Interlocked.Exchange(ref _dirty, 0) == 0 && _version == CssEngine.CascadeVersion && _viewport == viewport) return;
+            _version = -1;
             _refreshing = true;
             try
             {
@@ -208,14 +225,7 @@ internal static class CssFontFaces
                             if (rule.Condition is null || rule.Condition.Evaluate(root)) featureRules.Add((rule, layers.GetKey(rule.LayerName), featureRules.Count));
                     }
                 }
-                if (CssEngine.ApplicationStyleSheetsProvider?.Invoke() is { } application) Add(application);
-                var pending = new Stack<CssNode>(); pending.Push(root); var seen = new HashSet<CssNode>();
-                while (pending.TryPop(out var node))
-                {
-                    if (!seen.Add(node)) continue;
-                    if (node.CssRuntimeState?.ScopedStyleSheets is { } sheets) Add(sheets);
-                    foreach (var child in node.EnumerateChildren().Reverse()) pending.Push(child);
-                }
+                CssEvaluationScheduler.VisitStyleSheets(root, Add);
                 rules.Sort((a, b) => { var layer = CssLayerOrder.Compare(a.Layer, b.Layer); return layer != 0 ? -layer : b.Order.CompareTo(a.Order); });
                 _rules = rules.Select(r => r.Rule).ToArray();
                 featureRules.Sort((a, b) => { var layer = CssLayerOrder.Compare(a.Layer, b.Layer); return layer != 0 ? -layer : b.Order.CompareTo(a.Order); });

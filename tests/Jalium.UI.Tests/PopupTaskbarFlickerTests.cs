@@ -207,6 +207,40 @@ public sealed class PopupTaskbarFlickerTests
         }
     }
 
+    [Fact]
+    public void AndroidOverlay_UsesTheCurrentSafeAreaAndFlipsAwayFromTheKeyboard()
+    {
+        var owner = new Window();
+        var anchor = new Border { Width = 120, Height = 36 };
+        anchor.Arrange(new Rect(140, 330, 120, 36));
+        var popup = new Popup
+        {
+            Placement = PlacementMode.Bottom,
+            PlacementTarget = anchor
+        };
+        var parent = typeof(Popup).GetField("_parentWindow", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        parent.SetValue(popup, owner);
+        try
+        {
+            var size = new Size(240, 248);
+            var window = new Size(320, 680);
+            var requested = new Point(140, 366);
+            owner.OverlayLayer.UpdateAndroidPopupBounds(new Rect(12, 24, 288, 624));
+            Assert.Equal(new Point(60, 366), InvokeAutoFlip(popup, requested, size, window));
+            owner.OverlayLayer.UpdateAndroidPopupBounds(new Rect(12, 24, 288, 377));
+            Assert.Equal(new Point(60, 82), InvokeAutoFlip(popup, requested, size, window));
+            popup.Placement = PlacementMode.Top;
+            anchor.Arrange(new Rect(4, 244, 120, 36));
+            owner.OverlayLayer.UpdateAndroidPopupBounds(new Rect(12, 24, 288, 624));
+            Assert.Equal(new Point(12, 280), InvokeAutoFlip(popup, new Point(4, 8), size, window));
+        }
+        finally
+        {
+            parent.SetValue(popup, null);
+            owner.Close();
+        }
+    }
+
     private static Point InvokeAutoFlip(Popup popup, Point position, Size popupSize, Size windowSize)
     {
         var method = typeof(Popup).GetMethod(

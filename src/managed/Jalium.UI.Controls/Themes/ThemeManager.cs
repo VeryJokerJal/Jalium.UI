@@ -218,7 +218,8 @@ public static class ThemeManager
     /// </summary>
     public static string CurrentMonospaceFontFamily { get; private set; } = DefaultMonospaceFontFamily;
 
-    private static string DefaultMonospaceFontFamily => OperatingSystem.IsMacOS() ? "Menlo" : "Cascadia Code";
+    private static string DefaultMonospaceFontFamily => OperatingSystem.IsAndroid() ? "monospace" :
+        OperatingSystem.IsMacOS() ? "Menlo" : "Cascadia Code";
 
     /// <summary>
     /// Gets the current body font size used by controls.
@@ -1055,7 +1056,9 @@ public static class ThemeManager
     /// </summary>
     private static void EnsurePlatformIntegrationLoaded()
     {
-        if (SystemAccentResolver != null)
+        // Android hosts supply their own integration. Probing a missing desktop
+        // assembly here triggers an assembly load failure on every cold start.
+        if (OperatingSystem.IsAndroid() || SystemAccentResolver != null)
             return;
 
         try

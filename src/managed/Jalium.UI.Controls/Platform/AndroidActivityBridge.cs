@@ -117,6 +117,7 @@ public static class AndroidActivityBridge
     private enum UiDispatchState
     {
         NotStarted,
+        Starting, // Dispatcher installed, first Window not yet created.
         Running,
         Stopping,
         Stopped,
@@ -150,9 +151,8 @@ public static class AndroidActivityBridge
     private static long s_startEligibleActivityGeneration;
     private static long s_startReservedActivityGeneration;
     private static long s_uiThreadActivityGeneration;
-    // While the old dispatcher is stopping, a replacement Activity may deliver
-    // its only SurfaceChanged callback. The bridge owns one ANativeWindow ref
-    // until the next Jalium dispatcher can transfer it to native platform state.
+    // Hold one reference while an old dispatcher stops or user startup runs.
+    // The Activity may withdraw or replace the Surface before the first Window.
     private static nint s_stagedNativeWindow;
     private static int s_stagedSurfaceWidth;
     private static int s_stagedSurfaceHeight;
@@ -160,6 +160,11 @@ public static class AndroidActivityBridge
     private static float s_density = 1.0f;
     private static int s_refreshRate = 60;
     private static IAndroidSoftKeyboardController? s_softKeyboardController;
+    private static Action<bool>? s_backNavigationListener;
+    // Android may deliver the only insets callback before either dispatcher or
+    // native Window exists. Keep physical pixels so density changes can reapply them.
+    private static (float Top, float Bottom, float Left, float Right)? s_safeArea;
+    private static (bool Visible, int Height)? s_keyboard;
     // A Resume delivery raced the old dispatcher's stop/replacement window and
     // was dropped (DispatchToUi returned false) while its Activity was still
     // current. MarkUiThreadReady consumes it: the replacement UI thread replays
@@ -220,6 +225,9 @@ public static class AndroidActivityBridge
         lock (s_lifecycleGate)
         {
             s_activeActivityGeneration = generation;
+            s_backNavigationListener = null;
+            s_safeArea = null;
+            s_keyboard = null;
         }
         return generation;
     }
@@ -232,10 +240,6 @@ public static class AndroidActivityBridge
     {
         lock (s_stagedTransferGate)
         {
-            nint stagedWindow;
-            int stagedWidth;
-            int stagedHeight;
-            long stagedGeneration;
             float density;
             int refreshRate;
             bool replayDroppedResume;
@@ -256,29 +260,11 @@ public static class AndroidActivityBridge
 
                 previousState = s_uiDispatchState;
                 previousUiThreadGeneration = s_uiThreadActivityGeneration;
-                s_uiDispatchState = UiDispatchState.Running;
+                s_uiDispatchState = UiDispatchState.Starting;
                 s_stopTransactionCompleted = false;
                 s_startEligibleActivityGeneration = 0;
                 s_startReservedActivityGeneration = 0;
                 s_uiThreadActivityGeneration = activityGeneration;
-                stagedWindow = s_stagedNativeWindow;
-                stagedWidth = s_stagedSurfaceWidth;
-                stagedHeight = s_stagedSurfaceHeight;
-                stagedGeneration = s_stagedSurfaceActivityGeneration;
-                // Move (not snapshot) the staged ownership into this UI-thread
-                // transaction. SurfaceDestroyed takes the same transfer gate,
-                // so it cannot release the ref during attach.
-                s_stagedNativeWindow = nint.Zero;
-                s_stagedSurfaceWidth = 0;
-                s_stagedSurfaceHeight = 0;
-                s_stagedSurfaceActivityGeneration = 0;
-                if (stagedWindow != nint.Zero &&
-                    stagedGeneration == s_activeActivityGeneration)
-                {
-                    s_nativeWindow = stagedWindow;
-                    s_surfaceActivityGeneration = stagedGeneration;
-                    s_surfaceDestroyPendingGeneration = 0;
-                }
                 density = s_density;
                 refreshRate = s_refreshRate;
                 // Consume-on-read: a failed session start re-parks the flag via
@@ -293,8 +279,6 @@ public static class AndroidActivityBridge
             // every frame tick of this new session would be skipped forever.
             Jalium.UI.Media.CompositionTarget.ResetSuspendedForNewSession();
 
-            bool startupCallsCompleted = false;
-            bool attached = false;
             try
             {
                 // We are already on the new Jalium UI thread. Apply state accumulated
@@ -320,57 +304,71 @@ public static class AndroidActivityBridge
                     }
                 }
 
-                if (stagedWindow != nint.Zero)
-                {
-                    attached = OnNativeWindowCreated(
-                        stagedWindow, stagedWidth, stagedHeight, stagedGeneration);
-                }
-
-                startupCallsCompleted = true;
+                return true;
             }
             catch (Exception ex)
             {
                 LogCallbackFailure("UI thread ready replay", ex);
+                nint abandoned = nint.Zero;
+                lock (s_lifecycleGate)
+                {
+                    if (s_uiDispatchState == UiDispatchState.Starting &&
+                        s_uiThreadActivityGeneration == activityGeneration)
+                    {
+                        s_uiDispatchState = previousState;
+                        s_uiThreadActivityGeneration = previousUiThreadGeneration;
+                        abandoned = TakeStagedSurfaceLocked();
+                    }
+                }
+                if (abandoned != nint.Zero)
+                    ANativeWindowReleaseSafely(abandoned, "failed UI startup");
+                return false;
+            }
+        }
+    }
+
+    // Called on the Jalium UI thread immediately before native window creation.
+    // Until now SurfaceDestroyed can release a staged reference without waiting
+    // for application startup or for a dispatcher that has not begun pumping.
+    internal static void AttachSurfaceForFirstWindow()
+    {
+        lock (s_stagedTransferGate)
+        {
+            nint surface;
+            int width, height;
+            long generation;
+            lock (s_lifecycleGate)
+            {
+                if (s_uiDispatchState != UiDispatchState.Starting) return;
+                s_uiDispatchState = UiDispatchState.Running;
+                generation = s_stagedSurfaceActivityGeneration;
+                width = s_stagedSurfaceWidth;
+                height = s_stagedSurfaceHeight;
+                surface = TakeStagedSurfaceLocked();
+            }
+
+            if (surface == nint.Zero) return;
+            try
+            {
+                // Runs inline. The transfer gate excludes SurfaceDestroyed
+                // until native has acquired its own reference.
+                OnNativeWindowCreated(surface, width, height, generation);
             }
             finally
             {
-                if (stagedWindow != nint.Zero)
-                {
-                    if (!attached)
-                    {
-                        lock (s_lifecycleGate)
-                        {
-                            if (s_nativeWindow == stagedWindow &&
-                                s_surfaceActivityGeneration == stagedGeneration)
-                            {
-                                s_nativeWindow = nint.Zero;
-                                s_surfaceActivityGeneration = 0;
-                                s_surfaceDestroyPendingGeneration = 0;
-                            }
-                        }
-                    }
-                    ANativeWindowReleaseSafely(stagedWindow, "consumed staged Surface");
-                }
-
-                if (!startupCallsCompleted)
-                {
-                    lock (s_lifecycleGate)
-                    {
-                        if (s_uiDispatchState == UiDispatchState.Running &&
-                            s_uiThreadActivityGeneration == activityGeneration)
-                        {
-                            s_uiDispatchState = previousState;
-                            s_uiThreadActivityGeneration = previousUiThreadGeneration;
-                            s_nativeWindow = nint.Zero;
-                            s_surfaceActivityGeneration = 0;
-                            s_surfaceDestroyPendingGeneration = 0;
-                        }
-                    }
-                }
+                ANativeWindowReleaseSafely(surface, "consumed staged Surface");
             }
-
-            return startupCallsCompleted;
         }
+    }
+
+    private static nint TakeStagedSurfaceLocked()
+    {
+        var surface = s_stagedNativeWindow;
+        s_stagedNativeWindow = nint.Zero;
+        s_stagedSurfaceWidth = 0;
+        s_stagedSurfaceHeight = 0;
+        s_stagedSurfaceActivityGeneration = 0;
+        return surface;
     }
 
     /// <summary>
@@ -380,14 +378,22 @@ public static class AndroidActivityBridge
     public static bool MarkUiThreadStopping(bool terminalOnFailure = false)
     {
         long surfaceGeneration;
+        nint abandoned = nint.Zero;
         lock (s_lifecycleGate)
         {
-            if (s_uiDispatchState != UiDispatchState.Running)
+            if (s_uiDispatchState is not (UiDispatchState.Starting or UiDispatchState.Running))
             {
                 return s_uiDispatchState == UiDispatchState.Stopping &&
                        s_stopTransactionCompleted;
             }
 
+            if (s_uiDispatchState == UiDispatchState.Starting)
+            {
+                if (s_stagedSurfaceActivityGeneration == s_uiThreadActivityGeneration)
+                    abandoned = TakeStagedSurfaceLocked();
+                else if (s_stagedSurfaceActivityGeneration == s_activeActivityGeneration)
+                    s_startEligibleActivityGeneration = s_stagedSurfaceActivityGeneration;
+            }
             s_stoppingDetachCompleted.Reset();
             s_uiDispatchState = UiDispatchState.Stopping;
             s_stopTransactionCompleted = false;
@@ -395,6 +401,9 @@ public static class AndroidActivityBridge
             if (surfaceGeneration != 0)
                 s_surfaceDestroyPendingGeneration = surfaceGeneration;
         }
+
+        if (abandoned != nint.Zero)
+            ANativeWindowReleaseSafely(abandoned, "UI stopped before window creation");
 
         // No packet from the retiring Activity/dispatcher may be replayed into
         // a replacement application generation.
@@ -544,6 +553,19 @@ public static class AndroidActivityBridge
         }
     }
 
+    // An Activity may have been replaced while the application was disposing
+    // or while its Finish request was queued on Android's main Looper.
+    internal static bool IsStoppedActivity(long activityGeneration)
+    {
+        lock (s_lifecycleGate)
+        {
+            return s_uiDispatchState == UiDispatchState.Stopped &&
+                   activityGeneration != 0 &&
+                   activityGeneration == s_activeActivityGeneration &&
+                   activityGeneration == s_uiThreadActivityGeneration;
+        }
+    }
+
     /// <summary>
     /// Atomically reserves the staged Surface that authorizes creation of a UI
     /// thread. A normal Surface replacement while Running never creates this
@@ -598,7 +620,7 @@ public static class AndroidActivityBridge
         {
             lock (s_lifecycleGate)
             {
-                if (s_uiDispatchState != UiDispatchState.Running ||
+                if (s_uiDispatchState is not (UiDispatchState.Starting or UiDispatchState.Running) ||
                     !ReferenceEquals(Dispatcher.MainDispatcher, dispatcher))
                 {
                     return;
@@ -620,7 +642,10 @@ public static class AndroidActivityBridge
             // NotStarted callbacks are cached/staged by their public entrypoint.
             // They must never touch native Surface globals on Android's main
             // thread while the dedicated UI thread is being constructed.
-            if (s_uiDispatchState != UiDispatchState.Running)
+            // Queue asynchronous events, but never block the Android main
+            // Looper on application startup. Synchronous Surface updates stage.
+            if (s_uiDispatchState != UiDispatchState.Running &&
+                (synchronous || s_uiDispatchState != UiDispatchState.Starting))
                 return false;
 
             dispatcher = Dispatcher.MainDispatcher;
@@ -741,7 +766,7 @@ public static class AndroidActivityBridge
             lock (s_lifecycleGate)
             {
                 if (activityGeneration == s_activeActivityGeneration &&
-                    s_uiDispatchState is UiDispatchState.NotStarted or
+                    s_uiDispatchState is UiDispatchState.NotStarted or UiDispatchState.Starting or
                         UiDispatchState.Stopping or UiDispatchState.Stopped or
                         UiDispatchState.Failed)
                 {
@@ -763,7 +788,7 @@ public static class AndroidActivityBridge
                 else if (activityGeneration == s_activeActivityGeneration &&
                          s_uiDispatchState == UiDispatchState.Running)
                 {
-                    // MarkUiThreadReady can move an older staged Surface and
+                    // First-window creation can move an older staged Surface and
                     // transition to Running while this callback waits for the
                     // transfer gate. The caller still owns its original Surface
                     // callback reference and can retry normal dispatch once.
@@ -904,6 +929,11 @@ public static class AndroidActivityBridge
                 }
 
                 var window = Application.Current?.MainWindow;
+                // During the first Show there is no target to replace yet.
+                // Advancing the render generation here would cancel that Show
+                // after EnsureHandle and leave the new Surface black.
+                if (window?.Handle == nint.Zero)
+                    window = null;
                 bool replacingSurface = previousWindow != nint.Zero &&
                     (previousWindow != nativeWindow ||
                      previousGeneration != activityGeneration ||
@@ -914,7 +944,7 @@ public static class AndroidActivityBridge
                     bool detached;
                     try
                     {
-                        detached = window?.DetachAndroidSurface() ?? true;
+                        detached = window?.DetachAndroidSurface(allowDeviceReuse: true) ?? true;
                     }
                     catch (Exception ex)
                     {
@@ -1095,7 +1125,7 @@ public static class AndroidActivityBridge
         // here the pointer could be freed (surfaceDestroyed) before the replay
         // runs. This call site is still inside the failing attach transaction —
         // either the synchronous surfaceChanged dispatch (Android's main thread
-        // is blocked in DispatchToUi, pinning the Surface) or MarkUiThreadReady's
+        // is blocked in DispatchToUi, pinning the Surface) or the first Window's
         // staged-consumption block (the staged acquire is released only in its
         // finally) — so the acquire target is provably alive.
         try
@@ -1201,11 +1231,7 @@ public static class AndroidActivityBridge
                 if (activityGeneration != 0 &&
                     activityGeneration == s_stagedSurfaceActivityGeneration)
                 {
-                    stagedWindow = s_stagedNativeWindow;
-                    s_stagedNativeWindow = nint.Zero;
-                    s_stagedSurfaceWidth = 0;
-                    s_stagedSurfaceHeight = 0;
-                    s_stagedSurfaceActivityGeneration = 0;
+                    stagedWindow = TakeStagedSurfaceLocked();
                     if (s_startEligibleActivityGeneration == activityGeneration)
                         s_startEligibleActivityGeneration = 0;
                     if (s_startReservedActivityGeneration == activityGeneration)
@@ -1262,9 +1288,9 @@ public static class AndroidActivityBridge
             {
                 // This is the synchronous SurfaceHolder destruction barrier:
                 // stop frames, release retained handles/drawing context, then
-                // dispose the RT/VkSurface while the platform still owns the
-                // old ANativeWindow reference.
-                detached = Application.Current?.MainWindow?.DetachAndroidSurface() ?? true;
+                // release the swapchain and VkSurface while the platform still
+                // owns the old ANativeWindow reference.
+                detached = Application.Current?.MainWindow?.DetachAndroidSurface(allowDeviceReuse: true) ?? true;
             }
             catch (Exception ex)
             {
@@ -1396,11 +1422,61 @@ public static class AndroidActivityBridge
 
     public static void OnDestroy(long activityGeneration)
     {
+        bool starting;
+        lock (s_lifecycleGate) { starting = s_uiDispatchState == UiDispatchState.Starting; }
         DispatchCurrentActivity(activityGeneration, () =>
         {
             NativeMethods.AndroidOnDestroy();
             RaiseSafely(Destroying, nameof(Destroying));
-        }, synchronous: true);
+        }, synchronous: !starting);
+    }
+
+    /// <summary>Connects the resumed Activity to changes in the window's Back actions.</summary>
+    public static void SetBackNavigationListener(long activityGeneration, Action<bool>? listener)
+    {
+        lock (s_lifecycleGate)
+        {
+            if (activityGeneration == 0 || activityGeneration != s_activeActivityGeneration)
+                return;
+            s_backNavigationListener = listener;
+        }
+        if (listener != null)
+            DispatchCurrentActivity(activityGeneration, RefreshBackNavigation, synchronous: false);
+    }
+
+    // Runs on the Jalium thread. Avoid polling the visual tree or waiting for
+    // this thread from Android's main Looper during navigation or rotation.
+    internal static void RefreshBackNavigation()
+    {
+        if (!OperatingSystem.IsAndroid()) return;
+        Action<bool>? listener;
+        lock (s_lifecycleGate) { listener = s_backNavigationListener; }
+        try
+        {
+            listener?.Invoke(Application.Current?.MainWindow?.HasAndroidBackAction == true);
+        }
+        catch (Exception ex)
+        {
+            LogCallbackFailure("system Back update", ex);
+        }
+    }
+
+    /// <summary>Routes a committed system Back action to the current UI generation.</summary>
+    public static void OnBackInvoked(long activityGeneration)
+    {
+        Action<bool>? listener;
+        lock (s_lifecycleGate) { listener = s_backNavigationListener; }
+        if (listener == null) return;
+        DispatchCurrentActivity(activityGeneration, () =>
+        {
+            // Discard a gesture queued before the Activity paused, even if the
+            // same instance has resumed by the time the UI thread runs.
+            lock (s_lifecycleGate)
+            {
+                if (!ReferenceEquals(listener, s_backNavigationListener)) return;
+            }
+            Application.Current?.MainWindow?.HandleAndroidBack();
+        }, synchronous: false);
     }
 
     private static bool DispatchCurrentActivity(
@@ -1446,6 +1522,7 @@ public static class AndroidActivityBridge
         DispatchToUi(() =>
         {
             NativeMethods.AndroidSetDensity(density);
+            ReplayWindowInsets();
             RaiseSafely(DensityChanged, density, nameof(DensityChanged));
         }, synchronous: false);
     }
@@ -1456,9 +1533,13 @@ public static class AndroidActivityBridge
     /// </summary>
     public static void OnSafeAreaInsetsChanged(float top, float bottom, float left, float right)
     {
-        DispatchToUi(
-            () => NativeMethods.AndroidSetSafeAreaInsets(top, bottom, left, right),
-            synchronous: false);
+        long generation;
+        lock (s_lifecycleGate)
+        {
+            generation = s_activeActivityGeneration;
+            s_safeArea = (top, bottom, left, right);
+        }
+        DispatchCurrentActivity(generation, ReplaySafeArea, synchronous: false);
     }
 
     /// <summary>
@@ -1466,9 +1547,35 @@ public static class AndroidActivityBridge
     /// </summary>
     public static void OnKeyboardVisibilityChanged(bool visible, int heightPx)
     {
-        DispatchToUi(
-            () => NativeMethods.AndroidSetKeyboardVisible(visible ? 1 : 0, heightPx),
-            synchronous: false);
+        long generation;
+        lock (s_lifecycleGate)
+        {
+            generation = s_activeActivityGeneration;
+            s_keyboard = (visible, heightPx);
+        }
+        DispatchCurrentActivity(generation, ReplayKeyboard, synchronous: false);
+    }
+
+    internal static void ReplayWindowInsets()
+    {
+        ReplaySafeArea();
+        ReplayKeyboard();
+    }
+
+    private static void ReplaySafeArea()
+    {
+        (float Top, float Bottom, float Left, float Right)? snapshot;
+        lock (s_lifecycleGate) { snapshot = s_safeArea; }
+        if (snapshot is { } bars)
+            NativeMethods.AndroidSetSafeAreaInsets(bars.Top, bars.Bottom, bars.Left, bars.Right);
+    }
+
+    private static void ReplayKeyboard()
+    {
+        (bool Visible, int Height)? snapshot;
+        lock (s_lifecycleGate) { snapshot = s_keyboard; }
+        if (snapshot is { } ime)
+            NativeMethods.AndroidSetKeyboardVisible(ime.Visible ? 1 : 0, ime.Height);
     }
 
     /// <summary>
@@ -1479,6 +1586,11 @@ public static class AndroidActivityBridge
     {
         DispatchToUi(() => NativeMethods.AndroidSetOrientation(orientation), synchronous: false);
     }
+
+    // Text formats must be retired on the owning UI dispatcher. A stale
+    // Activity's background callback must not clear the next window's cache.
+    internal static void TrimBackgroundCaches(long activityGeneration) =>
+        DispatchCurrentActivity(activityGeneration, TextMeasurement.ClearCache, synchronous: false);
 
     /// <summary>Called when the system is low on memory.</summary>
     public static void OnLowMemory()
